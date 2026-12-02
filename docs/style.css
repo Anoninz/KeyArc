@@ -1,0 +1,137 @@
+:root {
+  color-scheme: light dark;
+  font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  line-height: 1.65;
+  color: light-dark(#17283c, #e7effb);
+  background: light-dark(#f4f8fd, #111923);
+  --text-muted: light-dark(#50647b, #adbed2);
+  --border: light-dark(#d3e0ed, #3e4f64);
+  --surface: light-dark(#fff, #1a2634);
+  --key: light-dark(#f2f7fc, #2a3a4c);
+  --link: light-dark(#114f94, #a5cdff);
+  --button: light-dark(#174f92, #a7cefc);
+  --button-text: light-dark(#fff, #122942);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+a { color: var(--link); text-underline-offset: .2em; }
+a:focus-visible { outline: 2px solid var(--link); outline-offset: 4px; }
+code { font-size: .94em; overflow-wrap: anywhere; }
+p { margin: 0 0 .75rem; }
+p:last-child { margin-bottom: 0; }
+.wrap { width: min(66rem, calc(100% - 2.5rem)); margin-inline: auto; }
+
+.top, .bottom, nav, .hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 1rem 1.5rem;
+  flex-wrap: wrap;
+}
+.top, .bottom { justify-content: space-between; }
+.top { padding-block: 1.35rem; }
+.top a, .button, .bottom a { text-decoration: none; }
+.top a:hover, .bottom a:hover { text-decoration: underline; }
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: .6rem;
+  color: inherit;
+  font-weight: 700;
+}
+.brand-key {
+  display: grid;
+  place-items: center;
+  width: 1.9rem;
+  height: 1.7rem;
+  font-size: 1.2rem;
+  line-height: 1;
+  color: var(--link);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-bottom-width: 3px;
+  border-radius: .44rem;
+}
+
+.hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, .88fr);
+  align-items: center;
+  gap: clamp(2rem, 7vw, 6rem);
+  padding-block: clamp(2.5rem, 8vw, 6.2rem);
+}
+.compatibility { color: var(--text-muted); font-size: .94rem; margin: 0; }
+h1 {
+  margin: .4rem 0 .75rem;
+  font-size: clamp(3.8rem, 10vw, 6.9rem);
+  line-height: 1.05;
+  letter-spacing: -.045em;
+}
+.intro { font-size: 1.18rem; max-width: 25rem; color: var(--text-muted); }
+.hero-actions { margin-top: 1.6rem; }
+.button {
+  display: inline-flex;
+  align-items: center;
+  padding: .6rem 1rem;
+  min-height: 2.75rem;
+  border-radius: .64rem;
+  background: var(--button);
+  color: var(--button-text);
+  font-weight: 650;
+}
+.button:hover { text-decoration: underline; }
+.text-link { padding-block: .5rem; }
+
+.example {
+  padding: clamp(1rem, 4vw, 1.7rem);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 1.15rem;
+  box-shadow: 0 1rem 3rem light-dark(#203f6310, #0003);
+}
+.example h2 { margin: 0 0 .6rem; font-size: 1rem; }
+.example dl { margin: 0; }
+.example dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, .9fr);
+  gap: .35rem .65rem;
+  align-items: center;
+  padding-block: .7rem;
+}
+.example dl > div + div { border-top: 1px solid var(--border); }
+.example dt, .example dd {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .32rem;
+  margin: 0;
+}
+.result-arrow { color: var(--text-muted); }
+kbd {
+  padding: .16rem .43rem;
+  min-width: 1.8rem;
+  background: var(--key);
+  border: 1px solid var(--border);
+  border-bottom-width: 3px;
+  border-radius: .36rem;
+  font: inherit;
+  font-size: .9rem;
+  font-weight: 620;
+  text-align: center;
+}
+
+.guide { padding-block: 2rem; border-top: 1px solid var(--border); }
+.guide h2 { margin: 0 0 1rem; font-size: 1.7rem; line-height: 1.35; }
+.guide h3 { margin: 0 0 .3rem; font-size: 1.08rem; }
+.guide ol { margin: 0; padding-inline-start: 1.45rem; }
+.guide li { padding-inline-start: .25rem; }
+.guide li + li { margin-top: 1.3rem; }
+.guide li::marker { color: var(--link); font-weight: 700; }
+.guide p { max-width: 46rem; color: var(--text-muted); }
+.guide strong { color: light-dark(#17283c, #e7effb); }
+.bottom { padding-block: 1.3rem 2.1rem; border-top: 1px solid var(--border); color: var(--text-muted); }
+
+@media (max-width: 44rem) {
+  .hero { grid-template-columns: minmax(0, 1fr); }
+  .example { max-width: 30rem; }
+}

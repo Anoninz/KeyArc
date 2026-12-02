@@ -2,6 +2,8 @@
 
 「键位」在 macOS 菜单栏运行。它能把按键和组合键改成另一个按键，也能发送播放、快进和音量等媒体键。把 `rules.json` 放进 iCloud Drive，几台 Mac 可以各自选中同一个文件夹。
 
+[项目主页](https://anoninz.github.io/KeyRemap/) · [下载发布版](https://github.com/Anoninz/KeyRemap/releases)
+
 ## 从 ZIP 安装
 
 1. 解压 ZIP，把 `KeyRemap.app` 拖进「应用程序」，再从那里打开。
