@@ -11,6 +11,12 @@ if [[ $# -ne 0 ]]; then
 fi
 
 project="$(cd "$(dirname "$0")" && pwd)"
+read -r version build_number extra < "$project/VERSION"
+version_format='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+if [[ ! "$version" =~ $version_format || ! "$build_number" =~ ^[1-9][0-9]*$ || -n "$extra" ]]; then
+    printf 'VERSION must contain a release version and build number, for example: 0.2.13 17\n' >&2
+    exit 1
+fi
 output="$project/build"
 mkdir -p "$output"
 stage="$(mktemp -d "$output/.stage.XXXXXXXX")"
@@ -18,6 +24,8 @@ trap 'rm -rf "$stage"' EXIT
 app="$stage/KeyRemap.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$project/Info.plist" "$app/Contents/"
+/usr/bin/plutil -insert CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundleVersion -string "$build_number" "$app/Contents/Info.plist"
 cp "$project/Resources/rules-editor.html" "$project/Resources/example-rules.json" \
    "$project/LICENSE" "$project/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/"
 

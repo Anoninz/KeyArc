@@ -1,0 +1,68 @@
+name: Package DMG
+
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.compare.outputs.release }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Compare VERSION with the latest GitHub Release
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          python3 - "$latest" <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import sys
+
+          def version_tuple(value):
+              if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value):
+                  raise SystemExit(f"Expected a version like 0.2.13, got {value!r}")
+              return tuple(map(int, value.split(".")))
+
+          release, build = Path("VERSION").read_text().split()
+          if not re.fullmatch(r"[1-9][0-9]*", build):
+              raise SystemExit("VERSION must contain a positive build number")
+          latest = sys.argv[1].removeprefix("v")
+          if version_tuple(release) > version_tuple(latest):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print(f"release={release}", file=output)
+          else:
+              print(f"Skip packaging: {release} is not newer than {latest}")
+          PY
+
+  package:
+    needs: version
+    if: needs.version.outputs.release != ''
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build DMG
+        id: package
+        shell: bash
+        run: |
+          image="$(./package-dmg.sh)"
+          echo "path=$image" >> "$GITHUB_OUTPUT"
+      - name: Upload CI package
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: KeyRemap-${{ needs.version.outputs.release }}-ci
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
