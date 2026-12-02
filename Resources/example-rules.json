@@ -1,0 +1,14 @@
+[
+  { "from": "f9", "media": "PLAY" },
+  { "from": "f10", "media": "FAST" },
+  { "from": "f11", "media": "SOUND_DOWN" },
+  { "from": "f12", "media": "SOUND_UP" },
+  { "from": "leftCtrl+h", "to": "delete" },
+  { "from": "leftCtrl+d", "to": "forwarddelete" },
+  { "from": "leftCtrl+a", "to": "leftCmd+left", "allowExtraModifiers": true },
+  { "from": "leftCtrl+e", "to": "leftCmd+right", "allowExtraModifiers": true },
+  { "from": "leftCtrl+p", "to": "up", "allowExtraModifiers": true },
+  { "from": "leftCtrl+n", "to": "down", "allowExtraModifiers": true },
+  { "from": "leftCtrl+b", "to": "left", "allowExtraModifiers": true },
+  { "from": "leftCtrl+f", "to": "right", "allowExtraModifiers": true }
+]

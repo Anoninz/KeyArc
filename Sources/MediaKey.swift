@@ -1,0 +1,50 @@
+// See THIRD-PARTY-NOTICES.txt for upstream attribution.
+
+import AppKit
+import IOKit.hidsystem
+
+enum MediaKey {
+    private static let auxControlButtonsSubtype: Int16 = 8
+    private static let keyDownState = 0xA
+    private static let keyUpState = 0xB
+
+    static let choices = ["PLAY", "FAST", "REWIND", "NEXT", "PREVIOUS", "SOUND_DOWN", "SOUND_UP", "MUTE"]
+    static let codes: [String: Int] = [
+        "SOUND_UP": Int(NX_KEYTYPE_SOUND_UP),
+        "SOUND_DOWN": Int(NX_KEYTYPE_SOUND_DOWN),
+        "MUTE": Int(NX_KEYTYPE_MUTE),
+        "BRIGHTNESS_UP": Int(NX_KEYTYPE_BRIGHTNESS_UP),
+        "BRIGHTNESS_DOWN": Int(NX_KEYTYPE_BRIGHTNESS_DOWN),
+        "CONTRAST_UP": Int(NX_KEYTYPE_CONTRAST_UP),
+        "CONTRAST_DOWN": Int(NX_KEYTYPE_CONTRAST_DOWN),
+        "POWER": Int(NX_POWER_KEY),
+        "LAUNCH_PANEL": Int(NX_KEYTYPE_LAUNCH_PANEL),
+        "VIDMIRROR": Int(NX_KEYTYPE_VIDMIRROR),
+        "PLAY": Int(NX_KEYTYPE_PLAY),
+        "EJECT": Int(NX_KEYTYPE_EJECT),
+        "NEXT": Int(NX_KEYTYPE_NEXT),
+        "PREVIOUS": Int(NX_KEYTYPE_PREVIOUS),
+        "FAST": Int(NX_KEYTYPE_FAST),
+        "REWIND": Int(NX_KEYTYPE_REWIND),
+        "ILLUMINATION_UP": Int(NX_KEYTYPE_ILLUMINATION_UP),
+        "ILLUMINATION_DOWN": Int(NX_KEYTYPE_ILLUMINATION_DOWN),
+        "ILLUMINATION_TOGGLE": Int(NX_KEYTYPE_ILLUMINATION_TOGGLE),
+        "CAPS_LOCK": Int(NX_KEYTYPE_CAPS_LOCK),
+        "HELP": Int(NX_KEYTYPE_HELP),
+        "NUM_LOCK": Int(NX_KEYTYPE_NUM_LOCK),
+    ]
+
+    static func makeEvent(code: Int, isDown: Bool) -> CGEvent? {
+        let state = isDown ? keyDownState : keyUpState
+        let nsEvent = NSEvent.otherEvent(with: .systemDefined,
+                                         location: .zero,
+                                         modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(state << 8)),
+                                         timestamp: 0,
+                                         windowNumber: 0,
+                                         context: nil,
+                                         subtype: auxControlButtonsSubtype,
+                                         data1: (code << 16) | (state << 8),
+                                         data2: -1)
+        return nsEvent?.cgEvent
+    }
+}

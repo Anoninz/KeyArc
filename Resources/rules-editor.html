@@ -1,0 +1,855 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>键位</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    color: light-dark(#192436, #edf0f6);
+    --sidebar: light-dark(#edf1f6, #212630);
+    --background: light-dark(#f7f9fc, #181b22);
+    --surface: light-dark(#fff, #232833);
+    --subtle: light-dark(#f0f4f9, #2c333f);
+    --separator: light-dark(#dbe2eb, #3a4350);
+    --muted: light-dark(#52627a, #adb9cc);
+    --accent: light-dark(#1a53a7, #a4c8fb);
+    --selection: light-dark(#dae8fc, #2c415f);
+    --primary: #215bb4;
+    --error: light-dark(#a12e32, #ffb1aa);
+    --success: light-dark(#177047, #80d8a6);
+    --attention: light-dark(#966017, #efbd78);
+  }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    height: 100vh;
+    display: grid;
+    grid-template-columns: 164px minmax(0, 1fr);
+    background: var(--background);
+  }
+  .sidebar {
+    padding: 21px 12px 15px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
+    background: var(--sidebar);
+    border-inline-end: 1px solid var(--separator);
+    min-width: 0;
+  }
+  .sidebar nav { display: grid; gap: 4px; }
+  .sidebar .nav-button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-align: start;
+    width: 100%;
+    min-height: 36px;
+    padding-inline: 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+  }
+  .nav-button:hover { background: var(--subtle); }
+  .nav-button[aria-current="page"] { background: var(--selection); color: var(--accent); font-weight: 650; }
+  .nav-symbol { width: 18px; text-align: center; font-size: 17px; line-height: 1; }
+  .sidebar-footer { display: grid; gap: 4px; padding-inline: 6px; }
+  .status-chip { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .status-chip::before {
+    content: "";
+    flex: 0 0 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .status-chip[data-state="active"]::before { background: var(--success); }
+  .status-chip:is([data-state="permission"], [data-state="listener"])::before { background: var(--attention); }
+  #app-version { font-size: 11px; margin-inline-start: 14px; }
+  .hint { color: var(--muted); }
+  main { min-width: 0; min-height: 0; padding: 24px 27px; overflow: auto; }
+  .page { display: grid; align-content: start; gap: 17px; max-width: 820px; margin-inline: auto; }
+  .page-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 26px; line-height: 1.25; letter-spacing: -.018em; font-weight: 670; }
+  h2 { font-size: 14px; margin: 0 0 8px; }
+  #status { font-size: 12px; margin: 3px 0 0; }
+  .panel, .settings-card, .table {
+    border: 1px solid var(--separator);
+    border-radius: 12px;
+    background: var(--surface);
+  }
+  .panel { padding: 15px 16px; }
+  .panel p { margin: 0 0 9px; }
+  .panel p:last-child { margin-bottom: 0; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+  .file-actions { flex-shrink: 0; }
+  #settings-rule-error { margin-top: 8px; }
+  .field-title { font-weight: 600; }
+  .path { overflow-wrap: anywhere; font-size: 12px; }
+  .problem { color: var(--error); margin: 0; }
+  #folder-error {
+    max-width: 820px;
+    margin: 0 auto 12px;
+    padding: 8px 12px;
+    border-inline-start: 2px solid var(--error);
+    background: var(--surface);
+    border-radius: 4px;
+  }
+  .help-details { border-top: 1px solid var(--separator); margin-top: 10px; padding-top: 8px; }
+  summary { cursor: pointer; color: var(--accent); }
+  .help-details ol { margin: 7px 0; padding-left: 21px; }
+  .help-details li + li { margin-top: 3px; }
+  .table { overflow: clip; }
+  table { width: 100%; border-collapse: separate; border-spacing: 0; text-align: left; }
+  th {
+    position: sticky;
+    top: 0;
+    padding: 8px 13px;
+    color: var(--muted);
+    font-weight: 600;
+    background: var(--subtle);
+    border-bottom: 1px solid var(--separator);
+  }
+  th:first-child { width: 45%; }
+  td { padding: 5px 13px; height: 38px; }
+  tr + tr td { border-top: 1px solid var(--separator); }
+  tbody tr:hover { background: var(--background); }
+  td:last-child { width: 1%; white-space: nowrap; text-align: right; }
+  td.empty { text-align: center; padding: 28px 12px; color: var(--muted); }
+  .shortcut { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  kbd {
+    font: inherit;
+    line-height: 20px;
+    display: inline-block;
+    min-width: 23px;
+    padding: 0 6px;
+    color: inherit;
+    text-align: center;
+    white-space: nowrap;
+    border: 1px solid var(--separator);
+    border-bottom-width: 2px;
+    border-radius: 5px;
+    background: var(--subtle);
+  }
+  button, select { font: inherit; color: inherit; }
+  button {
+    min-height: 30px;
+    padding: 4px 11px;
+    border: 1px solid var(--separator);
+    border-radius: 7px;
+    background: var(--surface);
+    white-space: nowrap;
+  }
+  button:hover, button:active { background: var(--subtle); }
+  button:disabled { opacity: .55; }
+  button.primary { border-color: var(--primary); background: var(--primary); color: white; font-weight: 630; }
+  button.primary:hover, button.primary:active { background: #174c9d; }
+  button.edit { color: var(--accent); min-height: 28px; padding: 1px 7px; border-color: transparent; background: transparent; }
+  button.edit:hover { background: var(--selection); }
+  button.destructive { color: var(--error); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .rules-note { margin: -5px 0 0; font-size: 12px; }
+  .rules-note h2, .rules-note p { margin: 0; }
+  .rules-note ol { margin: 4px 0 5px; padding-inline-start: 20px; }
+  .rules-note li + li { margin-top: 3px; }
+  .rules-note button { min-height: 26px; padding: 2px 6px; color: var(--accent); border-color: transparent; background: transparent; }
+  .rules-note button:hover { background: var(--selection); }
+
+  .settings-group h2 { margin-inline-start: 2px; }
+  .setting-row {
+    min-height: 70px;
+    padding: 13px 15px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .setting-row + .setting-row, .setting-approval { border-top: 1px solid var(--separator); }
+  .setting-copy { min-width: 0; }
+  .setting-copy p { margin: 2px 0 0; }
+  .setting-approval { padding: 9px 15px; color: var(--attention); }
+  .setting-approval p { margin: 0; }
+  .toggle { position: relative; flex: 0 0 40px; width: 40px; height: 25px; }
+  .toggle input { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; opacity: 0; margin: 0; }
+  .switch-track {
+    position: absolute;
+    inset: 2px 0;
+    border-radius: 999px;
+    border: 1px solid var(--separator);
+    background: light-dark(#d2dbe6, #424c5e);
+    transition: background-color 140ms ease-out;
+  }
+  .switch-track::after {
+    content: "";
+    position: absolute;
+    inset: 2px auto 2px 2px;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 2px #13203942;
+    transition: transform 140ms ease-out;
+  }
+  .toggle input:checked + .switch-track { background: var(--primary); border-color: var(--primary); }
+  .toggle input:checked + .switch-track::after { transform: translateX(19px); }
+  .toggle input:focus-visible + .switch-track { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .toggle input:disabled + .switch-track { opacity: .55; }
+
+  dialog {
+    width: min(525px, calc(100vw - 24px));
+    max-height: calc(100vh - 24px);
+    padding: 0;
+    color: inherit;
+    background: var(--surface);
+    border: 1px solid var(--separator);
+    border-radius: 15px;
+    box-shadow: 0 18px 60px #111a2d40;
+  }
+  dialog::backdrop { background: #111a2d66; }
+  form { padding: 21px 21px 19px; }
+  form h2 { font-size: 18px; margin: 0 0 14px; }
+  fieldset {
+    margin: 0 0 13px;
+    min-width: 0;
+    padding: 8px 11px 11px;
+    border: 1px solid var(--separator);
+    border-radius: 9px;
+  }
+  legend { padding: 0 4px; font-weight: 600; }
+  .key-controls { display: grid; gap: 6px; }
+  .key-selectors { display: grid; grid-template-columns: minmax(0, 120px) minmax(0, 1fr); gap: 6px; }
+  .modifier-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+  select { width: 100%; min-height: 30px; border: 1px solid var(--separator); border-radius: 6px; background: var(--subtle); }
+  label.checkbox { display: flex; gap: 6px; align-items: center; margin-top: 7px; width: fit-content; }
+  .output { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px; }
+  #kind { width: 76px; }
+  #edit-error { color: var(--error); margin: 0 0 8px; }
+  .actions { display: flex; justify-content: flex-end; gap: 7px; }
+  #delete-rule { margin-inline-end: auto; }
+  #delete-description { margin: 0 0 16px; }
+
+  @media (max-width: 575px) {
+    body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+    .sidebar { flex-direction: row; align-items: center; padding: 7px 10px; border-inline-end: 0; border-bottom: 1px solid var(--separator); }
+    .sidebar nav { display: flex; }
+    .sidebar-footer { padding-inline: 0; }
+    #app-version { display: none; }
+    main { padding: 17px; }
+    .page { gap: 13px; }
+    td, th { padding-inline: 9px; }
+  }
+  @media (max-width: 475px) {
+    .modifier-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .switch-track, .switch-track::after { transition: none; }
+  }
+</style>
+</head>
+<body>
+<aside class="sidebar">
+  <nav aria-label="设置栏目">
+    <button type="button" class="nav-button" data-page="settings" aria-current="page">
+      <span class="nav-symbol" aria-hidden="true">⚙︎</span>通用设置
+    </button>
+    <button type="button" class="nav-button" data-page="rules">
+      <span class="nav-symbol" aria-hidden="true">⌨︎</span>改键规则
+    </button>
+  </nav>
+  <div class="sidebar-footer">
+    <div id="remapping-status" class="status-chip" role="status">正在检查改键状态…</div>
+    <div id="app-version" class="hint"></div>
+  </div>
+</aside>
+<main>
+  <p id="folder-error" class="problem" role="alert" hidden></p>
+  <section class="page" id="rules-page" aria-labelledby="rules-title" hidden>
+    <header class="page-header">
+      <div>
+        <h1 id="rules-title">改键规则</h1>
+        <p id="status" class="hint" role="status"></p>
+      </div>
+      <div class="controls">
+        <button id="add" class="primary" type="button" hidden>添加规则</button>
+      </div>
+    </header>
+
+    <section id="rules-setup-link" class="panel" hidden>
+      <p class="hint">先在通用设置选好规则文件夹，即可添加规则。</p>
+      <button id="open-rule-settings" type="button">前往通用设置</button>
+    </section>
+    <p id="rule-error" class="problem" role="status" hidden></p>
+    <div class="table" hidden>
+      <table aria-label="改键规则">
+        <thead><tr><th scope="col">按下</th><th scope="col">改为</th><th scope="col" aria-label="操作"></th></tr></thead>
+        <tbody id="rules"></tbody>
+      </table>
+    </div>
+    <footer class="rules-note">
+      <div class="controls">
+        <h2>将 <span lang="en">Caps Lock</span> 改为 <span lang="en">Control</span></h2>
+        <button id="open-keyboard-settings" type="button">打开键盘设置…</button>
+      </div>
+      <ol class="hint">
+        <li>点「键盘快捷键」（<span lang="en">Keyboard Shortcuts</span>），再在侧栏选「修饰键」（<span lang="en">Modifier Keys</span>）。</li>
+        <li>有多个键盘时，先选要设置的键盘。将「大写锁定键」（<span lang="en">Caps Lock</span>）设为 <strong lang="en">Control</strong>，再点「完成」（<span lang="en">Done</span>）。</li>
+      </ol>
+      <p class="hint">每台 Mac 分别设置。</p>
+    </footer>
+  </section>
+
+  <section class="page" id="settings-page" aria-labelledby="settings-title" hidden>
+    <header class="page-header"><h1 id="settings-title">通用设置</h1></header>
+
+    <section class="settings-group" aria-labelledby="remap-settings-title">
+      <h2 id="remap-settings-title">改键</h2>
+      <div class="settings-card">
+        <div class="setting-row">
+          <div class="setting-copy">
+            <label id="remapping-label" class="field-title" for="remapping-enabled">启用改键</label>
+            <p id="remapping-hint" class="hint"></p>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="remapping-enabled" role="switch" aria-labelledby="remapping-label" aria-describedby="remapping-hint">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section id="permission" class="panel" aria-labelledby="permission-title" hidden>
+      <h2 id="permission-title"></h2>
+      <p id="permission-hint" class="hint"></p>
+      <div class="controls">
+        <button id="remapping-action" type="button" class="primary"></button>
+        <button id="check-permission" type="button">重新检查</button>
+        <button id="open-settings" type="button">打开系统设置</button>
+      </div>
+      <details id="permission-details" class="help-details">
+        <summary id="permission-summary">设置里的开关已打开？</summary>
+        <ol>
+          <li>在「系统设置 → 隐私与安全性 → <span id="permission-pane"></span>」选中旧「键位」，点 <strong>−</strong> 移除。</li>
+          <li id="permission-add">点 + 添加下面这个版本并打开开关。</li>
+          <li>如果 macOS 要求退出，请重新打开该 App。</li>
+          <li>回到「键位」，点「重新检查」。</li>
+        </ol>
+        <div id="current-version" class="hint"></div>
+        <div id="current-app-path" class="path"></div>
+      </details>
+    </section>
+
+    <section class="settings-group" aria-labelledby="launch-display-title">
+      <h2 id="launch-display-title">启动与显示</h2>
+      <div class="settings-card">
+        <div class="setting-row">
+          <div class="setting-copy">
+            <label id="menu-bar-label" class="field-title" for="show-in-menu-bar">显示在菜单栏</label>
+            <p id="menu-bar-hint" class="hint">隐藏后，从访达、聚焦或 Raycast 打开「键位」即可回到设置。</p>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="show-in-menu-bar" role="switch" aria-labelledby="menu-bar-label" aria-describedby="menu-bar-hint">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div class="setting-copy">
+            <label id="login-label" class="field-title" for="launch-at-login">登录时打开</label>
+            <p id="login-hint" class="hint">登录这台 Mac 时在后台打开「键位」。</p>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="launch-at-login" role="switch" aria-labelledby="login-label" aria-describedby="login-hint">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+        <div id="login-approval" class="setting-approval controls" hidden>
+          <p role="status">请在 macOS 的登录项中允许「键位」。</p>
+          <button id="open-login-settings" type="button">打开登录项</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="settings-group" aria-labelledby="rule-location-title">
+      <h2 id="rule-location-title">规则文件</h2>
+      <div id="file-bar" class="settings-card" hidden>
+        <div class="setting-row">
+          <div class="setting-copy">
+            <div class="field-title">规则文件夹</div>
+            <p id="settings-rule-path" class="path hint"></p>
+          </div>
+          <div class="controls file-actions">
+            <button id="settings-choose-folder" type="button">换文件夹…</button>
+            <button id="reload" type="button">重新读取</button>
+          </div>
+        </div>
+      </div>
+      <section id="setup" class="panel" aria-labelledby="setup-title" hidden>
+        <h2 id="setup-title">选择规则文件夹</h2>
+        <p id="setup-hint" class="hint">选择 iCloud Drive 中的文件夹，即可在多台 Mac 上使用同一份规则。</p>
+        <p id="pending-path" class="path" hidden></p>
+        <div class="controls">
+          <button id="choose-folder" type="button" class="primary">选择规则文件夹…</button>
+          <button id="create-empty" type="button" class="primary" hidden>新建空白规则</button>
+          <button id="create-example" type="button" hidden>使用示例规则</button>
+          <button id="cancel-new-file" type="button" hidden>取消</button>
+        </div>
+      </section>
+      <p id="settings-rule-error" class="problem" role="status" hidden></p>
+    </section>
+  </section>
+</main>
+
+<dialog aria-labelledby="edit-title">
+  <form>
+    <h2 id="edit-title"></h2>
+    <div id="edit-fields">
+      <fieldset>
+        <legend>原按键</legend>
+        <div id="from" class="key-controls"></div>
+        <label class="checkbox"><input type="checkbox" id="allow-extra">允许同时按其他修饰键</label>
+      </fieldset>
+      <fieldset>
+        <legend>改为</legend>
+        <div class="output">
+          <select id="kind" aria-label="目标类型">
+            <option value="key">按键</option>
+            <option value="media">媒体键</option>
+          </select>
+          <div id="to" class="key-controls"></div>
+          <select id="media" aria-label="目标媒体键" hidden></select>
+        </div>
+      </fieldset>
+    </div>
+    <p id="edit-error" role="alert" hidden></p>
+    <div id="edit-actions" class="actions">
+      <button id="delete-rule" type="button" class="destructive" hidden>删除这条规则</button>
+      <button id="cancel" type="button">取消</button>
+      <button id="save" type="submit" class="primary">保存规则</button>
+    </div>
+    <div id="delete-confirmation" hidden>
+      <p id="delete-description"></p>
+      <div class="actions">
+        <button id="cancel-delete" type="button">取消</button>
+        <button id="confirm-delete" type="button" class="destructive">确认删除</button>
+      </div>
+    </div>
+  </form>
+</dialog>
+
+<script>
+  const $ = (selector) => document.querySelector(selector);
+  const request = (data) => window.webkit.messageHandlers.keyboardRules.postMessage(data);
+  const dialog = $("dialog");
+  const choiceLabels = {
+    delete: "退格 ⌫", forwarddelete: "向前删除 ⌦", left: "向左 ←", right: "向右 →",
+    up: "向上 ↑", down: "向下 ↓", return: "回车 ↩", tab: "Tab", space: "空格",
+    escape: "Esc", pageup: "Page Up", pagedown: "Page Down", home: "Home", end: "End",
+  };
+  const mediaLabels = {
+    PLAY: "播放 / 暂停", FAST: "快进", REWIND: "快退", NEXT: "下一首", PREVIOUS: "上一首",
+    SOUND_DOWN: "降低音量", SOUND_UP: "提高音量", MUTE: "静音",
+  };
+  const modifierSets = [
+    ["Ctrl", ["ctrl", "leftCtrl", "rightCtrl"]],
+    ["Shift", ["shift", "leftShift", "rightShift"]],
+    ["Option", ["alt", "leftAlt", "rightAlt"]],
+    ["Cmd", ["cmd", "leftCmd", "rightCmd"]],
+  ];
+  const modifierLabels = Object.fromEntries(modifierSets.flatMap(([name, values]) =>
+    values.map((value, index) => [value, ["", "左 ", "右 "][index] + name])
+  ));
+  const modifierAliases = { control: "ctrl", command: "cmd", option: "alt" };
+  const keyLabel = (name) => choiceLabels[name] ?? (/^(?:[a-z]|f\d+)$/i.test(name) ? name.toUpperCase() : name);
+  const keyOrder = {
+    "方向与编辑": ["up", "down", "left", "right", "home", "end", "pageup", "pagedown",
+      "delete", "forwarddelete", "return", "tab", "space", "escape", "help"],
+    "标点与符号": ["§", "`", "grave", "-", "minus", "=", "equal", "¥", "yen",
+      "[", "leftbracket", "]", "rightbracket", "\\", "backslash", ";", "semicolon", "'", "quote",
+      ",", "comma", ".", "period", "/", "slash", "_", "underscore"],
+    "数字小键盘": ["pad0", "pad1", "pad2", "pad3", "pad4", "pad5", "pad6", "pad7", "pad8", "pad9",
+      "pad.", "pad,", "pad-", "pad*", "pad/", "pad=", "padenter", "padclear"],
+    "其他按键": ["voldown", "volup", "mute", "eisu", "kana"],
+  };
+  const naturalKeyOrder = new Intl.Collator(undefined, { numeric: true });
+  let model;
+  let appState;
+  let index;
+  let editingRevision;
+  let editingPath;
+  let writingRule = false;
+  let runningAction = false;
+  let sourcePicker;
+  let targetPicker;
+
+  function option(value, label) {
+    return new Option(label, value);
+  }
+
+  function keyPicker(container, shortcut, label) {
+    const parts = shortcut ? shortcut.split("+") : [];
+    const selected = parts.pop();
+    const modifiers = parts.map((part) => modifierAliases[part] ?? part);
+    const key = document.createElement("select");
+    key.setAttribute("aria-label", label);
+    const category = document.createElement("select");
+    category.setAttribute("aria-label", label + "分类");
+
+    const groups = [
+      ["字母", /^\p{L}$/u],
+      ["数字", /^\p{Nd}$/u],
+      ["功能键", /^f\d+$/i],
+      ["方向与编辑", /^(left|right|up|down|home|end|pageup|pagedown|delete|forwarddelete|return|tab|space|escape|help)$/],
+      ["标点与符号", /^(?:[\p{P}\p{S}]|minus|equal|leftbracket|rightbracket|backslash|semicolon|quote|comma|period|slash|grave|yen|underscore)$/u],
+      ["数字小键盘", /^pad/],
+      ["其他按键", /./],
+    ];
+    const choices = new Map(groups.map(([name]) => [name, []]));
+    const names = new Set(model.keys);
+    if (selected) names.add(selected);
+    for (const name of names) {
+      const [group] = groups.find(([, pattern]) => pattern.test(name));
+      choices.get(group).push(name);
+    }
+    for (const [group, keys] of choices) {
+      if (!keys.length) continue;
+      const positions = new Map((keyOrder[group] ?? []).map((name, position) => [name, position]));
+      const rank = (name) => positions.get(name) ?? positions.size;
+      keys.sort((a, b) => rank(a) - rank(b) || naturalKeyOrder.compare(a, b));
+      category.add(option(group, group));
+      if (keys.includes(selected)) category.value = group;
+    }
+    function showKeys(value = "") {
+      const keys = choices.get(category.value) ?? [];
+      key.replaceChildren(option("", "选择键位"), ...keys.map((name) => option(name, keyLabel(name))));
+      key.value = value;
+    }
+    category.onchange = () => showKeys();
+    showKeys(selected);
+
+    const keySelectors = document.createElement("div");
+    keySelectors.className = "key-selectors";
+    keySelectors.append(category, key);
+
+    const modifierGrid = document.createElement("div");
+    modifierGrid.className = "modifier-grid";
+    const extras = modifiers.filter((value) => !Object.hasOwn(modifierLabels, value));
+    const pickers = modifierSets.map(([name, values]) => {
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", label + "的 " + name);
+      select.add(option("", "无 " + name));
+      values.forEach((value) => select.add(option(value, modifierLabels[value])));
+      const selectedModifiers = values.filter((value) => modifiers.includes(value));
+      const original = selectedModifiers.join("+");
+      if (selectedModifiers.length > 1) {
+        select.add(option(original, selectedModifiers.map((value) => modifierLabels[value]).join(" + ")));
+      }
+      select.value = original;
+      modifierGrid.append(select);
+      return select;
+    });
+    container.replaceChildren(keySelectors, modifierGrid);
+    return { key, value: () => [...pickers.map((picker) => picker.value).filter(Boolean), ...extras, key.value].join("+") };
+  }
+
+  function shortcutLabel(shortcut) {
+    const parts = shortcut.split("+");
+    const name = parts.pop();
+    return [...parts.map((part) => modifierLabels[modifierAliases[part] ?? part] ?? part), keyLabel(name)];
+  }
+
+  function keysCell(cell, shortcut) {
+    const keys = document.createElement("span");
+    keys.className = "shortcut";
+    for (const label of shortcutLabel(shortcut)) {
+      const key = document.createElement("kbd");
+      key.textContent = label;
+      keys.append(key);
+    }
+    cell.append(keys);
+  }
+
+  function renderRules() {
+    const rows = $("#rules");
+    rows.replaceChildren();
+    model.rules.forEach((rule, position) => {
+      const row = rows.insertRow();
+      keysCell(row.insertCell(), rule.from);
+      const result = row.insertCell();
+      if (rule.media) result.textContent = mediaLabels[rule.media] ?? rule.media;
+      else keysCell(result, rule.to);
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "edit";
+      edit.textContent = "编辑";
+      edit.setAttribute("aria-label", "编辑 " + shortcutLabel(rule.from).join(" + "));
+      edit.onclick = () => editRule(position);
+      row.insertCell().append(edit);
+    });
+    if (!model.rules.length) {
+      const empty = rows.insertRow().insertCell();
+      empty.colSpan = 3;
+      empty.className = "empty";
+      empty.textContent = "还没有改键规则。";
+    }
+  }
+
+  function updateOutputType() {
+    const isMedia = $("#kind").value === "media";
+    $("#to").hidden = isMedia;
+    $("#media").hidden = !isMedia;
+    targetPicker.key.required = !isMedia;
+  }
+
+  function reportEditError(message) {
+    const error = $("#edit-error");
+    error.hidden = !message;
+    error.textContent = message;
+  }
+
+  function showDeleteConfirmation(show) {
+    $("#edit-title").textContent = show ? "删除规则" : (index === null ? "添加规则" : "编辑规则");
+    $("#edit-fields").hidden = show;
+    $("#edit-actions").hidden = show;
+    $("#delete-confirmation").hidden = !show;
+  }
+
+  function editRule(position) {
+    index = position;
+    editingRevision = model.revision;
+    editingPath = model.path;
+    const rule = model.rules[position] ?? {};
+    $("#delete-rule").hidden = position === null;
+    $("#delete-description").textContent = position === null ? ""
+      : `「${shortcutLabel(rule.from).join(" + ")}」将被删除。共用这份规则文件的 Mac 也会同步删除。`;
+    showDeleteConfirmation(false);
+    sourcePicker = keyPicker($("#from"), rule.from, "原按键");
+    sourcePicker.key.required = true;
+    targetPicker = keyPicker($("#to"), rule.to, "目标按键");
+    $("#allow-extra").checked = rule.allowExtraModifiers ?? Boolean(rule.from && !rule.from.includes("+"));
+    $("#kind").value = rule.media ? "media" : "key";
+    const media = $("#media");
+    media.replaceChildren(...[...new Set([...model.media, ...(rule.media ? [rule.media] : [])])]
+      .map((name) => option(name, mediaLabels[name] ?? name)));
+    media.value = rule.media ?? model.media[0];
+    updateOutputType();
+    reportEditError("");
+    dialog.showModal();
+    checkDraft();
+    sourcePicker.key.focus();
+  }
+
+  $("#kind").onchange = updateOutputType;
+  $("#add").onclick = () => editRule(null);
+  $("#cancel").onclick = () => dialog.close();
+  $("#delete-rule").onclick = () => {
+    showDeleteConfirmation(true);
+    $("#cancel-delete").focus();
+  };
+  $("#cancel-delete").onclick = () => {
+    showDeleteConfirmation(false);
+    checkDraft();
+    ($("#delete-rule").disabled ? $("#cancel") : $("#delete-rule")).focus();
+  };
+  dialog.oncancel = (event) => {
+    if (writingRule) {
+      event.preventDefault();
+    } else if (!$("#delete-confirmation").hidden) {
+      event.preventDefault();
+      $("#cancel-delete").click();
+    }
+  };
+
+  function checkDraft() {
+    if (!dialog.open) return;
+    const changed = editingRevision !== model.revision || editingPath !== model.path;
+    const blocked = writingRule || changed || Boolean(model.problem);
+    for (const selector of ["#save", "#delete-rule", "#confirm-delete"]) $(selector).disabled = blocked;
+    $("#cancel").disabled = writingRule;
+    $("#cancel-delete").disabled = writingRule;
+    if (writingRule) return;
+    if (changed) {
+      reportEditError($("#delete-confirmation").hidden
+        ? "已读取更新的规则。你的草稿仍在这张表单里，关闭后请按最新规则重新编辑。"
+        : "已读取更新的规则。请关闭编辑窗口，从最新列表重新选择要删除的规则。");
+    } else if (model.problem) {
+      reportEditError("规则文件暂时无法更新。等文件恢复后再试。");
+    }
+  }
+
+  window.showAppState = (state) => {
+    if (!state || (appState && state.serial < appState.serial)) return;
+    const previous = model;
+    const pageChanged = state.page !== appState?.page;
+    appState = state;
+    model = state.rules;
+    const waitingForCreation = Boolean(state.pendingFolder);
+    const busy = state.choosingFolder || runningAction;
+    const hasRules = model.ready && model.rules.length > 0;
+    const remapping = state.remapping;
+    if (pageChanged) {
+      $("#rules-page").hidden = state.page !== "rules";
+      $("#settings-page").hidden = state.page !== "settings";
+      for (const button of document.querySelectorAll(".nav-button")) {
+        if (button.dataset.page === state.page) button.setAttribute("aria-current", "page");
+        else button.removeAttribute("aria-current");
+      }
+      $("main").scrollTop = 0;
+    }
+    if (!runningAction) {
+      $("#remapping-enabled").checked = hasRules && remapping.requested;
+      $("#show-in-menu-bar").checked = state.settings.showInMenuBar;
+      $("#launch-at-login").checked = state.settings.launchAtLogin;
+    }
+    $("#remapping-enabled").disabled = busy || !hasRules;
+    $("#remapping-hint").textContent = hasRules ? remapping.text : "有规则后即可启用。";
+    $("#login-approval").hidden = !state.settings.loginNeedsApproval;
+    const folderPath = model.path ? model.path.slice(0, model.path.lastIndexOf("/")) || "/" : "";
+    $("#settings-rule-path").textContent = folderPath;
+    $("#settings-rule-path").title = folderPath;
+    for (const selector of ["#show-in-menu-bar", "#launch-at-login", "#open-login-settings", "#settings-choose-folder", "#reload"]) {
+      $(selector).disabled = busy;
+    }
+    $("#rules-setup-link").hidden = Boolean(model.path);
+    $("#setup").hidden = Boolean(model.path) && !waitingForCreation;
+    $("#setup-title").textContent = waitingForCreation ? "在这个文件夹创建规则" : "选择规则文件夹";
+    $("#setup-hint").textContent = waitingForCreation
+      ? "可以从空白开始，或加载 12 条 Ctrl 导航、删除和 F9–F12 媒体键示例。"
+      : "选择 iCloud Drive 中的文件夹，即可在多台 Mac 上使用同一份规则。";
+    $("#pending-path").hidden = !waitingForCreation;
+    $("#pending-path").textContent = state.pendingFolder;
+    $("#choose-folder").hidden = waitingForCreation;
+    for (const selector of ["#create-empty", "#create-example", "#cancel-new-file"]) $(selector).hidden = !waitingForCreation;
+    for (const selector of ["#choose-folder", "#create-empty", "#create-example", "#cancel-new-file"]) {
+      $(selector).disabled = busy;
+    }
+    $("#folder-error").hidden = !state.folderError;
+    $("#folder-error").textContent = state.folderError;
+    $("#file-bar").hidden = !model.path || waitingForCreation;
+    const ruleProblem = model.problem && model.ready
+      ? `${model.problem} 正在使用上次成功读取的规则。`
+      : model.problem;
+    for (const selector of ["#rule-error", "#settings-rule-error"]) {
+      $(selector).hidden = !ruleProblem;
+      $(selector).textContent = ruleProblem;
+    }
+    $(".table").hidden = !model.ready;
+    $("#add").hidden = !model.ready;
+    $("#add").disabled = busy || Boolean(model.problem);
+    if (!previous || previous.revision !== model.revision || previous.path !== model.path || previous.problem !== model.problem) {
+      renderRules();
+      for (const button of document.querySelectorAll("button.edit")) button.disabled = Boolean(model.problem);
+    }
+    const draftHadProblem = previous?.problem && !model.problem && editingPath === model.path && editingRevision === model.revision;
+    if (dialog.open && draftHadProblem && !writingRule) reportEditError("");
+    checkDraft();
+
+    const status = $("#remapping-status");
+    status.dataset.state = remapping.state;
+    if (status.textContent !== remapping.text) status.textContent = remapping.text;
+    $("#app-version").textContent = remapping.version ? `版本 ${remapping.version}` : "";
+    $("#status").textContent = model.ready ? `${model.rules.length} 条规则` : (model.path && !model.problem ? "正在读取规则…" : "");
+    const nextAction = $("#remapping-action");
+    nextAction.textContent = remapping.button;
+    nextAction.disabled = busy;
+
+    const requestedPermission = remapping.state === "permission";
+    const failedListener = remapping.state === "listener";
+    $("#permission").hidden = !requestedPermission && !failedListener;
+    $("#permission-title").textContent = requestedPermission ? "给当前版本授权" : "重新启动按键监听";
+    $("#permission-hint").textContent = requestedPermission
+      ? remapping.dragAuthorization
+        ? "点「授权并启用」，把引导小窗里的「键位」拖到辅助功能列表，再打开它的开关。"
+        : `在「${remapping.permissionPane}」允许「键位」处理按键。确认后这里会自动更新。`
+      : "macOS 已报告权限就绪。点「重新检查」会尝试重新启动按键监听。";
+    $("#permission-details").hidden = !requestedPermission;
+    $("#permission-pane").textContent = remapping.permissionPane;
+    $("#permission-summary").textContent = remapping.dragAuthorization ? "拖不进去，或列表里已有键位？" : "设置里的开关已打开？";
+    $("#permission-add").textContent = remapping.dragAuthorization
+      ? "把小窗里的「键位」拖进列表并打开开关。也可以点 + 添加下面这份 App。"
+      : "点 + 添加下面这个版本并打开开关。";
+    $("#current-version").textContent = `键位 ${remapping.version}`;
+    $("#current-app-path").textContent = remapping.appPath;
+    $("#check-permission").hidden = !requestedPermission;
+    $("#check-permission").disabled = busy;
+    $("#open-settings").hidden = !requestedPermission || remapping.dragAuthorization;
+    $("#open-settings").disabled = busy;
+  };
+
+  async function runAction(action, fields = {}) {
+    if (!action || runningAction) return;
+    runningAction = true;
+    window.showAppState(appState);
+    let actionError;
+    try {
+      window.showAppState(await request({ action, ...fields }));
+    } catch (error) {
+      actionError = error?.message ?? String(error);
+    } finally {
+      runningAction = false;
+      window.showAppState(appState);
+      if (actionError) {
+        $("#folder-error").hidden = false;
+        $("#folder-error").textContent = actionError;
+      }
+    }
+  }
+
+  async function writeRule(action, fields = {}) {
+    const deleting = action === "delete";
+    const button = $(deleting ? "#confirm-delete" : "#save");
+    if (button.disabled) return;
+    reportEditError("");
+    writingRule = true;
+    checkDraft();
+    button.textContent = deleting ? "正在删除…" : "正在保存…";
+    try {
+      const state = await request({ action, path: editingPath, revision: editingRevision, index, ...fields });
+      dialog.close();
+      window.showAppState(state);
+      $("#status").textContent = deleting ? "已删除规则" : "已保存";
+    } catch (error) {
+      reportEditError(error?.message ?? String(error));
+    } finally {
+      writingRule = false;
+      button.textContent = deleting ? "确认删除" : "保存规则";
+      checkDraft();
+    }
+  }
+
+  $("#confirm-delete").onclick = () => writeRule("delete");
+  $("form").onsubmit = (event) => {
+    event.preventDefault();
+    if (!$("#delete-confirmation").hidden) return;
+    const rule = { from: sourcePicker.value(), allowExtraModifiers: $("#allow-extra").checked };
+    if ($("#kind").value === "media") rule.media = $("#media").value;
+    else rule.to = targetPicker.value();
+    return writeRule("save", { rule });
+  };
+
+  const actions = {
+    "choose-folder": "chooseFolder", "create-empty": "createEmpty",
+    "create-example": "createExample", "cancel-new-file": "cancelNewFile", reload: "reload",
+    "check-permission": "check", "open-settings": "openSettings",
+    "settings-choose-folder": "chooseFolder", "open-login-settings": "openLoginSettings",
+    "open-keyboard-settings": "openKeyboardSettings",
+  };
+  for (const [id, action] of Object.entries(actions)) $(`#${id}`).onclick = () => runAction(action);
+  for (const button of document.querySelectorAll(".nav-button")) {
+    button.onclick = () => {
+      const page = button.dataset.page;
+      if (appState?.page !== page) runAction("navigate", { page });
+    };
+  }
+  $("#open-rule-settings").onclick = () => runAction("navigate", { page: "settings" });
+  $("#remapping-enabled").onchange = (event) => runAction(event.target.checked ? "enable" : "pause");
+  $("#show-in-menu-bar").onchange = (event) => runAction("setMenuBarVisible", { enabled: event.target.checked });
+  $("#launch-at-login").onchange = (event) => runAction("setLoginEnabled", { enabled: event.target.checked });
+  $("#remapping-action").onclick = () => runAction(appState.remapping.action);
+  runAction("state");
+</script>
+</body>
+</html>
