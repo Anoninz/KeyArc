@@ -2,13 +2,19 @@
 
 「键位」在 macOS 菜单栏运行。它能把按键和组合键改成另一个按键，也能发送播放、快进和音量等媒体键。把 `rules.json` 放进 iCloud Drive，几台 Mac 可以各自选中同一个文件夹。
 
-[项目主页](https://anoninz.github.io/KeyRemap/) · [下载发布版](https://github.com/Anoninz/KeyRemap/releases)
+[项目主页](https://anoninz.github.io/KeyRemap/) · [下载发布版](https://github.com/Anoninz/KeyRemap/releases/latest)
 
-## 从 ZIP 安装
+## 从 DMG 安装
 
-1. 解压 ZIP，把 `KeyRemap.app` 拖进「应用程序」，再从那里打开。
+1. 打开 GitHub 发布附件中的 DMG，把「键位」拖到同一个窗口里的 Applications，再从「应用程序」打开。
 2. 如果提示 Apple 无法验证「键位」，确认安装包来自可信来源且未经改动，然后点「完成」。打开「系统设置 → 隐私与安全性」，向下找到「安全性」，点「仍要打开」，再确认「打开」。 [Apple 的打开 App 说明](https://support.apple.com/zh-cn/102445)
 3. 在「键位」选择规则文件夹，再点「授权并启用」。共用规则的 Mac 选择同一个 iCloud 文件夹，各自在系统里完成授权。
+
+## 更新版本
+
+键位每天检查 GitHub，有新版时会自动下载 DMG。看到提示后点「打开安装包并退出」，把新版拖到 Applications，选择「替换」，再从「应用程序」打开。点「稍后」可以在「通用设置 → 软件更新」找到已下载的安装包。
+
+也可以在软件更新里点「检查更新」。从 0.2.11 或更早版本升级时，手动下载一次 DMG。自己签名安装的版本可以把新版先复制到临时文件夹，用原来的证书签名，再覆盖安装。
 
 ## 构建和开始使用
 
@@ -47,6 +53,8 @@ security find-identity -v -p codesigning
 ```
 
 将名字替换为钥匙串里的实际身份。同一台 Mac 更新时复用该身份。首次从临时签名切换到固定签名时，请按 App 中的步骤检查授权。
+
+打发布包时执行 `bash package-dmg.sh --signing-identity 'KeyRemap Local'`，将生成的 DMG 上传到对应的 `v<版本号>` GitHub Release。
 
 2026-12-01 在本机 macOS 27.2.1 上实测。用 `KeyRemap Local` 给 0.2.4 签名并完成辅助功能授权，再在原安装位置换成同签名的 0.2.5。0.2.5 在后台启动后直接显示「改键已启用」，并加载原有的 12 条规则。
 

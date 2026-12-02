@@ -373,6 +373,23 @@
       </div>
     </section>
 
+    <section class="settings-group" aria-labelledby="update-settings-title">
+      <h2 id="update-settings-title">软件更新</h2>
+      <div class="settings-card">
+        <div class="setting-row">
+          <div class="setting-copy">
+            <div id="update-version" class="field-title"></div>
+            <p id="update-status" class="hint" role="status"></p>
+          </div>
+          <div class="controls">
+            <button id="check-for-updates" type="button">检查更新</button>
+            <button id="open-update-package" type="button" hidden>打开安装包…</button>
+            <button id="open-latest-release" class="edit" type="button">发布页</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="settings-group" aria-labelledby="rule-location-title">
       <h2 id="rule-location-title">规则文件</h2>
       <div id="file-bar" class="settings-card" hidden>
@@ -707,6 +724,13 @@
     $("#remapping-enabled").disabled = busy || !hasRules;
     $("#remapping-hint").textContent = hasRules ? remapping.text : "有规则后即可启用。";
     $("#login-approval").hidden = !state.settings.loginNeedsApproval;
+    $("#update-version").textContent = `版本 ${remapping.version}`;
+    if ($("#update-status").textContent !== state.updates.status) {
+      $("#update-status").textContent = state.updates.status;
+    }
+    $("#check-for-updates").disabled = busy || state.updates.checking;
+    $("#open-update-package").hidden = !state.updates.ready;
+    $("#open-update-package").disabled = busy || state.updates.checking;
     const folderPath = model.path ? model.path.slice(0, model.path.lastIndexOf("/")) || "/" : "";
     $("#settings-rule-path").textContent = folderPath;
     $("#settings-rule-path").title = folderPath;
@@ -836,6 +860,8 @@
     "check-permission": "check", "open-settings": "openSettings",
     "settings-choose-folder": "chooseFolder", "open-login-settings": "openLoginSettings",
     "open-keyboard-settings": "openKeyboardSettings",
+    "check-for-updates": "checkForUpdates", "open-update-package": "openUpdatePackage",
+    "open-latest-release": "openLatestRelease",
   };
   for (const [id, action] of Object.entries(actions)) $(`#${id}`).onclick = () => runAction(action);
   for (const button of document.querySelectorAll(".nav-button")) {

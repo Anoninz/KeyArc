@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let checkItem = NSMenuItem(title: "重新检查", action: #selector(runMenuRemappingAction), keyEquivalent: "")
     private let pauseItem = NSMenuItem(title: "暂停改键", action: #selector(runMenuRemappingAction), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "登录时打开", action: #selector(toggleLogin), keyEquivalent: "")
+    private let updateItem = NSMenuItem(title: "安装已下载的新版…", action: #selector(showUpdateOffer), keyEquivalent: "")
     private var editor: EditorWindow?
     private var editorPage: EditorPage = .settings
     private var permissionGuide: PermissionGuide?
@@ -42,6 +43,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var authorizationRequested = false
     private var statusTimer: Timer?
     private var stateSerial = 0
+    private static let updateInterval: TimeInterval = 24 * 60 * 60
+    private var updateTimer: Timer?
+    private var updateStatus = "每天自动检查新版。"
+    private var checkingForUpdate = false
+    private var updatePackage: UpdatePackage?
+    private var presentingUpdateOffer = false
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    }
     private var wantsRemapping: Bool { preferences.bool(forKey: "remappingEnabled") }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -68,6 +78,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(item("改键规则…", action: #selector(showRules)))
         menu.addItem(item("设置…", action: #selector(showSettings)))
+        updateItem.target = self
+        menu.addItem(updateItem)
         menu.addItem(.separator())
         checkItem.representedObject = "check"
         pauseItem.representedObject = "pause"
@@ -93,6 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !launchedAtLogin {
             showSettings()
         }
+        startUpdateChecks()
     }
 
     private static func makeMenuBarIcon() -> NSImage {
@@ -153,6 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         statusTimer?.invalidate()
+        updateTimer?.invalidate()
         remapper.stop()
         DistributedNotificationCenter.default().removeObserver(self)
     }
@@ -287,6 +301,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case "openLoginSettings":
             SMAppService.openSystemSettingsLoginItems()
+        case "checkForUpdates":
+            checkForUpdates()
+        case "openUpdatePackage":
+            showUpdateOffer()
+        case "openLatestRelease":
+            guard NSWorkspace.shared.open(UpdatePackage.releases) else {
+                reply(nil, "无法打开 GitHub 发布页。")
+                return
+            }
         case "chooseFolder":
             chooseFolder()
         case "cancelNewFile":
@@ -340,6 +363,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         reply(editorState(), nil)
+    }
+
+    private func startUpdateChecks() {
+        if let saved = preferences.dictionary(forKey: "downloadedUpdate"),
+           let version = saved["version"] as? String, let digest = saved["digest"] as? String {
+            let package = UpdatePackage(version: version, digest: digest)
+            if UpdatePackage.isNewer(version, than: appVersion), package.isValid(at: package.url) {
+                updatePackage = package
+                updateStatus = "新版 \(version) 已下载。"
+                publishState()
+            }
+        }
+        let lastCheck = preferences.object(forKey: "lastUpdateCheck") as? Date ?? .distantPast
+        let nextCheck = max(Date(), lastCheck.addingTimeInterval(Self.updateInterval))
+        let timer = Timer(fire: nextCheck, interval: Self.updateInterval, repeats: true) { [weak self] _ in
+            self?.checkForUpdates()
+        }
+        updateTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func checkForUpdates() {
+        guard !checkingForUpdate, !presentingUpdateOffer else { return }
+        checkingForUpdate = true
+        updateStatus = "正在检查和下载更新…"
+        publishState()
+        Task { @MainActor in
+            do {
+                let previous = updatePackage
+                updatePackage = try await UpdatePackage.downloadNewer(than: appVersion)
+                if let package = updatePackage {
+                    preferences.set(["version": package.version, "digest": package.digest], forKey: "downloadedUpdate")
+                    updateStatus = "新版 \(package.version) 已下载。"
+                } else {
+                    preferences.removeObject(forKey: "downloadedUpdate")
+                    updateStatus = "当前已是最新版本。"
+                }
+                if let previous, previous.version != updatePackage?.version {
+                    try? FileManager.default.removeItem(at: previous.url)
+                }
+            } catch {
+                updateStatus = "暂时无法完成更新检查。请稍后再试。"
+            }
+            preferences.set(Date(), forKey: "lastUpdateCheck")
+            checkingForUpdate = false
+            publishState()
+            if let package = updatePackage,
+               preferences.string(forKey: "lastOfferedUpdate") != package.version {
+                showUpdateOffer()
+            }
+        }
+    }
+
+    @objc private func showUpdateOffer() {
+        guard !checkingForUpdate, !presentingUpdateOffer, let package = updatePackage else { return }
+        presentingUpdateOffer = true
+        preferences.set(package.version, forKey: "lastOfferedUpdate")
+        let alert = NSAlert()
+        alert.messageText = "键位 \(package.version) 已下载"
+        alert.informativeText = "打开安装包会退出当前「键位」。把窗口里的「键位」拖到 Applications，点「替换」，再打开新版。"
+        alert.addButton(withTitle: "打开安装包并退出")
+        alert.addButton(withTitle: "稍后")
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            self?.presentingUpdateOffer = false
+            if response == .alertFirstButtonReturn { self?.openUpdatePackage(package) }
+        }
+        if let window = editor?.window, window.isVisible, window.attachedSheet == nil {
+            alert.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            finish(alert.runModal())
+        }
+    }
+
+    private func openUpdatePackage(_ package: UpdatePackage) {
+        guard package.isValid(at: package.url), NSWorkspace.shared.open(package.url) else {
+            showAlert("无法打开安装包。可以重新检查更新，或到 GitHub 发布页下载。")
+            return
+        }
+        quit()
     }
 
     @objc private func runMenuRemappingAction(_ sender: NSMenuItem) {
@@ -471,12 +574,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "settings": ["showInMenuBar": statusItem.isVisible,
                              "launchAtLogin": loginStatus == .enabled || loginStatus == .requiresApproval,
                              "loginNeedsApproval": loginStatus == .requiresApproval],
+                "updates": ["status": updateStatus, "ready": updatePackage != nil, "checking": checkingForUpdate],
                 "rules": rules.editorData, "pendingFolder": pendingFolder?.path ?? "",
                 "choosingFolder": isChoosingFolder, "folderError": folderError,
                 "remapping": ["state": remappingState.rawValue, "text": remappingState.title,
                               "action": primaryAction, "button": primaryTitle, "requested": wantsRemapping,
                               "permissionPane": permissionPane, "dragAuthorization": dragAuthorization,
-                              "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
+                              "version": appVersion,
                               "appPath": Bundle.main.bundleURL.path]]
     }
 
@@ -490,6 +594,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pauseItem.isHidden = !canPausePending
         let loginStatus = SMAppService.mainApp.status
         loginItem.state = loginStatus == .requiresApproval ? .mixed : (loginStatus == .enabled ? .on : .off)
+        updateItem.isHidden = updatePackage == nil
+        updateItem.isEnabled = !checkingForUpdate
         editor?.updateState(editorState())
     }
 

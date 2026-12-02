@@ -19,7 +19,7 @@ app="$stage/KeyRemap.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$project/Info.plist" "$app/Contents/"
 cp "$project/Resources/rules-editor.html" "$project/Resources/example-rules.json" \
-   "$project/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/"
+   "$project/LICENSE" "$project/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/"
 
 xcrun --sdk macosx swiftc -swift-version 5 -O \
     -target "$(uname -m)-apple-macos27.0" \
