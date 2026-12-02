@@ -56,6 +56,12 @@ security find-identity -v -p codesigning
 
 打发布包时执行 `bash package-dmg.sh --signing-identity 'KeyRemap Local'`，将生成的 DMG 上传到对应的 `v<版本号>` GitHub Release。
 
+## GitHub Actions 打包
+
+`VERSION` 的一行包含发布版本和构建号。例如 `0.2.13 17` 表示发布版本 0.2.13、构建号 17。改这两个数字后，本机打包和 GitHub Actions 都会使用新版本。
+
+把 `VERSION` 的改动推到 `main`，Actions 会和最新的 GitHub Release 比较。只有发布版本更高时，才会在 GitHub 托管的 Mac 上打包。临时签名的测试 DMG 在该次运行的 **Artifacts**，正式发布包用本机固定签名的命令打包。
+
 2026-12-01 在本机 macOS 27.2.1 上实测。用 `KeyRemap Local` 给 0.2.4 签名并完成辅助功能授权，再在原安装位置换成同签名的 0.2.5。0.2.5 在后台启动后直接显示「改键已启用」，并加载原有的 12 条规则。
 
 ## 更新后显示「需要授权」
