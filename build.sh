@@ -10,6 +10,30 @@ if [[ $# -ne 0 ]]; then
     signing_identity="$2"
 fi
 
+if [[ "$signing_identity" != "-" ]]; then
+    identity_upper="$(printf '%s' "$signing_identity" | /usr/bin/tr '[:lower:]' '[:upper:]')"
+    identity_pattern='^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]]+"([^"]+)"(.*)$'
+    matched_valid=false
+    while IFS= read -r line; do
+        if [[ "$line" =~ $identity_pattern ]]; then
+            hash="$(printf '%s' "${BASH_REMATCH[1]}" | /usr/bin/tr '[:lower:]' '[:upper:]')"
+            name="${BASH_REMATCH[2]}"
+            status="${BASH_REMATCH[3]}"
+            if [[ "$hash" == "$identity_upper" || "$name" == "$signing_identity" || "$name" == *"$signing_identity"* ]]; then
+                if [[ "$status" == *CSSMERR_* ]]; then
+                    printf 'Signing identity %s is not usable:%s\n' "$signing_identity" "$status" >&2
+                    exit 1
+                fi
+                matched_valid=true
+            fi
+        fi
+    done < <(/usr/bin/security find-identity -v -p codesigning)
+    if [[ "$matched_valid" != true ]]; then
+        printf 'No valid code signing identity matched: %s\n' "$signing_identity" >&2
+        exit 1
+    fi
+fi
+
 project="$(cd "$(dirname "$0")" && pwd)"
 read -r version build_number extra < "$project/VERSION"
 version_format='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
