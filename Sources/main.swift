@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let preferences = UserDefaults.standard
     private let remapper = KeyboardRemapper()
+    private let mouseScroll = MouseScrollReverser()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let stateItem = NSMenuItem(title: "规则未就绪", action: nil, keyEquivalent: "")
     private let enableItem = NSMenuItem(title: "启用改键", action: #selector(runMenuRemappingAction), keyEquivalent: "")
@@ -53,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     }
     private var wantsRemapping: Bool { preferences.bool(forKey: "remappingEnabled") }
+    private var wantsMouseScrollReversal: Bool { preferences.bool(forKey: "reverseMouseScroll") }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launchEvent = NSAppleEventManager.shared().currentAppleEvent
@@ -168,6 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusTimer?.invalidate()
         updateTimer?.invalidate()
         remapper.stop()
+        mouseScroll.stop()
         DistributedNotificationCenter.default().removeObserver(self)
     }
 
@@ -287,6 +290,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             preferences.set(visible, forKey: "showInMenuBar")
             statusItem.isVisible = visible
+        case "setReverseMouseScroll":
+            guard let enabled = body["enabled"] as? Bool else {
+                reply(nil, "无法读取滚轮方向开关。")
+                return
+            }
+            if enabled {
+                guard hasInputPermission() else {
+                    reply(nil, "当前授权无法启用鼠标滚轮反转。")
+                    return
+                }
+                guard mouseScroll.start() else {
+                    reply(nil, "当前系统无法启动鼠标滚轮监听。")
+                    return
+                }
+            }
+            preferences.set(enabled, forKey: "reverseMouseScroll")
+            refreshRemapping()
         case "setLoginEnabled":
             guard let enabled = body["enabled"] as? Bool else {
                 reply(nil, "无法读取登录启动开关。")
@@ -489,7 +509,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshRemapping(retry: Bool = false) {
         let oldState = remappingState
         let oldPermission = permissionGranted
-        permissionGranted = rules.hasRules && hasInputPermission()
+        let oldMouseScrollState = mouseScroll.isRunning
+        let hasPermission = (rules.hasRules || wantsMouseScrollReversal) && hasInputPermission()
+        permissionGranted = rules.hasRules && hasPermission
+        if wantsMouseScrollReversal && hasPermission {
+            _ = mouseScroll.start()
+        } else {
+            mouseScroll.stop()
+        }
         if !rules.hasRules || !wantsRemapping {
             remapper.stop(releaseKeys: permissionGranted || oldPermission)
             remappingState = rules.hasRules ? .paused : .rules
@@ -520,7 +547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 break
             }
         }
-        if rules.hasRules, wantsRemapping {
+        if (rules.hasRules && wantsRemapping) || wantsMouseScrollReversal {
             if statusTimer == nil {
                 let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refreshRemapping() }
                 statusTimer = timer
@@ -533,7 +560,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if oldState != remappingState {
             NSLog("KeyRemap listening state: %@", remappingState.rawValue)
         }
-        if oldState != remappingState || oldPermission != permissionGranted { publishState() }
+        if oldState != remappingState || oldPermission != permissionGranted || oldMouseScrollState != mouseScroll.isRunning {
+            publishState()
+        }
     }
 
     private var primaryAction: String {
@@ -573,7 +602,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return ["serial": stateSerial, "page": editorPage.rawValue,
                 "settings": ["showInMenuBar": statusItem.isVisible,
                              "launchAtLogin": loginStatus == .enabled || loginStatus == .requiresApproval,
-                             "loginNeedsApproval": loginStatus == .requiresApproval],
+                             "loginNeedsApproval": loginStatus == .requiresApproval,
+                             "reverseMouseScroll": wantsMouseScrollReversal,
+                             "mouseScrollActive": mouseScroll.isRunning],
                 "updates": ["status": updateStatus, "ready": updatePackage != nil, "checking": checkingForUpdate],
                 "rules": rules.editorData, "pendingFolder": pendingFolder?.path ?? "",
                 "choosingFolder": isChoosingFolder, "folderError": folderError,

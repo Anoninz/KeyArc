@@ -343,6 +343,23 @@
       </details>
     </section>
 
+    <section class="settings-group" aria-labelledby="mouse-settings-title">
+      <h2 id="mouse-settings-title">鼠标</h2>
+      <div class="settings-card">
+        <div class="setting-row">
+          <div class="setting-copy">
+            <label id="reverse-mouse-scroll-label" class="field-title" for="reverse-mouse-scroll">反转鼠标垂直滚动</label>
+            <p id="mouse-scroll-status" class="hint" role="status" hidden>滚轮监听未启动。</p>
+            <p id="mouse-scroll-error" class="problem" role="status" hidden></p>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="reverse-mouse-scroll" role="switch" aria-labelledby="reverse-mouse-scroll-label">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+      </div>
+    </section>
+
     <section class="settings-group" aria-labelledby="launch-display-title">
       <h2 id="launch-display-title">启动与显示</h2>
       <div class="settings-card">
@@ -718,9 +735,11 @@
     }
     if (!runningAction) {
       $("#remapping-enabled").checked = hasRules && remapping.requested;
+      $("#reverse-mouse-scroll").checked = state.settings.reverseMouseScroll;
       $("#show-in-menu-bar").checked = state.settings.showInMenuBar;
       $("#launch-at-login").checked = state.settings.launchAtLogin;
     }
+    $("#mouse-scroll-status").hidden = !state.settings.reverseMouseScroll || state.settings.mouseScrollActive;
     $("#remapping-enabled").disabled = busy || !hasRules;
     $("#remapping-hint").textContent = hasRules ? remapping.text : "有规则后即可启用。";
     $("#login-approval").hidden = !state.settings.loginNeedsApproval;
@@ -734,7 +753,7 @@
     const folderPath = model.path ? model.path.slice(0, model.path.lastIndexOf("/")) || "/" : "";
     $("#settings-rule-path").textContent = folderPath;
     $("#settings-rule-path").title = folderPath;
-    for (const selector of ["#show-in-menu-bar", "#launch-at-login", "#open-login-settings", "#settings-choose-folder", "#reload"]) {
+    for (const selector of ["#reverse-mouse-scroll", "#show-in-menu-bar", "#launch-at-login", "#open-login-settings", "#settings-choose-folder", "#reload"]) {
       $(selector).disabled = busy;
     }
     $("#rules-setup-link").hidden = Boolean(model.path);
@@ -805,6 +824,7 @@
 
   async function runAction(action, fields = {}) {
     if (!action || runningAction) return;
+    if (action === "setReverseMouseScroll") $("#mouse-scroll-error").hidden = true;
     runningAction = true;
     window.showAppState(appState);
     let actionError;
@@ -816,8 +836,9 @@
       runningAction = false;
       window.showAppState(appState);
       if (actionError) {
-        $("#folder-error").hidden = false;
-        $("#folder-error").textContent = actionError;
+        const error = $(action === "setReverseMouseScroll" ? "#mouse-scroll-error" : "#folder-error");
+        error.hidden = false;
+        error.textContent = actionError;
       }
     }
   }
@@ -872,6 +893,7 @@
   }
   $("#open-rule-settings").onclick = () => runAction("navigate", { page: "settings" });
   $("#remapping-enabled").onchange = (event) => runAction(event.target.checked ? "enable" : "pause");
+  $("#reverse-mouse-scroll").onchange = (event) => runAction("setReverseMouseScroll", { enabled: event.target.checked });
   $("#show-in-menu-bar").onchange = (event) => runAction("setMenuBarVisible", { enabled: event.target.checked });
   $("#launch-at-login").onchange = (event) => runAction("setLoginEnabled", { enabled: event.target.checked });
   $("#remapping-action").onclick = () => runAction(appState.remapping.action);
