@@ -54,15 +54,21 @@ security find-identity -v -p codesigning
 
 将名字替换为钥匙串里的实际身份。同一台 Mac 更新时复用该身份。首次从临时签名切换到固定签名时，请按 App 中的步骤检查授权。
 
-打发布包时执行 `bash package-dmg.sh --signing-identity 'KeyRemap Local'`，将生成的 DMG 上传到对应的 `v<版本号>` GitHub Release。
+用自己的签名打包时执行 `bash package-dmg.sh --signing-identity 'KeyRemap Local'`，同样将名字替换为实际使用的身份。
 
-## GitHub Actions 打包
+2026-12-01 在本机 macOS 27.2.1 上实测。用 `KeyRemap Local` 给 0.2.4 签名并完成辅助功能授权，再在原安装位置换成同签名的 0.2.5。0.2.5 在后台启动后直接显示「改键已启用」，并加载原有的 12 条规则。
+
+## GitHub Actions 发版
 
 `VERSION` 的一行包含发布版本和构建号。例如 `0.2.13 17` 表示发布版本 0.2.13、构建号 17。改这两个数字后，本机打包和 GitHub Actions 都会使用新版本。
 
-把 `VERSION` 的改动推到 `main`，Actions 会和最新的 GitHub Release 比较。只有发布版本更高时，才会在 GitHub 托管的 Mac 上打包。临时签名的测试 DMG 在该次运行的 **Artifacts**，正式发布包用本机固定签名的命令打包。
+把 `VERSION` 的改动推到 `main`，Actions 会与最新的 GitHub Release 比较。发布版本更高时，GitHub 托管的 Mac 会使用 `KeyRemap Release` 签名打包。校验 DMG 里的 App 签名后，Actions 会发布对应的 Release。只改构建号会跳过打包。
 
-2026-12-01 在本机 macOS 27.2.1 上实测。用 `KeyRemap Local` 给 0.2.4 签名并完成辅助功能授权，再在原安装位置换成同签名的 0.2.5。0.2.5 在后台启动后直接显示「改键已启用」，并加载原有的 12 条规则。
+维护者可以在「Actions → Release DMG → Run workflow」验证当前版本的签名，签好的测试 DMG 在该次运行的 **Artifacts**。这条手动路径只用于验证。
+
+发版身份保存在 `release-signing` 环境中，只有 `main` 上的任务能使用。配置需要 Base64 编码的 PKCS#12 文件 `KEYREMAP_SIGNING_P12`、文件密码 `KEYREMAP_SIGNING_PASSWORD` 和公开的证书指纹变量 `KEYREMAP_SIGNING_SHA1`。维护者可从钥匙串中的 `KeyRemap Release` 导出同一身份，用于恢复发版配置。
+
+首次从旧签名覆盖升级到 `KeyRemap Release` 时，每台 Mac 按 App 提示重新授权一次。之后的 GitHub 发版沿用同一签名身份。
 
 ## 更新后显示「需要授权」
 

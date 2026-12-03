@@ -1,18 +1,25 @@
-name: Package DMG
+name: Release DMG
 
 on:
   push:
     branches: [main]
     paths: [VERSION]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: keyremap-release-${{ github.event_name }}
+  cancel-in-progress: false
+
 jobs:
   version:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       release: ${{ steps.compare.outputs.release }}
+      previous_tag: ${{ steps.compare.outputs.previous_tag }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -23,7 +30,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          latest=""
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          fi
           python3 - "$latest" <<'PY'
           import os
           from pathlib import Path
@@ -38,31 +48,119 @@ jobs:
           release, build = Path("VERSION").read_text().split()
           if not re.fullmatch(r"[1-9][0-9]*", build):
               raise SystemExit("VERSION must contain a positive build number")
-          latest = sys.argv[1].removeprefix("v")
-          if version_tuple(release) > version_tuple(latest):
+          release_version = version_tuple(release)
+          previous_tag = sys.argv[1]
+          if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" or (
+              release_version > version_tuple(previous_tag.removeprefix("v"))
+          ):
               with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                   print(f"release={release}", file=output)
+                  print(f"previous_tag={previous_tag}", file=output)
           else:
-              print(f"Skip packaging: {release} is not newer than {latest}")
+              print(f"Skip packaging: {release} is not newer than {previous_tag}")
           PY
 
   package:
     needs: version
     if: needs.version.outputs.release != ''
     runs-on: xcode-27
+    environment: release-signing
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Build DMG
+      - name: Sign and verify DMG
         id: package
         shell: bash
+        env:
+          SIGNING_P12: ${{ secrets.KEYREMAP_SIGNING_P12 }}
+          SIGNING_PASSWORD: ${{ secrets.KEYREMAP_SIGNING_PASSWORD }}
+          SIGNER: ${{ vars.KEYREMAP_SIGNING_SHA1 }}
         run: |
-          image="$(./package-dmg.sh)"
-          echo "path=$image" >> "$GITHUB_OUTPUT"
-      - name: Upload CI package
+          set -euo pipefail
+          if [[ -z "$SIGNING_P12" || -z "$SIGNING_PASSWORD" || ! "$SIGNER" =~ ^[0-9a-f]{40}$ ]]; then
+            printf '%s\n' 'Configure the signing identity in the release-signing environment.' >&2
+            exit 1
+          fi
+
+          signing_dir="$(mktemp -d "$RUNNER_TEMP/keyremap-signing.XXXXXXXX")"
+          keychain="$signing_dir/signing.keychain-db"
+          certificate="$signing_dir/signer.cer"
+          mountpoint="$signing_dir/image"
+          mounted=false
+          cleanup() {
+            if [[ "$mounted" == true ]]; then
+              /usr/bin/hdiutil detach "$mountpoint" >/dev/null || true
+            fi
+            /usr/bin/security delete-keychain "$keychain" >/dev/null 2>&1 || true
+            rm -rf "$signing_dir"
+          }
+          trap cleanup EXIT
+
+          keychain_password="$(/usr/bin/openssl rand -hex 32)"
+          (umask 077; printf '%s' "$SIGNING_P12" | /usr/bin/base64 -D > "$signing_dir/identity.p12")
+          /usr/bin/security create-keychain -p "$keychain_password" "$keychain"
+          /usr/bin/security set-keychain-settings -lut 1800 "$keychain"
+          /usr/bin/security unlock-keychain -p "$keychain_password" "$keychain"
+          /usr/bin/security import "$signing_dir/identity.p12" -f pkcs12 -k "$keychain" \
+            -P "$SIGNING_PASSWORD" -T /usr/bin/codesign
+          unset SIGNING_P12 SIGNING_PASSWORD
+          rm "$signing_dir/identity.p12"
+
+          /usr/bin/security find-certificate -p "$keychain" | /usr/bin/openssl x509 -outform DER > "$certificate"
+          actual_signer="$(/usr/bin/shasum -a 1 "$certificate" | cut -d ' ' -f 1)"
+          if [[ "$actual_signer" != "$SIGNER" ]]; then
+            printf '%s\n' 'The imported certificate does not match the expected signing identity.' >&2
+            exit 1
+          fi
+          sudo -n /usr/bin/security add-trusted-cert -d -r trustRoot -p codeSign \
+            -k /Library/Keychains/System.keychain "$certificate"
+          /usr/bin/security list-keychains -d user -s "$keychain"
+          /usr/bin/security set-key-partition-list -s -t private -S apple-tool:,apple: \
+            -k "$keychain_password" "$keychain"
+
+          image="$(./package-dmg.sh --signing-identity "$SIGNER")"
+          mkdir "$mountpoint"
+          /usr/bin/hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$image"
+          mounted=true
+          app="$mountpoint/KeyRemap.app"
+          /usr/bin/codesign --verify --strict "$app"
+          expected="identifier \"local.keyremap.KeyRemap\" and certificate leaf = H\"$SIGNER\""
+          requirement="$(/usr/bin/codesign -d -r- "$app" 2>&1 | sed -n 's/^designated => //p')"
+          if [[ "$requirement" != "$expected" ]]; then
+            printf '%s\n' 'The packaged app did not keep the expected signing requirement.' >&2
+            exit 1
+          fi
+          printf 'path=%s\n' "$image" >> "$GITHUB_OUTPUT"
+      - name: Upload verified package
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: KeyRemap-${{ needs.version.outputs.release }}-ci
+          name: KeyRemap-${{ needs.version.outputs.release }}
           path: ${{ steps.package.outputs.path }}
           if-no-files-found: error
+
+  publish:
+    needs: [version, package]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: KeyRemap-${{ needs.version.outputs.release }}
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.version.outputs.release }}
+          PREVIOUS_TAG: ${{ needs.version.outputs.previous_tag }}
+        run: |
+          set -euo pipefail
+          current_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          if [[ "$current_tag" != "$PREVIOUS_TAG" ]]; then
+            printf '%s\n' 'The latest release changed during packaging. Re-run the workflow to compare versions again.' >&2
+            exit 1
+          fi
+          gh release create "v$RELEASE_VERSION" "KeyRemap-$RELEASE_VERSION-macOS27-arm64.dmg" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "键位 $RELEASE_VERSION" --generate-notes --latest
