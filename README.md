@@ -4,6 +4,17 @@
 
 [项目主页](https://anoninz.github.io/KeyRemap/) · [下载发布版](https://github.com/Anoninz/KeyRemap/releases/latest)
 
+## 设计底线
+
+- 面向个人长期使用，保持轻量。改键由一个「键位」App 进程完成，额外常驻服务、独立的改键助手和键盘驱动都超出范围。
+- 沿用现有改键授权。需要额外授予「输入监控」的功能不采用。
+- 支持多台 Mac 共用一份规则，规则文件夹可以放在 iCloud Drive，包括同步的「文稿」文件夹。
+- 系统键盘设置由使用者选择。Caps Lock 改 Control 目前在系统设置中完成，由 App 管理临时系统映射的方案尚未选定。
+
+## 待做需求
+
+- 支持左、右 Ctrl、Option、Command 各自作为一颗独立的原键。例如，同一份规则可以把左 Ctrl 改成 Option，把右 Ctrl 改成 Command。目标是修饰键时，按住期间应能和别的键组成快捷键，松开时也应同步松开。
+
 ## 从 DMG 安装
 
 1. 打开 GitHub 发布附件中的 DMG，把「键位」拖到同一个窗口里的 Applications，再从「应用程序」打开。
