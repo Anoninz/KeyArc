@@ -42,7 +42,7 @@ final class PermissionGuide: NSWindowController {
         stack.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(stack)
         panel.contentView = container
-        panel.title = content == .retry ? "启动改键" : "授权改键"
+        panel.title = content == .retry ? "重新检查监听" : "授权键位"
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
             stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
@@ -59,7 +59,7 @@ final class PermissionGuide: NSWindowController {
 
         let firstControl: NSButton
         if content == .retry {
-            addMessage("已授权，改键还没启动", font: .systemFont(ofSize: 14, weight: .semibold))
+            addMessage("已授权，部分监听尚未启动", font: .systemFont(ofSize: 14, weight: .semibold))
             firstControl = NSButton(title: "重试", target: self, action: #selector(checkPermission))
             stack.addArrangedSubview(firstControl)
         } else {
@@ -181,7 +181,7 @@ final class PermissionGuide: NSWindowController {
     }
 
     static func showSuccess(near anchor: NSWindow?) {
-        let message = "授权成功，改键已启用"
+        let message = "键位已获得授权"
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 224, height: 52),
             styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
@@ -194,6 +194,7 @@ final class PermissionGuide: NSWindowController {
         panel.level = .floating
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let icon = NSImageView()
@@ -222,12 +223,31 @@ final class PermissionGuide: NSWindowController {
         } else {
             panel.center()
         }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        panel.alphaValue = reduceMotion ? 1 : 0
         panel.orderFrontRegardless()
+        if !reduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.15
+                panel.animator().alphaValue = 1
+            }
+        }
         NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested, userInfo: [
             .announcement: message,
             .priority: NSAccessibilityPriorityLevel.medium.rawValue,
         ])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { panel.close() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                panel.close()
+                return
+            }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.18
+                panel.animator().alphaValue = 0
+            } completionHandler: {
+                panel.close()
+            }
+        }
     }
 
     private static func settingsFrame(pid: pid_t) -> NSRect? {
@@ -315,6 +335,8 @@ private final class DraggableAppView: NSView, NSDraggingSource {
     private let appURL: URL
     private let iconView: NSImageView
     private var dragStart: NSPoint?
+    private var hoverTracking: NSTrackingArea?
+    private var isHovered = false
 
     init(appURL: URL) {
         self.appURL = appURL
@@ -323,8 +345,13 @@ private final class DraggableAppView: NSView, NSDraggingSource {
 
         let name = NSTextField(labelWithString: "键位")
         name.font = .systemFont(ofSize: 15, weight: .semibold)
+        let destination = NSTextField(labelWithString: "拖到列表 →")
+        destination.font = .systemFont(ofSize: 12, weight: .medium)
+        destination.textColor = .secondaryLabelColor
+        destination.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        let spacer = NSView()
         iconView.imageScaling = .scaleProportionallyDown
-        let row = NSStackView(views: [iconView, name])
+        let row = NSStackView(views: [iconView, name, spacer, destination])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 10
@@ -333,7 +360,7 @@ private final class DraggableAppView: NSView, NSDraggingSource {
         NSLayoutConstraint.activate([
             row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             row.centerYAnchor.constraint(equalTo: centerYAnchor),
-            row.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             iconView.widthAnchor.constraint(equalToConstant: 34),
             iconView.heightAnchor.constraint(equalTo: iconView.widthAnchor),
         ])
@@ -351,8 +378,27 @@ private final class DraggableAppView: NSView, NSDraggingSource {
         let outline = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 9, yRadius: 9)
         NSColor.controlBackgroundColor.setFill()
         outline.fill()
-        NSColor.separatorColor.setStroke()
+        (isHovered ? NSColor.controlAccentColor.withAlphaComponent(0.65) : .separatorColor).setStroke()
         outline.stroke()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        let tracking = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited],
+                                      owner: self, userInfo: nil)
+        hoverTracking = tracking
+        addTrackingArea(tracking)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {

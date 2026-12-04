@@ -2,10 +2,10 @@ import CoreGraphics
 import CoreServices
 import Foundation
 
-struct RuleError: LocalizedError {
-    let message: String
-    init(_ message: String) { self.message = message }
-    var errorDescription: String? { message }
+struct RuleDraft {
+    let source: String
+    let output: RuleOutput
+    let allowExtraModifiers: Bool
 }
 
 struct RuleDocument {
@@ -33,17 +33,16 @@ struct RuleDocument {
                     throw RuleError("请选择原按键。")
                 }
                 let from = try Shortcut(source, keyMap: keyMap)
-                let target: KeyRule.Target
+                let output: RuleOutput
+                // Older documents allow media to take precedence when both fields are present.
                 if let media = entry["media"] as? String {
-                    guard let code = MediaKey.codes[media] else {
-                        throw RuleError("未知媒体键「\(media)」。")
-                    }
-                    target = .media(code)
+                    output = .media(media)
                 } else if let to = entry["to"] as? String {
-                    target = .key(try Shortcut(to, keyMap: keyMap))
+                    output = .key(to)
                 } else {
                     throw RuleError("请选择目标按键。")
                 }
+                let target = try output.compile(keyMap: keyMap)
                 let allowExtra = entry["allowExtraModifiers"] as? Bool ?? from.modifiers.isEmpty
                 result[from.key, default: []].append(KeyRule(from: from, to: target, allowExtra: allowExtra))
             } catch {
@@ -51,6 +50,35 @@ struct RuleDocument {
             }
         }
         return result
+    }
+
+    func applying(_ change: EntryChange<RuleDraft>, keyMap: KeyMap) throws -> RuleDocument {
+        var updated = entries
+        switch change {
+        case .delete(let index):
+            guard entries.indices.contains(index) else { throw ConfigurationFileIssue.changed }
+            updated.remove(at: index)
+        case .save(let index, let draft):
+            if let index, !entries.indices.contains(index) { throw ConfigurationFileIssue.changed }
+            let from = try Shortcut(draft.source, keyMap: keyMap)
+            for (position, other) in entries.enumerated() where position != index {
+                guard let name = other["from"] as? String else { continue }
+                if try Shortcut(name, keyMap: keyMap) == from {
+                    throw RuleError("这组按键已有规则，可以在列表里编辑那一条。")
+                }
+            }
+            let previous = index.map { entries[$0] } ?? [:]
+            var entry = previous
+            entry["from"] = draft.source
+            entry["to"] = draft.output.keyText
+            entry["media"] = draft.output.mediaName
+            entry["allowExtraModifiers"] = draft.allowExtraModifiers == from.modifiers.isEmpty ? nil : draft.allowExtraModifiers
+            if NSDictionary(dictionary: previous).isEqual(to: entry) { return self }
+            if let index { updated[index] = entry } else { updated.append(entry) }
+        }
+        let data = try JSONSerialization.data(withJSONObject: updated, options: [.prettyPrinted, .sortedKeys])
+        let text = String(decoding: data, as: UTF8.self) + "\n"
+        return try RuleDocument(text: text, keyMap: keyMap)
     }
 }
 
@@ -64,31 +92,27 @@ struct RuleSnapshot {
 
     var editorData: [String: Any] {
         ["path": url?.path ?? "", "ready": document != nil, "revision": document?.text ?? "",
-         "rules": document?.entries ?? [], "problem": problem ?? "", "keys": keyMap.names, "media": MediaKey.choices]
-    }
-}
-
-private enum RuleFileIssue: LocalizedError {
-    case missing, downloading, changed
-
-    var errorDescription: String? {
-        switch self {
-        case .missing: return "找不到 rules.json。请确认文件已经同步到这台 Mac。"
-        case .downloading: return "正在等 iCloud 下载规则文件。"
-        case .changed: return "规则文件刚刚更新，请重新读取后再试。"
-        }
+         "rules": document?.entries ?? [], "problem": problem ?? "", "keys": keyMap.names,
+         "keysByANSIPosition": keyMap.namesByANSIPosition, "media": MediaKey.choices]
     }
 }
 
 final class RuleStore {
     enum FolderSelection { case opened, newFile }
 
-    private let queue = DispatchQueue(label: "local.keyremap.rules", qos: .userInitiated)
+    private let queue: DispatchQueue
+    let gestures: GestureStore
     private var snapshot: RuleSnapshot
     private var stream: FSEventStreamRef?
-    var onChange: ((RuleSnapshot) -> Void)?
+    var onChange: ((RuleSnapshot, GestureSnapshot) -> Void)?
 
-    init(snapshot: RuleSnapshot) { self.snapshot = snapshot }
+    init(snapshot: RuleSnapshot) {
+        let queue = DispatchQueue(label: "local.keyremap.rules", qos: .userInitiated)
+        self.queue = queue
+        self.snapshot = snapshot
+        gestures = GestureStore(queue: queue, rules: snapshot)
+        gestures.didChange = { [weak self] in self?.publish() }
+    }
 
     deinit { stopWatching() }
 
@@ -102,40 +126,33 @@ final class RuleStore {
     func selectFolder(_ folder: URL, completion: @escaping (Result<FolderSelection, Error>) -> Void) {
         perform(completion) {
             let file = folder.appendingPathComponent("rules.json")
-            do {
-                let document = try RuleDocument(text: self.read(file), keyMap: self.snapshot.keyMap)
-                self.open(file, document: document)
-                return .opened
-            } catch RuleFileIssue.missing {
-                return .newFile
-            }
+            guard let text = try ConfigurationFile.read(file) else { return .newFile }
+            let document = try RuleDocument(text: text, keyMap: self.snapshot.keyMap)
+            self.open(file, document: document)
+            return .opened
         }
     }
 
     func create(in folder: URL, example: URL?, completion: @escaping (Result<Void, Error>) -> Void) {
         perform(completion) {
             let file = folder.appendingPathComponent("rules.json")
-            let existing: String?
+            let document: RuleDocument
             do {
-                existing = try self.read(file)
-            } catch RuleFileIssue.missing {
-                existing = nil
-            }
-            if let existing {
-                self.open(file, document: try RuleDocument(text: existing, keyMap: self.snapshot.keyMap))
-                return
-            }
-            let text = try example.map { try String(contentsOf: $0, encoding: .utf8) } ?? "[]\n"
-            let document = try RuleDocument(text: text, keyMap: self.snapshot.keyMap)
-            do {
-                try self.coordinateWrite(to: file, options: []) { target in
-                    try Data(text.utf8).write(to: target, options: .withoutOverwriting)
+                document = try ConfigurationFile.coordinateWrite(to: file, options: []) { target in
+                    let keyMap = self.snapshot.keyMap
+                    if let existing = try ConfigurationFile.readForWrite(target) {
+                        return try RuleDocument(text: existing, keyMap: keyMap)
+                    }
+                    let text = try example.map { try String(contentsOf: $0, encoding: .utf8) } ?? "[]\n"
+                    let created = try RuleDocument(text: text, keyMap: keyMap)
+                    try ConfigurationFile.write(text, to: target, replacing: nil)
+                    return created
                 }
-                self.open(file, document: document)
-            } catch let error as CocoaError where error.code == .fileWriteFileExists {
-                let document = try RuleDocument(text: self.read(file), keyMap: self.snapshot.keyMap)
-                self.open(file, document: document)
+            } catch ConfigurationFileIssue.changed {
+                guard let text = try ConfigurationFile.read(file) else { throw ConfigurationFileIssue.changed }
+                document = try RuleDocument(text: text, keyMap: self.snapshot.keyMap)
             }
+            self.open(file, document: document)
         }
     }
 
@@ -160,106 +177,52 @@ final class RuleStore {
     }
 
     private func loadCurrent(force: Bool = false) {
-        guard let file = snapshot.url else {
-            if force { publish() }
-            return
-        }
+        let rulesChanged = loadRules(force: force)
+        let gesturesChanged = gestures.load(rules: snapshot, force: force)
+        if force || rulesChanged || gesturesChanged { publish() }
+    }
+
+    private func loadRules(force: Bool) -> Bool {
+        guard let file = snapshot.url else { return false }
         do {
-            let text = try read(file)
-            guard force || snapshot.problem != nil || snapshot.document?.text != text else { return }
+            guard let text = try ConfigurationFile.read(file) else {
+                throw ConfigurationFileIssue.missing(file.lastPathComponent)
+            }
+            guard force || snapshot.problem != nil || snapshot.document?.text != text else { return false }
             apply(try RuleDocument(text: text, keyMap: snapshot.keyMap))
         } catch {
             let message = error.localizedDescription
-            if force || message != snapshot.problem {
-                NSLog("KeyRemap rule load error: %@", message)
-                snapshot.problem = message
-                publish()
-            }
+            guard force || message != snapshot.problem else { return false }
+            NSLog("KeyRemap rule load error: %@", message)
+            snapshot.problem = message
         }
+        return true
     }
 
-    func update(_ message: [String: Any], completion: @escaping (Result<Void, Error>) -> Void) {
+    func update(_ change: EntryChange<RuleDraft>, at revision: DocumentRevision,
+                completion: @escaping (Result<Void, Error>) -> Void) {
         perform(completion) {
-            guard let file = self.snapshot.url, message["path"] as? String == file.path else {
-                throw RuleFileIssue.changed
-            }
+            let file = try revision.checkPath(self.snapshot.url)
             do {
-                let document = try self.coordinateWrite(to: file, options: .forReplacing) { target in
-                    let current = try self.readAvailableFile(target)
-                    let updated = try self.updateDocument(current, with: message)
+                let keyMap = self.snapshot.keyMap
+                let document = try ConfigurationFile.coordinateWrite(to: file, options: .forReplacing) { target in
+                    let current = try ConfigurationFile.readForWrite(target)
+                    try revision.checkContents(current)
+                    guard let current else { throw ConfigurationFileIssue.changed }
+                    let document = try RuleDocument(text: current, keyMap: keyMap)
+                    let updated = try document.applying(change, keyMap: keyMap)
                     if updated.text != current {
-                        guard try self.readAvailableFile(target) == current else { throw RuleFileIssue.changed }
-                        try Data(updated.text.utf8).write(to: target, options: .atomic)
+                        try ConfigurationFile.write(updated.text, to: target, replacing: current)
                     }
                     return updated
                 }
                 self.apply(document)
+                self.publish()
             } catch {
                 self.loadCurrent()
                 throw error
             }
         }
-    }
-
-    private func updateDocument(_ current: String, with message: [String: Any]) throws -> RuleDocument {
-        guard (message["revision"] as? String) == current else { throw RuleFileIssue.changed }
-        let keyMap = snapshot.keyMap
-        let document = try RuleDocument(text: current, keyMap: keyMap)
-
-        var entries = document.entries
-        let deleting = message["action"] as? String == "delete"
-        let index: Int
-        if message["index"] is NSNull, !deleting {
-            index = entries.count
-        } else if let value = message["index"] as? Int, entries.indices.contains(value) {
-            index = value
-        } else {
-            throw RuleError("找不到这条规则。请重新读取。")
-        }
-
-        if deleting {
-            entries.remove(at: index)
-            return try encode(entries, keyMap: keyMap)
-        }
-
-        guard let draft = message["rule"] as? [String: Any],
-              let source = draft["from"] as? String,
-              let allowExtra = draft["allowExtraModifiers"] as? Bool else {
-            throw RuleError("请选择原按键和目标按键。")
-        }
-        let from = try Shortcut(source, keyMap: keyMap)
-        for (position, other) in entries.enumerated() where position != index {
-            guard let name = other["from"] as? String else { continue }
-            if try Shortcut(name, keyMap: keyMap) == from {
-                throw RuleError("这组按键已有规则，可以在列表里编辑那一条。")
-            }
-        }
-
-        let previous = entries.indices.contains(index) ? entries[index] : [:]
-        var entry = previous
-        entry["from"] = source
-        if let media = draft["media"] as? String {
-            entry["media"] = media
-            entry["to"] = nil
-        } else if let to = draft["to"] as? String {
-            entry["to"] = to
-            entry["media"] = nil
-        } else {
-            throw RuleError("请选择目标按键。")
-        }
-        entry["allowExtraModifiers"] = allowExtra == from.modifiers.isEmpty ? nil : allowExtra
-
-        if NSDictionary(dictionary: previous).isEqual(to: entry) {
-            return document
-        }
-        if index == entries.count { entries.append(entry) } else { entries[index] = entry }
-        return try encode(entries, keyMap: keyMap)
-    }
-
-    private func encode(_ entries: [[String: Any]], keyMap: KeyMap) throws -> RuleDocument {
-        let data = try JSONSerialization.data(withJSONObject: entries, options: [.prettyPrinted, .sortedKeys])
-        let updated = String(decoding: data, as: UTF8.self) + "\n"
-        return try RuleDocument(text: updated, keyMap: keyMap)
     }
 
     private func perform<T>(_ completion: @escaping (Result<T, Error>) -> Void, work: @escaping () throws -> T) {
@@ -269,74 +232,23 @@ final class RuleStore {
         }
     }
 
-    private func read(_ url: URL) throws -> String {
-        var coordinationError: NSError?
-        var result: Result<String, Error>?
-        do {
-            try requestDownloadIfNeeded(url)
-            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { file in
-                result = Result { try self.readAvailableFile(file) }
-            }
-            if let coordinationError { throw coordinationError }
-            guard let result else { throw RuleError("暂时无法读取 rules.json。") }
-            return try result.get()
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-            let names = try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
-            if names.contains(".\(url.lastPathComponent).icloud") {
-                try? FileManager.default.startDownloadingUbiquitousItem(at: url)
-                throw RuleFileIssue.downloading
-            }
-            if names.contains(url.lastPathComponent) { throw RuleFileIssue.changed }
-            throw RuleFileIssue.missing
-        }
-    }
-
-    private func requestDownloadIfNeeded(_ url: URL) throws {
-        let values = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
-        if values?.isUbiquitousItem == true, values?.ubiquitousItemDownloadingStatus == .notDownloaded {
-            try? FileManager.default.startDownloadingUbiquitousItem(at: url)
-            throw RuleFileIssue.downloading
-        }
-    }
-
-    private func readAvailableFile(_ url: URL) throws -> String {
-        do {
-            return try String(contentsOf: url, encoding: .utf8)
-        } catch let error as CocoaError where error.code == .fileReadNoPermission {
-            throw RuleError("macOS 没有允许读取 rules.json。请重新选择规则文件夹。")
-        } catch {
-            throw error
-        }
-    }
-
-    private func coordinateWrite<T>(to url: URL, options: NSFileCoordinator.WritingOptions, work: (URL) throws -> T) throws -> T {
-        var coordinationError: NSError?
-        var result: Result<T, Error>?
-        NSFileCoordinator().coordinate(writingItemAt: url, options: options, error: &coordinationError) { file in
-            result = Result { try work(file) }
-        }
-        if let coordinationError { throw coordinationError }
-        guard let result else { throw RuleError("暂时无法保存 rules.json。") }
-        return try result.get()
-    }
-
     private func open(_ url: URL, document: RuleDocument) {
         snapshot.url = url
         watchFolder()
         apply(document)
-        loadCurrent()
+        loadCurrent(force: true)
     }
 
     private func apply(_ document: RuleDocument) {
         snapshot.document = document
         snapshot.problem = nil
         NSLog("KeyRemap loaded %d rules.", document.entries.count)
-        publish()
     }
 
     private func publish() {
         let state = snapshot
-        DispatchQueue.main.async { [weak self] in self?.onChange?(state) }
+        let gestureState = gestures.snapshot
+        DispatchQueue.main.async { [weak self] in self?.onChange?(state, gestureState) }
     }
 
     private func watchFolder() {

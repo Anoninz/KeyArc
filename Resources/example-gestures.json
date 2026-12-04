@@ -1,0 +1,9 @@
+[
+  { "gesture": "L",  "to": "cmd+[",       "name": "后退" },
+  { "gesture": "R",  "to": "cmd+]",       "name": "前进" },
+  { "gesture": "DR", "to": "cmd+w",       "name": "关闭标签页" },
+  { "gesture": "DL", "to": "cmd+shift+t", "name": "恢复关闭的标签页" },
+  { "gesture": "UD", "to": "cmd+r",       "name": "刷新" },
+  { "gesture": "UL", "to": "cmd+shift+[", "name": "上一个标签页" },
+  { "gesture": "UR", "to": "cmd+shift+]", "name": "下一个标签页" }
+]

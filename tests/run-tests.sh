@@ -1,0 +1,21 @@
+#!/bin/bash
+set -euo pipefail
+
+project="$(cd "$(dirname "$0")/.." && pwd)"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/keyremap-tests.XXXXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+
+xcrun --sdk macosx swiftc -swift-version 5 \
+    -target "$(uname -m)-apple-macos27.0" \
+    -module-cache-path "$scratch/module-cache" \
+    "$project/Sources/ConfigurationFile.swift" \
+    "$project/Sources/EventTap.swift" \
+    "$project/Sources/GestureStore.swift" \
+    "$project/Sources/KeyboardRemapper.swift" \
+    "$project/Sources/KeyMap.swift" \
+    "$project/Sources/MediaKey.swift" \
+    "$project/Sources/MouseGestureRecognizer.swift" \
+    "$project/Sources/RuleStore.swift" \
+    "$project/tests/KeyRemapTests.swift" -o "$scratch/KeyRemapTests"
+
+"$scratch/KeyRemapTests" "$project/Resources"

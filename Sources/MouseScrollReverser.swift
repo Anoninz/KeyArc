@@ -22,54 +22,23 @@ final class MouseScrollReverser {
     // IOHID scroll event type (6), vertical field (1).
     private static let hidVerticalField: UInt32 = (6 << 16) | 1
 
-    private var port: CFMachPort?
-    private var source: CFRunLoopSource?
     private var mouseSenders: [UInt64: Bool] = [:]
-
-    deinit { stop() }
-
-    var isRunning: Bool {
-        guard let port, CFMachPortIsValid(port) else { return false }
-        return CGEvent.tapIsEnabled(tap: port)
+    private lazy var tap = EventTap(events: [.scrollWheel]) { [weak self] _, _, event in
+        self?.reverseMouseScroll(event)
+        return event
     }
 
-    private static let callback: CGEventTapCallBack = { _, type, event, context in
-        guard let context else { return Unmanaged.passUnretained(event) }
-        let reverser = Unmanaged<MouseScrollReverser>.fromOpaque(context).takeUnretainedValue()
-        if type == .scrollWheel {
-            reverser.reverseMouseScroll(event)
-        } else if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput,
-                  let port = reverser.port {
-            CGEvent.tapEnable(tap: port, enable: true)
-        }
-        return Unmanaged.passUnretained(event)
-    }
+    var isRunning: Bool { tap.isRunning }
 
+    @discardableResult
     func start() -> Bool {
         if isRunning { return true }
         stop()
-        guard Self.hid != nil,
-              let port = CGEvent.tapCreate(
-                tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                eventsOfInterest: 1 << CGEventType.scrollWheel.rawValue, callback: Self.callback,
-                userInfo: Unmanaged.passUnretained(self).toOpaque()
-              ), let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
-            return false
-        }
-        self.port = port
-        self.source = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: port, enable: true)
-        if isRunning { return true }
-        stop()
-        return false
+        return Self.hid != nil && tap.start()
     }
 
     func stop() {
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        if let port { CFMachPortInvalidate(port) }
-        source = nil
-        port = nil
+        tap.stop()
         mouseSenders.removeAll()
     }
 

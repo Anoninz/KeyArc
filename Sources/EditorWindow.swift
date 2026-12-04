@@ -20,15 +20,34 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
         webView = WKWebView(frame: .zero, configuration: configuration)
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 760, height: 596),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false
         )
         super.init(window: window)
         window.title = "键位"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
         window.contentMinSize = NSSize(width: 450, height: 390)
         window.center()
         window.delegate = self
-        window.contentView = webView
+
+        let content = NSView()
+        let dragStrip = WindowDragStrip()
+        for view in [webView, dragStrip] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(view)
+        }
+        window.contentView = content
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: content.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            dragStrip.topAnchor.constraint(equalTo: content.topAnchor),
+            dragStrip.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 78),
+            dragStrip.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            dragStrip.heightAnchor.constraint(equalToConstant: 28),
+        ])
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "keyboardRules")
         webView.navigationDelegate = self
         webView.loadFileURL(asset, allowingReadAccessTo: asset.deletingLastPathComponent())
@@ -67,5 +86,13 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
             return
         }
         handleRequest(body, replyHandler)
+    }
+}
+
+private final class WindowDragStrip: NSView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
     }
 }

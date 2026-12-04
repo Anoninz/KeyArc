@@ -34,6 +34,12 @@ enum MediaKey {
         "NUM_LOCK": Int(NX_KEYTYPE_NUM_LOCK),
     ]
 
+    static func label(for name: String) -> String {
+        let labels = ["PLAY": "播放 / 暂停", "FAST": "快进", "REWIND": "快退", "NEXT": "下一首",
+                      "PREVIOUS": "上一首", "SOUND_DOWN": "降低音量", "SOUND_UP": "提高音量", "MUTE": "静音"]
+        return labels[name] ?? name
+    }
+
     static func makeEvent(code: Int, isDown: Bool) -> CGEvent? {
         let state = isDown ? keyDownState : keyUpState
         let nsEvent = NSEvent.otherEvent(with: .systemDefined,

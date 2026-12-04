@@ -7,6 +7,7 @@ import Foundation
 struct KeyMap {
     private let namesToCodes: [String: Int]
     let names: [String]
+    let namesByANSIPosition: [String: String]
 
     init(characters: [(Int, String)] = []) {
         let layout = characters.isEmpty ? Self.ansiUSCharacters.map { ($0.1, $0.0) } : characters
@@ -33,6 +34,15 @@ struct KeyMap {
         names = Array(Set(fixed + characters)).filter {
             !modifierKeys.contains($0) && !$0.contains("+")
         }.sorted()
+        let selectable = Set(names)
+        var nameByCode: [Int: String] = [:]
+        for (code, name) in layout where selectable.contains(name) && byName[name] == code {
+            nameByCode[code] = name
+        }
+        namesByANSIPosition = Dictionary(uniqueKeysWithValues: Self.ansiUSCharacters.compactMap { position, code in
+            guard let name = nameByCode[code] else { return nil }
+            return (position, name)
+        })
     }
 
     func code(for name: String) -> CGKeyCode? {

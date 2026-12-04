@@ -1,0 +1,258 @@
+import CoreGraphics
+import Foundation
+
+private struct TestFailure: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+private func expect(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
+    guard try condition() else { throw TestFailure(message: message) }
+}
+
+private func expectError(_ message: String, _ work: () throws -> Void) throws {
+    do {
+        try work()
+    } catch {
+        return
+    }
+    throw TestFailure(message: message)
+}
+
+private func expectConflict(_ message: String, _ work: () throws -> Void) throws {
+    do {
+        try work()
+    } catch ConfigurationFileIssue.changed {
+        return
+    }
+    throw TestFailure(message: message)
+}
+
+private func waitFor(_ message: String, _ condition: () -> Bool) throws {
+    let until = Date().addingTimeInterval(6)
+    while !condition() && Date() < until {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+    }
+    try expect(condition(), message)
+}
+
+private func runStoreOperation(
+    _ operation: (@escaping (Result<Void, Error>) -> Void) -> Void
+) throws {
+    var result: Result<Void, Error>?
+    operation { result = $0 }
+    try waitFor("Timed out waiting for a store operation") { result != nil }
+    try result!.get()
+}
+
+@main
+private struct KeyRemapTests {
+    static func main() {
+        let resources = URL(fileURLWithPath: CommandLine.arguments[1])
+        do {
+            try testRecognizer()
+            print("PASS MouseGestureRecognizer")
+            try testRemapper()
+            print("PASS KeyboardRemapper")
+            try testDocuments(resources: resources)
+            print("PASS RuleDocument and GestureDocument")
+            try testStores(resources: resources)
+            print("PASS coordinated stores, revisions, fallback, and FSEvents")
+        } catch {
+            FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8))
+            exit(1)
+        }
+    }
+
+    private static func testRecognizer() throws {
+        var recognizer = MouseGestureRecognizer()
+        func recognize(_ points: [CGPoint]) -> MouseGestureRecognizer.Outcome? {
+            recognizer.begin(at: .zero)
+            for point in points.dropLast() { recognizer.move(to: point) }
+            return recognizer.end(at: points.last ?? .zero)
+        }
+        try expect(recognize([CGPoint(x: -18, y: 0)]) == .completed([.left]), "Left at exactly 18 pt")
+        try expect(recognize([CGPoint(x: 18, y: 0)]) == .completed([.right]), "Right at exactly 18 pt")
+        try expect(recognize([CGPoint(x: 0, y: -18)]) == .completed([.up]), "Quartz negative Y is up")
+        try expect(recognize([CGPoint(x: 0, y: 18)]) == .completed([.down]), "Quartz positive Y is down")
+        try expect(recognize([CGPoint(x: 9, y: 8), CGPoint(x: -9, y: -8), .zero]) == .passthroughClick,
+                   "Short jitter must replay as a click")
+        try expect(recognize([CGPoint(x: 12, y: 12)]) == .passthroughClick, "Diagonal 17 pt must remain a click")
+        try expect(recognize([CGPoint(x: 0, y: 18), CGPoint(x: 0, y: 300), CGPoint(x: 0, y: 301),
+                              CGPoint(x: 0, y: 274), CGPoint(x: 0, y: 273)]) == .completed([.down, .up]),
+                   "A long drag advances its anchor, and reverses at 28 pt")
+        try expect(recognize([CGPoint(x: 0, y: 300), CGPoint(x: 30, y: 300), CGPoint(x: 30, y: 272),
+                              CGPoint(x: 2, y: 272), CGPoint(x: 2, y: 320)]) == .completed([.down, .right, .up, .left]),
+                   "Turns are recorded in order and stop at four steps")
+        recognizer.begin(at: .zero)
+        recognizer.move(to: CGPoint(x: 100, y: 0))
+        recognizer.cancel()
+        try expect(recognizer.sequence.isEmpty, "Cancel clears the sequence")
+        try expect(recognizer.end(at: CGPoint(x: 100, y: 15)) == nil, "Cancelled drag has no outcome")
+        try expect(recognize([.zero]) == .passthroughClick, "A new right click works after cancellation")
+    }
+
+    private static func testRemapper() throws {
+        let map = KeyMap()
+        let from = try Shortcut("cmd+f", keyMap: map)
+        let escape = try Shortcut("escape", keyMap: map)
+        let tab = try Shortcut("tab", keyMap: map)
+        let remapper = KeyboardRemapper()
+        remapper.rules[from.key] = [KeyRule(from: from, to: .key(escape), allowExtra: false)]
+
+        func commandF(_ down: Bool) -> CGEvent {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: from.key, keyDown: down)!
+            event.flags = .maskCommand
+            return event
+        }
+
+        for type in [CGEventType.keyDown, .keyUp] {
+            let event = commandF(type == .keyDown)
+            SyntheticEvent.mark(event)
+            guard case .keyboard(let output) = remapper.transform(event, type: type) else {
+                throw TestFailure(message: "Synthetic event was not passed through")
+            }
+            try expect(output === event && output.flags == .maskCommand && keyCode(output) == from.key,
+                       "Synthetic ⌘F keeps its identity, key and flags")
+        }
+
+        let recordedDown = commandF(true)
+        _ = remapper.transform(recordedDown, type: .keyDown, recording: true)
+        try expect(keyCode(recordedDown) == from.key && recordedDown.flags == .maskCommand,
+                   "Recording receives a physical shortcut before it is remapped")
+        let recordedUp = commandF(false)
+        _ = remapper.transform(recordedUp, type: .keyUp)
+        try expect(keyCode(recordedUp) == from.key, "Leaving recording does not pair an unmapped press with a mapped release")
+
+        let physicalDown = commandF(true)
+        _ = remapper.transform(physicalDown, type: .keyDown)
+        try expect(keyCode(physicalDown) == escape.key && !physicalDown.flags.contains(.maskCommand),
+                   "Physical ⌘F remaps to Escape")
+
+        remapper.rules[from.key] = [KeyRule(from: from, to: .key(tab), allowExtra: false)]
+        let syntheticUp = commandF(false)
+        SyntheticEvent.mark(syntheticUp)
+        _ = remapper.transform(syntheticUp, type: .keyUp)
+        try expect(keyCode(syntheticUp) == from.key, "Synthetic key-up leaves an in-progress physical mapping alone")
+        let physicalUp = commandF(false)
+        physicalUp.flags = []
+        _ = remapper.transform(physicalUp, type: .keyUp, recording: true)
+        try expect(keyCode(physicalUp) == escape.key, "Key-up uses the mapping captured on physical down")
+
+        let nextDown = commandF(true)
+        _ = remapper.transform(nextDown, type: .keyDown)
+        try expect(keyCode(nextDown) == tab.key, "Next physical key-down uses the current rule")
+
+        let a = Int(map.code(for: "a")!)
+        let q = Int(map.code(for: "q")!)
+        let layout = KeyMap(characters: [(a, "q"), (q, "a")])
+        try expect(layout.namesByANSIPosition["a"] == "q" && layout.code(for: "q") == CGKeyCode(a),
+                   "Recording uses the active layout's unmodified name for a physical key")
+    }
+
+    private static func keyCode(_ event: CGEvent) -> CGKeyCode {
+        CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+    }
+
+    private static func testDocuments(resources: URL) throws {
+        let keyMap = KeyMap()
+        let keyboardText = try String(contentsOf: resources.appendingPathComponent("example-rules.json"), encoding: .utf8)
+        let keyboard = try RuleDocument(text: keyboardText, keyMap: keyMap)
+        try expect(keyboard.entries.count == 12 && keyboard.text == keyboardText, "Legacy example array remains intact")
+        let legacy = try RuleDocument(text: """
+            [{"from":"f9","media":"PLAY","to":"ignored","futureField":"keep"},{"from":"a","to":"b"}]
+            """, keyMap: keyMap)
+        let f9 = try Shortcut("f9", keyMap: keyMap)
+        guard case .some(.media) = legacy.compiled[f9.key]?.first?.to else {
+            throw TestFailure(message: "Legacy keyboard media target must take precedence")
+        }
+        let replaced = try legacy.applying(.save(index: 0, RuleDraft(source: "f9", output: .key("f10"), allowExtraModifiers: true)),
+                                            keyMap: keyMap)
+        try expect(replaced.entries[0]["futureField"] as? String == "keep" && replaced.entries[0]["media"] == nil,
+                   "Editing a keyboard rule preserves extra fields and clears old target")
+        for invalid in ["{", "{}", #"[{"from":"f9","to":"invalid-not-a-key"}]"#] {
+            try expectError("Invalid keyboard rule must fail: \(invalid)") { _ = try RuleDocument(text: invalid, keyMap: keyMap) }
+        }
+
+        let gesturesURL = resources.appendingPathComponent("example-gestures.json")
+        let gestureText = try String(contentsOf: gesturesURL, encoding: .utf8)
+        let examples = try GestureDocument(text: gestureText, keyMap: keyMap)
+        try expect(examples.entries.map(\.gesture) == ["L", "R", "DR", "DL", "UD", "UL", "UR"], "The example contains seven gestures")
+        try expect(examples.compiled.count == 7, "All examples compile")
+        let missing = try GestureDocument(text: nil, keyMap: keyMap)
+        try expect(missing.text == nil && missing.entries.isEmpty && missing.compiled.isEmpty, "Missing gestures document is empty")
+        let muted = try GestureDocument(text: #"[{"gesture":"R","media":"MUTE","enabled":false}]"#, keyMap: keyMap)
+        try expect(muted.entries.count == 1 && muted.compiled.isEmpty, "A disabled gesture is editable and never dispatched")
+        let imported = try muted.importing(examples, keyMap: keyMap)
+        try expect(imported.entries.count == 7 && imported.compiled.count == 6 && imported.entries.first?.media == "MUTE",
+                   "Import fills missing directions and preserves custom actions and disabled rules")
+        for invalid in ["{", "{}", #"[{"gesture":"UU","to":"cmd+a"}]"#,
+                        #"[{"gesture":"UDLRL","to":"cmd+a"}]"#, #"[{"gesture":"X","to":"cmd+a"}]"#,
+                        #"[{"gesture":"l","to":"cmd+a"}]"#, #"[{"gesture":"","to":"cmd+a"}]"#,
+                        #"[{"gesture":"L","to":"cmd+a","media":"PLAY"}]"#, #"[{"gesture":"L"}]"#,
+                        #"[{"gesture":"L","media":"BOGUS"}]"#, #"[{"gesture":"L","to":"cmd+bogus"}]"#,
+                        #"[{"gesture":"L","media":"PLAY","enabled":"false"}]"#,
+                        #"[{"gesture":"L","media":"PLAY","enabled":false},{"gesture":"L","to":"cmd+a"}]"#] {
+            try expectError("Invalid gesture must fail: \(invalid)") { _ = try GestureDocument(text: invalid, keyMap: keyMap) }
+        }
+    }
+
+    private static func testStores(resources: URL) throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("KeyRemapTests-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let rulesURL = folder.appendingPathComponent("rules.json")
+        let gesturesURL = folder.appendingPathComponent("gestures.json")
+        let keyboardText = "[]\n"
+        try Data(keyboardText.utf8).write(to: rulesURL)
+        let keyMap = KeyMap()
+        let store = RuleStore(snapshot: RuleSnapshot(url: rulesURL, keyMap: keyMap))
+        var rules: RuleSnapshot?
+        var gestures: GestureSnapshot?
+        store.onChange = {
+            rules = $0
+            gestures = $1
+        }
+        store.start()
+        try waitFor("The shared folder must load empty keyboard and gesture documents") {
+            rules?.document?.entries.isEmpty == true && gestures?.document?.entries.isEmpty == true
+        }
+        try expect(gestures?.problem == nil && !FileManager.default.fileExists(atPath: gesturesURL.path), "Loading must not write gestures.json")
+        let missing = DocumentRevision(path: gesturesURL.path, text: "")
+        let examples = resources.appendingPathComponent("example-gestures.json")
+        try runStoreOperation { store.gestures.importExamples(from: examples, at: missing, completion: $0) }
+        let firstGestureText = try String(contentsOf: gesturesURL, encoding: .utf8)
+        try expect(gestures?.document?.entries.count == 7, "First import atomically creates the file")
+        try expect(try String(contentsOf: rulesURL, encoding: .utf8) == keyboardText, "Gesture import cannot change the keyboard document")
+        try expectConflict("A draft from before first creation must be rejected") {
+            try runStoreOperation { store.gestures.update(.delete(index: 0), at: missing, completion: $0) }
+        }
+        let ruleRevision = DocumentRevision(path: rulesURL.path, text: keyboardText)
+        let wrongPath = DocumentRevision(path: gesturesURL.path, text: keyboardText)
+        let key = RuleDraft(source: "cmd+f", output: .key("escape"), allowExtraModifiers: false)
+        try expectConflict("A keyboard write targeting another file must be rejected") {
+            try runStoreOperation { store.update(.save(index: nil, key), at: wrongPath, completion: $0) }
+        }
+        try runStoreOperation { store.update(.save(index: nil, key), at: ruleRevision, completion: $0) }
+        try expect(rules?.document?.entries.count == 1, "Typed keyboard save persists normally")
+        try expectConflict("A stale keyboard revision must be rejected") {
+            try runStoreOperation { store.update(.delete(index: 0), at: ruleRevision, completion: $0) }
+        }
+
+        let replacement = #"[{"gesture":"D","media":"MUTE","name":"Mute"}]"# + "\n"
+        try Data(replacement.utf8).write(to: gesturesURL, options: .atomic)
+        try waitFor("Shared folder watcher must reload an external gesture edit") { gestures?.document?.text == replacement }
+        let stale = DocumentRevision(path: gesturesURL.path, text: firstGestureText)
+        try expectConflict("A stale gesture revision must be rejected") {
+            try runStoreOperation { store.gestures.update(.delete(index: 0), at: stale, completion: $0) }
+        }
+        try Data("{ invalid".utf8).write(to: gesturesURL, options: .atomic)
+        try waitFor("Invalid synced gestures must publish a problem") { gestures?.problem != nil }
+        try expect(gestures?.document?.text == replacement && gestures?.document?.compiled["D"] != nil,
+                   "Invalid edit keeps the last valid gesture mapping")
+        try FileManager.default.removeItem(at: gesturesURL)
+        try waitFor("An externally removed gestures file becomes a valid empty document") {
+            gestures?.document?.entries.isEmpty == true && gestures?.problem == nil
+        }
+    }
+}

@@ -100,61 +100,37 @@ final class KeyboardRemapper {
     }
 
     var rules: [CGKeyCode: [KeyRule]] = [:]
+    var isRecordingShortcut: (() -> Bool)?
 
     private var pressed: [CGKeyCode: KeyRule] = [:]
-    private var port: CFMachPort?
-    private var source: CFRunLoopSource?
-    var isRunning: Bool {
-        guard let port, CFMachPortIsValid(port) else { return false }
-        return CGEvent.tapIsEnabled(tap: port)
-    }
-
-    private static let callback: CGEventTapCallBack = { _, type, event, userInfo in
-        guard let userInfo else { return Unmanaged.passUnretained(event) }
-        let remapper = Unmanaged<KeyboardRemapper>.fromOpaque(userInfo).takeUnretainedValue()
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let port = remapper.port { CGEvent.tapEnable(tap: port, enable: true) }
-            return Unmanaged.passUnretained(event)
-        }
-        switch remapper.transform(event, type: type) {
+    private lazy var tap = EventTap(events: [.keyDown, .keyUp], recover: { [weak self] in
+        self?.releasePressedKeys(post: true)
+    }) { [weak self] _, type, event in
+        guard let self else { return event }
+        switch self.transform(event, type: type, recording: self.isRecordingShortcut?() == true) {
         case .keyboard(let output):
-            return Unmanaged.passUnretained(output)
+            return output
         case .media(let output):
             output.post(tap: .cghidEventTap)
             return nil
         }
     }
 
+    var isRunning: Bool { tap.isRunning }
+
+    @discardableResult
     func start() -> Bool {
         if isRunning { return true }
         stop()
-        let events: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
-        guard let port = CGEvent.tapCreate(
-            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-            eventsOfInterest: events, callback: Self.callback,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ), let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
-            return false
-        }
-        self.port = port
-        self.source = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: port, enable: true)
-        guard isRunning else {
-            stop(releaseKeys: false)
-            return false
-        }
-        return true
+        return tap.start()
     }
 
     func stop(releaseKeys: Bool = true) {
-        guard let port else { return }
-        if CFMachPortIsValid(port) { CGEvent.tapEnable(tap: port, enable: false) }
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        CFMachPortInvalidate(port)
-        self.port = nil
-        source = nil
+        tap.stop()
+        releasePressedKeys(post: releaseKeys)
+    }
 
+    private func releasePressedKeys(post releaseKeys: Bool) {
         defer { pressed.removeAll() }
         guard releaseKeys, !pressed.isEmpty else { return }
         let held = Modifiers.held(in: CGEventSource.flagsState(.combinedSessionState))
@@ -171,14 +147,20 @@ final class KeyboardRemapper {
                 release = MediaKey.makeEvent(code: code, isDown: false)
                 if let release { release.flags = Modifiers.replacing(release.flags, with: extra) }
             }
-            release?.post(tap: .cghidEventTap)
+            if let release {
+                SyntheticEvent.mark(release)
+                release.post(tap: .cghidEventTap)
+            }
         }
     }
 
     // Keep the original mapping until key-up, even if the rules or held modifiers change.
-    func transform(_ event: CGEvent, type: CGEventType) -> Result {
-        guard type == .keyDown || type == .keyUp else { return .keyboard(event) }
+    func transform(_ event: CGEvent, type: CGEventType, recording: Bool = false) -> Result {
+        guard !SyntheticEvent.contains(event), type == .keyDown || type == .keyUp else {
+            return .keyboard(event)
+        }
         let key = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        if recording && pressed[key] == nil { return .keyboard(event) }
         let candidates = rules[key]
         guard candidates != nil || pressed[key] != nil else { return .keyboard(event) }
         let held = Modifiers.held(in: event.flags)
