@@ -327,6 +327,28 @@
   #gesture-table .gesture-direction { color: var(--accent); white-space: nowrap; }
   #gesture-table td:last-child .controls { justify-content: flex-end; }
   #gesture-table .gesture-disabled { font-size: 11px; color: var(--muted); }
+  .excluded-add { display: flex; gap: 7px; align-items: center; padding: 12px 15px; }
+  .excluded-add input {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 30px;
+    padding: 4px 9px;
+    border: 1px solid var(--separator);
+    border-radius: 6px;
+    background: var(--subtle);
+  }
+  .excluded-row {
+    min-height: 52px;
+    padding: 9px 15px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-top: 1px solid var(--separator);
+  }
+  .excluded-meta { min-width: 0; display: grid; gap: 1px; }
+  .excluded-bundle { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+  .excluded-empty { padding: 14px 15px; border-top: 1px solid var(--separator); color: var(--muted); font-size: 12px; margin: 0; }
   .setting-copy .problem { color: var(--error); }
 
 
@@ -484,7 +506,7 @@
     <div id="gesture-list-header" class="page-header" hidden>
       <h2>手势规则</h2>
       <div class="controls">
-        <button id="import-gestures" type="button">导入 7 条常用手势</button>
+        <button id="import-gestures" type="button">导入 8 条常用手势</button>
         <button id="add-gesture" class="primary" type="button">添加手势</button>
       </div>
     </div>
@@ -495,6 +517,24 @@
         <tbody id="gesture-rows"></tbody>
       </table>
     </div>
+    <section id="gesture-exclusions" class="settings-group" aria-labelledby="excluded-apps-title" hidden>
+      <div class="page-header">
+        <div>
+          <h2 id="excluded-apps-title">排除应用</h2>
+          <p class="hint" style="margin:2px 0 0;font-size:12px;">在以下应用处于前台时自动跳过右键手势，适合游戏、3D 软件或远程桌面。</p>
+        </div>
+        <div class="controls">
+          <button id="choose-excluded-app" type="button">选择 App…</button>
+        </div>
+      </div>
+      <div class="settings-card">
+        <form id="excluded-app-form" class="excluded-add">
+          <input id="excluded-app-input" type="text" placeholder="或输入 Bundle ID，如 com.valvesoftware.steam" aria-label="排除应用的 Bundle ID">
+          <button id="add-excluded-app" type="submit">添加</button>
+        </form>
+        <div id="excluded-app-list"></div>
+      </div>
+    </section>
   </section>
 
   <section class="page" id="settings-page" aria-labelledby="settings-title" hidden>
@@ -1211,7 +1251,46 @@
       const empty = rows.insertRow().insertCell();
       empty.colSpan = 3;
       empty.className = "empty";
-      empty.textContent = "添加一条手势，或导入 7 条常用浏览器手势。";
+      empty.textContent = "添加一条手势，或导入 8 条常用手势。";
+    }
+  }
+
+  function renderExcludedApps() {
+    const list = $("#excluded-app-list");
+    list.replaceChildren();
+    const items = gestureModel.excludedAppItems ?? (gestureModel.excludedApps ?? []).map((bundleId) => ({ bundleId, name: "" }));
+    if (!items.length) {
+      const empty = document.createElement("p");
+      empty.className = "excluded-empty";
+      empty.textContent = "暂未排除任何应用。";
+      list.append(empty);
+      return;
+    }
+    for (const item of items) {
+      const row = document.createElement("div");
+      row.className = "excluded-row";
+      const meta = document.createElement("div");
+      meta.className = "excluded-meta";
+      if (item.name) {
+        const title = document.createElement("div");
+        title.className = "field-title";
+        title.textContent = item.name;
+        meta.append(title);
+      }
+      const bundle = document.createElement("div");
+      bundle.className = "excluded-bundle";
+      bundle.textContent = item.bundleId;
+      meta.append(bundle);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "edit destructive";
+      remove.textContent = "移除";
+      remove.setAttribute("aria-label", "移除排除应用 " + (item.name || item.bundleId));
+      remove.onclick = () => runAction("removeExcludedApp", {
+        path: gestureModel.path, revision: gestureModel.revision, bundleId: item.bundleId,
+      }, "已移除排除应用");
+      row.append(meta, remove);
+      list.append(row);
     }
   }
 
@@ -1225,11 +1304,18 @@
     $("#gesture-setup").hidden = Boolean(gestures.path);
     $("#gesture-list-header").hidden = !gestures.ready;
     $("#gesture-table").hidden = !gestures.ready;
+    $("#gesture-exclusions").hidden = !gestures.ready;
     const canEdit = gestures.ready && !busy && !gestures.problem && !writingGesture;
     $("#add-gesture").disabled = !canEdit;
     $("#import-gestures").disabled = !canEdit;
-    if (!previous || ["path", "ready", "revision"].some((key) => previous[key] !== gestures[key])) renderGestures();
-    for (const button of document.querySelectorAll("#gesture-rows button")) button.disabled = !canEdit;
+    $("#choose-excluded-app").disabled = !canEdit;
+    $("#excluded-app-input").disabled = !canEdit;
+    $("#add-excluded-app").disabled = !canEdit;
+    if (!previous || ["path", "ready", "revision"].some((key) => previous[key] !== gestures[key])) {
+      renderGestures();
+      renderExcludedApps();
+    }
+    for (const button of document.querySelectorAll("#gesture-rows button, #excluded-app-list button")) button.disabled = !canEdit;
     if (gestureDialog.open && previous?.problem && !problem) reportGestureError("");
     checkGestureDraft();
   }
@@ -1438,6 +1524,21 @@
   $("#import-gestures").onclick = () => runAction("importGestures", {
     path: gestureModel.path, revision: gestureModel.revision,
   }, "已导入常用手势");
+  $("#choose-excluded-app").onclick = () => runAction("chooseExcludedApp", {
+    path: gestureModel.path, revision: gestureModel.revision,
+  });
+  $("#excluded-app-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const input = $("#excluded-app-input");
+    const bundleId = input.value.trim();
+    if (!bundleId) return;
+    await runAction("addExcludedApp", {
+      path: gestureModel.path, revision: gestureModel.revision, bundleId,
+    }, "已添加排除应用");
+    if (gestureModel.excludedApps?.some((item) => item.toLowerCase() === bundleId.toLowerCase())) {
+      input.value = "";
+    }
+  };
 
   function statusDestination(state) {
     switch (state.inputStatus.state) {

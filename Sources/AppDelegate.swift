@@ -3,6 +3,7 @@ import ApplicationServices
 import Carbon
 import CoreGraphics
 import ServiceManagement
+import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum EditorPage: String { case rules, mouse, settings }
@@ -91,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.gestures = gestures
             self.remapper.rules = rules.document?.compiled ?? [:]
             self.mouseGestures.actions = gestures.document?.compiled ?? [:]
+            self.mouseGestures.excludedBundleIDs = gestures.document?.excludedBundleIDs ?? []
             self.refreshListeners()
             self.publishState()
         }
@@ -351,7 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "reload":
             store.reload { [weak self] in reply(self?.editorState(), nil) }
             return
-        case "save", "delete", "saveGesture", "deleteGesture", "importGestures":
+        case "save", "delete", "saveGesture", "deleteGesture", "importGestures", "addExcludedApp", "removeExcludedApp":
             let finish: (Result<Void, Error>) -> Void = { [weak self] result in
                 switch result {
                 case .success: reply(self?.editorState(), nil)
@@ -375,6 +377,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         throw RuleError("找不到示例手势。")
                     }
                     store.gestures.importExamples(from: example, at: revision, completion: finish)
+                case "addExcludedApp":
+                    guard let bundleID = body["bundleId"] as? String else {
+                        throw RuleError("请输入应用的 Bundle ID。")
+                    }
+                    store.gestures.addExcludedApp(bundleID, at: revision, completion: finish)
+                case "removeExcludedApp":
+                    guard let bundleID = body["bundleId"] as? String else {
+                        throw RuleError("找不到要移除的应用。")
+                    }
+                    store.gestures.removeExcludedApp(bundleID, at: revision, completion: finish)
                 default:
                     let change = try Self.decodeEdit(body, deleting: action == "deleteGesture", draftKey: "gestureRule") { draft in
                         guard let gesture = draft["gesture"] as? String, let name = draft["name"] as? String,
@@ -388,6 +400,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                     store.gestures.update(change, at: revision, completion: finish)
                 }
+            } catch {
+                reply(nil, error.localizedDescription)
+            }
+            return
+        case "chooseExcludedApp":
+            do {
+                let revision = try Self.decodeRevision(body)
+                chooseExcludedApp(at: revision, reply: reply)
             } catch {
                 reply(nil, error.localizedDescription)
             }
@@ -749,6 +769,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return (remappingState, remappingState.title)
     }
 
+    private func chooseExcludedApp(at revision: DocumentRevision, reply: @escaping EditorWindow.Reply) {
+        guard let window = editor?.window else {
+            reply(nil, "规则窗口已关闭。")
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.message = "选择一个在前台时自动停用右键手势的 App。"
+        panel.prompt = "排除此 App"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self else {
+                reply(nil, "规则窗口已关闭。")
+                return
+            }
+            guard response == .OK, let appURL = panel.url else {
+                reply(self.editorState(), nil)
+                return
+            }
+            guard let bundleID = Bundle(url: appURL)?.bundleIdentifier, !bundleID.isEmpty else {
+                reply(nil, "无法读取所选 App 的 Bundle ID。")
+                return
+            }
+            self.store.gestures.addExcludedApp(bundleID, at: revision) { [weak self] result in
+                switch result {
+                case .success: reply(self?.editorState(), nil)
+                case .failure(let error): reply(nil, error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func resolvedAppName(for bundleID: String) -> String {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return "" }
+        let bundle = Bundle(url: url)
+        if let display = bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, !display.isEmpty {
+            return display
+        }
+        if let name = bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String, !name.isEmpty {
+            return name
+        }
+        return url.deletingPathExtension().lastPathComponent
+    }
+
     private func editorState() -> [String: Any] {
         stateSerial += 1
         let permissionPane: String
@@ -762,6 +829,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let loginStatus = SMAppService.mainApp.status
         let (inputState, inputText) = inputStatus
+        var gestureData = gestures.editorData
+        gestureData["excludedAppItems"] = (gestures.document?.excludedApps ?? []).map { bundleID in
+            ["bundleId": bundleID, "name": resolvedAppName(for: bundleID)]
+        }
         return ["serial": stateSerial, "inputStatus": ["state": inputState.rawValue, "text": inputText], "page": editorPage.rawValue,
                 "settings": ["showInMenuBar": statusItem.isVisible,
                              "launchAtLogin": loginStatus == .enabled || loginStatus == .requiresApproval,
@@ -776,7 +847,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "gestureRecognition": ["start": MouseGestureRecognizer.startThreshold,
                                        "turn": MouseGestureRecognizer.turnThreshold,
                                        "maxSteps": MouseGestureRecognizer.maxSteps],
-                "rules": rules.editorData, "gestures": gestures.editorData, "pendingFolder": pendingFolder?.path ?? "",
+                "rules": rules.editorData, "gestures": gestureData, "pendingFolder": pendingFolder?.path ?? "",
                 "choosingFolder": isChoosingFolder, "folderError": folderError,
                 "remapping": ["state": remappingState.rawValue, "text": remappingState.title,
                               "requested": wantsRemapping, "version": appVersion]]

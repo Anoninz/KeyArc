@@ -30,21 +30,45 @@ struct GestureAction {
 }
 
 struct GestureDocument {
+    private struct FilePayload: Codable {
+        let gestures: [GestureDraft]
+        let excludedApps: [String]?
+    }
+
     let text: String?
     let entries: [GestureDraft]
+    let excludedApps: [String]
+    let excludedBundleIDs: Set<String>
     let compiled: [String: GestureAction]
 
     init(text: String?, keyMap: KeyMap) throws {
         self.text = text
+        let rawExcluded: [String]
         if let text {
-            do {
-                entries = try JSONDecoder().decode([GestureDraft].self, from: Data(text.utf8))
-            } catch {
-                throw RuleError("gestures.json 必须是 JSON 列表，每条手势的字段类型须正确。")
+            let data = Data(text.utf8)
+            if let list = try? JSONDecoder().decode([GestureDraft].self, from: data) {
+                entries = list
+                rawExcluded = []
+            } else if let payload = try? JSONDecoder().decode(FilePayload.self, from: data) {
+                entries = payload.gestures
+                rawExcluded = payload.excludedApps ?? []
+            } else {
+                throw RuleError("gestures.json 必须是 JSON 列表或包含 gestures 的配置对象，字段类型须正确。")
             }
         } else {
             entries = []
+            rawExcluded = []
         }
+        var normalizedExcluded: [String] = []
+        var excludedSet: Set<String> = []
+        for raw in rawExcluded {
+            let bundleID = try Self.normalizeBundleID(raw)
+            if excludedSet.insert(bundleID.lowercased()).inserted {
+                normalizedExcluded.append(bundleID)
+            }
+        }
+        excludedApps = normalizedExcluded
+        excludedBundleIDs = excludedSet
         var actions: [String: GestureAction] = [:]
         var seen: Set<String> = []
         for (index, entry) in entries.enumerated() {
@@ -82,20 +106,51 @@ struct GestureDocument {
             guard entries.indices.contains(index) else { throw ConfigurationFileIssue.changed }
             updated.remove(at: index)
         }
-        return try replacingEntries(with: updated, keyMap: keyMap)
+        return try replacing(entries: updated, excludedApps: excludedApps, keyMap: keyMap)
     }
 
     func importing(_ examples: GestureDocument, keyMap: KeyMap) throws -> GestureDocument {
         let existing = Set(entries.map(\.gesture))
-        return try replacingEntries(with: entries + examples.entries.filter { !existing.contains($0.gesture) }, keyMap: keyMap)
+        return try replacing(entries: entries + examples.entries.filter { !existing.contains($0.gesture) },
+                             excludedApps: excludedApps, keyMap: keyMap)
     }
 
-    private func replacingEntries(with updated: [GestureDraft], keyMap: KeyMap) throws -> GestureDocument {
-        guard updated != entries else { return self }
+    func addingExcludedApp(_ rawBundleID: String, keyMap: KeyMap) throws -> GestureDocument {
+        let bundleID = try Self.normalizeBundleID(rawBundleID)
+        if excludedBundleIDs.contains(bundleID.lowercased()) {
+            throw RuleError("这个应用已在排除列表中。")
+        }
+        return try replacing(entries: entries, excludedApps: excludedApps + [bundleID], keyMap: keyMap)
+    }
+
+    func removingExcludedApp(_ rawBundleID: String, keyMap: KeyMap) throws -> GestureDocument {
+        let target = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let updated = excludedApps.filter { $0.lowercased() != target }
+        guard updated.count != excludedApps.count else { throw ConfigurationFileIssue.changed }
+        return try replacing(entries: entries, excludedApps: updated, keyMap: keyMap)
+    }
+
+    private func replacing(entries updatedEntries: [GestureDraft], excludedApps updatedExcluded: [String],
+                           keyMap: KeyMap) throws -> GestureDocument {
+        guard updatedEntries != entries || updatedExcluded != excludedApps else { return self }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let text = String(decoding: try encoder.encode(updated), as: UTF8.self) + "\n"
+        let data: Data
+        if updatedExcluded.isEmpty {
+            data = try encoder.encode(updatedEntries)
+        } else {
+            data = try encoder.encode(FilePayload(gestures: updatedEntries, excludedApps: updatedExcluded))
+        }
+        let text = String(decoding: data, as: UTF8.self) + "\n"
         return try GestureDocument(text: text, keyMap: keyMap)
+    }
+
+    static func normalizeBundleID(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            throw RuleError("请输入有效的应用 Bundle ID（不能包含空格）。")
+        }
+        return trimmed
     }
 
     private static func outputLabel(_ output: RuleOutput) -> String {
@@ -116,7 +171,9 @@ struct GestureSnapshot {
 
     var editorData: [String: Any] {
         ["path": url?.path ?? "", "ready": document != nil, "revision": document?.text ?? "",
-         "entries": document?.entries.map(\.editorData) ?? [], "problem": problem ?? ""]
+         "entries": document?.entries.map(\.editorData) ?? [],
+         "excludedApps": document?.excludedApps ?? [],
+         "problem": problem ?? ""]
     }
 }
 
@@ -175,6 +232,20 @@ final class GestureStore {
         modify(at: revision, completion: completion) { document, keyMap in
             let examples = try GestureDocument(text: String(contentsOf: url, encoding: .utf8), keyMap: keyMap)
             return try document.importing(examples, keyMap: keyMap)
+        }
+    }
+
+    func addExcludedApp(_ bundleID: String, at revision: DocumentRevision,
+                        completion: @escaping (Result<Void, Error>) -> Void) {
+        modify(at: revision, completion: completion) { document, keyMap in
+            try document.addingExcludedApp(bundleID, keyMap: keyMap)
+        }
+    }
+
+    func removeExcludedApp(_ bundleID: String, at revision: DocumentRevision,
+                           completion: @escaping (Result<Void, Error>) -> Void) {
+        modify(at: revision, completion: completion) { document, keyMap in
+            try document.removingExcludedApp(bundleID, keyMap: keyMap)
         }
     }
 

@@ -9,6 +9,7 @@ final class MouseGestureController {
     }
 
     var actions: [String: GestureAction] = [:]
+    var excludedBundleIDs: Set<String> = []
     var showOverlay = true {
         didSet {
             guard oldValue != showOverlay else { return }
@@ -23,6 +24,7 @@ final class MouseGestureController {
     private let overlay = MouseGestureOverlay()
     private var recognizer = MouseGestureRecognizer()
     private var interaction: Interaction = .idle
+    private var frontmostBundleID: String?
     private var activationObserver: NSObjectProtocol?
     private lazy var tap = EventTap(
         events: [.rightMouseDown, .rightMouseDragged, .rightMouseUp, .leftMouseDown],
@@ -43,9 +45,15 @@ final class MouseGestureController {
         if isRunning { return true }
         stop()
         guard tap.start() else { return false }
+        frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased()
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.cancel() }
+        ) { [weak self] notification in
+            guard let self else { return }
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self.frontmostBundleID = (app ?? NSWorkspace.shared.frontmostApplication)?.bundleIdentifier?.lowercased()
+            self.cancel()
+        }
         return true
     }
 
@@ -55,6 +63,7 @@ final class MouseGestureController {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
             self.activationObserver = nil
         }
+        frontmostBundleID = nil
         cancel()
         interaction = .idle
     }
@@ -64,10 +73,12 @@ final class MouseGestureController {
 
         switch type {
         case .rightMouseDown:
-            let escapeModifiers: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
             cancel()
             interaction = .idle
-            guard event.flags.intersection(escapeModifiers).isEmpty, let down = event.copy() else { return event }
+            let activeBundleID = frontmostBundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased()
+            guard !MouseGestureRecognizer.shouldBypass(flags: event.flags, frontmostBundleID: activeBundleID,
+                                                       excludedBundleIDs: excludedBundleIDs),
+                  let down = event.copy() else { return event }
             interaction = .tracking(down)
             recognizer.begin(at: down.location)
             if showOverlay { overlay.begin(at: down.location) }

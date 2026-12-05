@@ -90,6 +90,13 @@ private struct KeyRemapTests {
         try expect(recognizer.sequence.isEmpty, "Cancel clears the sequence")
         try expect(recognizer.end(at: CGPoint(x: 100, y: 15)) == nil, "Cancelled drag has no outcome")
         try expect(recognize([.zero]) == .passthroughClick, "A new right click works after cancellation")
+        let excluded: Set<String> = ["com.valvesoftware.steam"]
+        try expect(MouseGestureRecognizer.shouldBypass(flags: [], frontmostBundleID: "com.ValveSoftware.Steam", excludedBundleIDs: excluded),
+                   "Excluded apps bypass mouse gesture recognition case-insensitively")
+        try expect(!MouseGestureRecognizer.shouldBypass(flags: [], frontmostBundleID: "com.apple.Safari", excludedBundleIDs: excluded),
+                   "Non-excluded apps allow gesture recognition")
+        try expect(MouseGestureRecognizer.shouldBypass(flags: .maskAlternate, frontmostBundleID: "com.apple.Safari", excludedBundleIDs: excluded),
+                   "Held modifier keys bypass mouse gesture recognition")
     }
 
     private static func testRemapper() throws {
@@ -177,15 +184,27 @@ private struct KeyRemapTests {
         let gesturesURL = resources.appendingPathComponent("example-gestures.json")
         let gestureText = try String(contentsOf: gesturesURL, encoding: .utf8)
         let examples = try GestureDocument(text: gestureText, keyMap: keyMap)
-        try expect(examples.entries.map(\.gesture) == ["L", "R", "DR", "DL", "UD", "UL", "UR"], "The example contains seven gestures")
-        try expect(examples.compiled.count == 7, "All examples compile")
+        try expect(examples.entries.map(\.gesture) == ["L", "R", "LR", "RL", "DU", "UD", "UL", "UR"], "The example contains eight gestures")
+        try expect(examples.compiled.count == 8, "All examples compile")
         let missing = try GestureDocument(text: nil, keyMap: keyMap)
-        try expect(missing.text == nil && missing.entries.isEmpty && missing.compiled.isEmpty, "Missing gestures document is empty")
+        try expect(missing.text == nil && missing.entries.isEmpty && missing.excludedApps.isEmpty && missing.compiled.isEmpty, "Missing gestures document is empty")
         let muted = try GestureDocument(text: #"[{"gesture":"R","media":"MUTE","enabled":false}]"#, keyMap: keyMap)
         try expect(muted.entries.count == 1 && muted.compiled.isEmpty, "A disabled gesture is editable and never dispatched")
         let imported = try muted.importing(examples, keyMap: keyMap)
-        try expect(imported.entries.count == 7 && imported.compiled.count == 6 && imported.entries.first?.media == "MUTE",
+        try expect(imported.entries.count == 8 && imported.compiled.count == 7 && imported.entries.first?.media == "MUTE",
                    "Import fills missing directions and preserves custom actions and disabled rules")
+        let withExcluded = try imported.addingExcludedApp(" com.valvesoftware.steam ", keyMap: keyMap)
+        try expect(withExcluded.excludedApps == ["com.valvesoftware.steam"] && withExcluded.excludedBundleIDs == ["com.valvesoftware.steam"],
+                   "Adding an excluded app persists trimmed bundle IDs in object payload")
+        try expectError("Duplicate excluded app must fail case-insensitively") {
+            _ = try withExcluded.addingExcludedApp("COM.VALVESOFTWARE.STEAM", keyMap: keyMap)
+        }
+        try expectError("Empty or whitespace bundle ID must fail") {
+            _ = try withExcluded.addingExcludedApp("com.bad app", keyMap: keyMap)
+        }
+        let withoutExcluded = try withExcluded.removingExcludedApp("COM.VALVESOFTWARE.STEAM", keyMap: keyMap)
+        try expect(withoutExcluded.excludedApps.isEmpty && withoutExcluded.text?.hasPrefix("[") == true,
+                   "Removing last excluded app returns to compact array encoding")
         for invalid in ["{", "{}", #"[{"gesture":"UU","to":"cmd+a"}]"#,
                         #"[{"gesture":"UDLRL","to":"cmd+a"}]"#, #"[{"gesture":"X","to":"cmd+a"}]"#,
                         #"[{"gesture":"l","to":"cmd+a"}]"#, #"[{"gesture":"","to":"cmd+a"}]"#,
@@ -222,7 +241,14 @@ private struct KeyRemapTests {
         let examples = resources.appendingPathComponent("example-gestures.json")
         try runStoreOperation { store.gestures.importExamples(from: examples, at: missing, completion: $0) }
         let firstGestureText = try String(contentsOf: gesturesURL, encoding: .utf8)
-        try expect(gestures?.document?.entries.count == 7, "First import atomically creates the file")
+        try expect(gestures?.document?.entries.count == 8, "First import atomically creates the file")
+        let afterImport = DocumentRevision(path: gesturesURL.path, text: firstGestureText)
+        try runStoreOperation { store.gestures.addExcludedApp("com.valvesoftware.steam", at: afterImport, completion: $0) }
+        try expect(gestures?.document?.excludedApps == ["com.valvesoftware.steam"] && gestures?.document?.entries.count == 8,
+                   "Adding an excluded app keeps existing gesture entries intact")
+        let afterExcluded = DocumentRevision(path: gesturesURL.path, text: gestures?.document?.text ?? "")
+        try runStoreOperation { store.gestures.removeExcludedApp("com.valvesoftware.steam", at: afterExcluded, completion: $0) }
+        try expect(gestures?.document?.excludedApps.isEmpty == true, "Removing an excluded app updates the store")
         try expect(try String(contentsOf: rulesURL, encoding: .utf8) == keyboardText, "Gesture import cannot change the keyboard document")
         try expectConflict("A draft from before first creation must be rejected") {
             try runStoreOperation { store.gestures.update(.delete(index: 0), at: missing, completion: $0) }

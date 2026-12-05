@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 enum GestureDirection: String, CaseIterable, Codable {
@@ -60,5 +61,14 @@ struct MouseGestureRecognizer {
     mutating func cancel() {
         anchor = nil
         sequence.removeAll()
+    }
+
+    static func shouldBypass(flags: CGEventFlags, frontmostBundleID: String?, excludedBundleIDs: Set<String>) -> Bool {
+        let escapeModifiers: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+        if !flags.intersection(escapeModifiers).isEmpty { return true }
+        if let bundleID = frontmostBundleID?.lowercased(), !bundleID.isEmpty, excludedBundleIDs.contains(bundleID) {
+            return true
+        }
+        return false
     }
 }
