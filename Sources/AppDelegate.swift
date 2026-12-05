@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum EditorPage: String { case rules, mouse, settings }
+    private enum ConfigurationKind: String { case rules, gestures }
 
     private enum RemappingState: String {
         case rules, paused, permission, listener, active
@@ -51,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var folderError = ""
     private var remappingState: RemappingState = .rules
     private var mouseScrollState: RemappingState = .paused
+    private var systemNaturalScroll: Bool?
     private var mouseGestureState: RemappingState = .paused
     private var permissionGranted = false
     private var authorizationRequested = false
@@ -99,6 +101,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(layoutChanged),
             name: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(naturalScrollChanged),
+            name: SystemNaturalScroll.changeNotification, object: nil, suspensionBehavior: .deliverImmediately
         )
 
         let menu = NSMenu()
@@ -241,6 +247,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.reloadLayout()
     }
 
+    @objc private func naturalScrollChanged(_ notification: Notification) {
+        systemNaturalScroll = SystemNaturalScroll.read()
+        publishState()
+    }
+
     @objc private func showRules() { showEditor(on: .rules) }
 
     @objc private func showMouse() { showEditor(on: .mouse) }
@@ -350,6 +361,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         case "state":
             refreshListeners()
+        case "showConfiguration", "resetConfiguration":
+            do {
+                guard let file = body["file"] as? String, let kind = ConfigurationKind(rawValue: file),
+                      let path = body["path"] as? String else {
+                    throw RuleError("找不到要处理的配置文件。")
+                }
+                let selected = kind == .rules ? rules.url : gestures.url
+                let url = try ConfigurationFile.selectedURL(selected, matching: path)
+                if action == "showConfiguration" {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                } else {
+                    let finish: (Result<Void, Error>) -> Void = { [weak self] result in
+                        switch result {
+                        case .success: reply(self?.editorState(), nil)
+                        case .failure(let error): reply(nil, error.localizedDescription)
+                        }
+                    }
+                    switch kind {
+                    case .rules: store.reset(path: path, completion: finish)
+                    case .gestures: store.gestures.reset(path: path, completion: finish)
+                    }
+                    return
+                }
+            } catch {
+                reply(nil, error.localizedDescription)
+                return
+            }
         case "reload":
             store.reload { [weak self] in reply(self?.editorState(), nil) }
             return
@@ -682,9 +720,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return AXIsProcessTrusted()
     }
 
-    private func refreshListeners(retry: Bool = false) {
+    private func refreshListeners(retry: Bool = false, checkNaturalScroll: Bool = true) {
         let oldStates = [remappingState, mouseScrollState, mouseGestureState]
         let oldPermission = permissionGranted
+        let oldNaturalScroll = systemNaturalScroll
+        if checkNaturalScroll { systemNaturalScroll = SystemNaturalScroll.read() }
         permissionGranted = hasInputPermission()
         if !rules.hasRules || !wantsRemapping {
             remapper.stop(releaseKeys: permissionGranted || oldPermission)
@@ -715,7 +755,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if hasRequestedListener || editor != nil || permissionGuide?.window?.isVisible == true {
             if statusTimer == nil {
-                let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refreshListeners() }
+                let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                    guard let self else { return }
+                    self.refreshListeners(checkNaturalScroll: self.editor != nil)
+                }
                 statusTimer = timer
                 RunLoop.main.add(timer, forMode: .common)
             }
@@ -723,7 +766,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusTimer?.invalidate()
             statusTimer = nil
         }
-        if oldStates != [remappingState, mouseScrollState, mouseGestureState] || oldPermission != permissionGranted {
+        if oldStates != [remappingState, mouseScrollState, mouseGestureState]
+            || oldPermission != permissionGranted || oldNaturalScroll != systemNaturalScroll {
             publishState()
         }
     }
@@ -838,6 +882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                              "launchAtLogin": loginStatus == .enabled || loginStatus == .requiresApproval,
                              "loginNeedsApproval": loginStatus == .requiresApproval,
                              "reverseMouseScroll": wantsMouseScrollReversal, "mouseScrollState": mouseScrollState.rawValue,
+                             "systemNaturalScroll": systemNaturalScroll.map { $0 as Any } ?? NSNull(),
                              "mouseGesturesEnabled": wantsMouseGestures, "mouseGestureState": mouseGestureState.rawValue,
                              "showGestureOverlay": showsGestureOverlay],
                 "permission": ["granted": permissionGranted, "listenerFailed": listenerFailed,

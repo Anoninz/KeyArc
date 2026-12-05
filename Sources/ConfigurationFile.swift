@@ -8,13 +8,28 @@ struct RuleError: LocalizedError {
 }
 
 enum ConfigurationFileIssue: LocalizedError {
-    case missing(String), downloading(String), changed
+    case missing(String), downloading(String), invalidContents(String), changed
 
     var errorDescription: String? {
         switch self {
         case .missing(let name): return "找不到 \(name)。请确认文件已经同步到这台 Mac。"
         case .downloading(let name): return "正在等 iCloud 下载 \(name)。"
+        case .invalidContents(let message): return message
         case .changed: return "规则文件刚刚更新，请重新读取后再试。"
+        }
+    }
+}
+
+struct ConfigurationProblem: Equatable {
+    let message: String
+    let canReset: Bool
+
+    init(_ error: Error) {
+        message = error.localizedDescription
+        if case .invalidContents? = error as? ConfigurationFileIssue {
+            canReset = true
+        } else {
+            canReset = false
         }
     }
 }
@@ -25,8 +40,7 @@ struct DocumentRevision {
     let text: String
 
     func checkPath(_ url: URL?) throws -> URL {
-        guard let url, url.path == path else { throw ConfigurationFileIssue.changed }
-        return url
+        try ConfigurationFile.selectedURL(url, matching: path)
     }
 
     func checkContents(_ current: String?) throws {
@@ -64,6 +78,19 @@ enum RuleOutput {
 }
 
 enum ConfigurationFile {
+    static func selectedURL(_ url: URL?, matching path: String) throws -> URL {
+        guard let url, url.path == path else { throw ConfigurationFileIssue.changed }
+        return url
+    }
+
+    static func validate<T>(_ decode: () throws -> T) throws -> T {
+        do {
+            return try decode()
+        } catch {
+            throw ConfigurationFileIssue.invalidContents(error.localizedDescription)
+        }
+    }
+
     static func read(_ url: URL) throws -> String? {
         try allowingMissing(url) {
             try requestDownloadIfNeeded(url)
@@ -79,10 +106,7 @@ enum ConfigurationFile {
     }
 
     static func readForWrite(_ url: URL) throws -> String? {
-        try allowingMissing(url) {
-            try requestDownloadIfNeeded(url)
-            return try readAvailableFile(url)
-        }
+        try readDataForWrite(url).map { try decodeUTF8($0, at: url) }
     }
 
     static func coordinateWrite<T>(to url: URL, options: NSFileCoordinator.WritingOptions, work: (URL) throws -> T) throws -> T {
@@ -115,7 +139,24 @@ enum ConfigurationFile {
         }
     }
 
-    private static func allowingMissing(_ url: URL, read: () throws -> String) throws -> String? {
+    static func reset<T>(_ url: URL, to empty: String, decode: (String) throws -> T) throws -> T {
+        let document = try decode(empty)
+        try requestDownloadIfNeeded(url)
+        try coordinateWrite(to: url, options: .forReplacing) { target in
+            guard let current = try readDataForWrite(target) else {
+                throw ConfigurationFileIssue.missing(target.lastPathComponent)
+            }
+            // Recheck the file under coordination in case it was fixed while the confirmation was open.
+            if let text = try? decodeUTF8(current, at: target), (try? decode(text)) != nil {
+                throw RuleError("\(url.lastPathComponent) 现在可以正常读取，无需重置。")
+            }
+            guard try readDataForWrite(target) == current else { throw ConfigurationFileIssue.changed }
+            try Data(empty.utf8).write(to: target, options: .atomic)
+        }
+        return document
+    }
+
+    private static func allowingMissing<T>(_ url: URL, read: () throws -> T) throws -> T? {
         do {
             return try read()
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
@@ -138,10 +179,28 @@ enum ConfigurationFile {
     }
 
     private static func readAvailableFile(_ url: URL) throws -> String {
+        try decodeUTF8(readAvailableData(url), at: url)
+    }
+
+    private static func readDataForWrite(_ url: URL) throws -> Data? {
+        try allowingMissing(url) {
+            try requestDownloadIfNeeded(url)
+            return try readAvailableData(url)
+        }
+    }
+
+    private static func readAvailableData(_ url: URL) throws -> Data {
         do {
-            return try String(contentsOf: url, encoding: .utf8)
+            return try Data(contentsOf: url)
         } catch let error as CocoaError where error.code == .fileReadNoPermission {
             throw RuleError("macOS 没有允许读取 \(url.lastPathComponent)。请重新选择规则文件夹。")
         }
+    }
+
+    private static func decodeUTF8(_ data: Data, at url: URL) throws -> String {
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw ConfigurationFileIssue.invalidContents("\(url.lastPathComponent) 的编码有误，请使用 UTF-8。")
+        }
+        return text
     }
 }

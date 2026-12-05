@@ -54,6 +54,8 @@ private struct KeyRemapTests {
             print("PASS MouseGestureRecognizer")
             try testRemapper()
             print("PASS KeyboardRemapper")
+            try testNaturalScroll()
+            print("PASS SystemNaturalScroll")
             try testDocuments(resources: resources)
             print("PASS RuleDocument and GestureDocument")
             try testStores(resources: resources)
@@ -62,6 +64,13 @@ private struct KeyRemapTests {
             FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8))
             exit(1)
         }
+    }
+
+    private static func testNaturalScroll() throws {
+        try expect(SystemNaturalScroll.resolve(nil) == true, "Missing preference defaults to natural scrolling")
+        try expect(SystemNaturalScroll.resolve(kCFBooleanTrue) == true, "Explicit natural scrolling is recognized")
+        try expect(SystemNaturalScroll.resolve(kCFBooleanFalse) == false, "Explicit traditional scrolling is recognized")
+        try expect(SystemNaturalScroll.resolve("invalid" as CFString) == nil, "An invalid preference leaves the direction unknown")
     }
 
     private static func testRecognizer() throws {
@@ -193,6 +202,12 @@ private struct KeyRemapTests {
         let imported = try muted.importing(examples, keyMap: keyMap)
         try expect(imported.entries.count == 8 && imported.compiled.count == 7 && imported.entries.first?.media == "MUTE",
                    "Import fills missing directions and preserves custom actions and disabled rules")
+        let payload = try JSONSerialization.jsonObject(with: Data(imported.text!.utf8)) as? [String: Any]
+        try expect(payload?["excludedApps"] as? [String] == [] && (payload?["gestures"] as? [Any])?.count == 8,
+                   "An ordinary gesture write uses the object format even with no exclusions")
+        let savedLegacy = try muted.applying(.save(index: 0, muted.entries[0]), keyMap: keyMap)
+        try expect(savedLegacy.text?.hasPrefix("{") == true,
+                   "Saving an unchanged legacy entry migrates its document to the object format")
         let withExcluded = try imported.addingExcludedApp(" com.valvesoftware.steam ", keyMap: keyMap)
         try expect(withExcluded.excludedApps == ["com.valvesoftware.steam"] && withExcluded.excludedBundleIDs == ["com.valvesoftware.steam"],
                    "Adding an excluded app persists trimmed bundle IDs in object payload")
@@ -203,8 +218,9 @@ private struct KeyRemapTests {
             _ = try withExcluded.addingExcludedApp("com.bad app", keyMap: keyMap)
         }
         let withoutExcluded = try withExcluded.removingExcludedApp("COM.VALVESOFTWARE.STEAM", keyMap: keyMap)
-        try expect(withoutExcluded.excludedApps.isEmpty && withoutExcluded.text?.hasPrefix("[") == true,
-                   "Removing last excluded app returns to compact array encoding")
+        let withoutExcludedPayload = try JSONSerialization.jsonObject(with: Data(withoutExcluded.text!.utf8)) as? [String: Any]
+        try expect(withoutExcludedPayload?["excludedApps"] as? [String] == [],
+                   "Removing the last excluded app keeps the object format and writes an empty exclusion array")
         for invalid in ["{", "{}", #"[{"gesture":"UU","to":"cmd+a"}]"#,
                         #"[{"gesture":"UDLRL","to":"cmd+a"}]"#, #"[{"gesture":"X","to":"cmd+a"}]"#,
                         #"[{"gesture":"l","to":"cmd+a"}]"#, #"[{"gesture":"","to":"cmd+a"}]"#,
@@ -264,6 +280,16 @@ private struct KeyRemapTests {
         try expectConflict("A stale keyboard revision must be rejected") {
             try runStoreOperation { store.update(.delete(index: 0), at: ruleRevision, completion: $0) }
         }
+        try Data([0xFF, 0xFE, 0xFF]).write(to: rulesURL, options: .atomic)
+        try waitFor("Corrupt keyboard encoding is recoverable") { rules?.problem?.canReset == true }
+        try expect(rules?.document?.entries.count == 1, "Invalid encoding keeps the last keyboard snapshot before reset")
+        try expectConflict("A reset targeting the wrong configuration file must be rejected") {
+            try runStoreOperation { store.reset(path: gesturesURL.path, completion: $0) }
+        }
+        try runStoreOperation { store.reset(path: rulesURL.path, completion: $0) }
+        try expect(try String(contentsOf: rulesURL, encoding: .utf8) == "[]\n", "Reset writes empty keyboard rules")
+        try expect(rules?.document?.compiled.isEmpty == true && rules?.problem == nil,
+                   "Reset publishes an editable keyboard document")
 
         let replacement = #"[{"gesture":"D","media":"MUTE","name":"Mute"}]"# + "\n"
         try Data(replacement.utf8).write(to: gesturesURL, options: .atomic)
@@ -273,10 +299,34 @@ private struct KeyRemapTests {
             try runStoreOperation { store.gestures.update(.delete(index: 0), at: stale, completion: $0) }
         }
         try Data("{ invalid".utf8).write(to: gesturesURL, options: .atomic)
-        try waitFor("Invalid synced gestures must publish a problem") { gestures?.problem != nil }
+        try waitFor("Invalid synced gestures must offer reset") { gestures?.problem?.canReset == true }
         try expect(gestures?.document?.text == replacement && gestures?.document?.compiled["D"] != nil,
                    "Invalid edit keeps the last valid gesture mapping")
+        try Data(replacement.utf8).write(to: gesturesURL, options: .atomic)
+        try expectError("Reset must not overwrite a repaired configuration") {
+            try runStoreOperation { store.gestures.reset(path: gesturesURL.path, completion: $0) }
+        }
+        try expect(try String(contentsOf: gesturesURL, encoding: .utf8) == replacement,
+                   "A concurrent repair stays intact")
+        try Data(#"{"gestures":[],"excludedApps":false}"#.utf8).write(to: gesturesURL, options: .atomic)
+        try waitFor("Malformed gesture object must allow reset") { gestures?.problem?.canReset == true }
+        try runStoreOperation { store.gestures.reset(path: gesturesURL.path, completion: $0) }
+        try expect(try String(contentsOf: gesturesURL, encoding: .utf8) == GestureDocument.emptyText,
+                   "Gesture reset writes the canonical empty object")
+        try expect(gestures?.document?.compiled.isEmpty == true && gestures?.document?.excludedApps.isEmpty == true
+                   && gestures?.problem == nil, "Reset publishes editable empty gestures and exclusions")
+
+        let placeholder = folder.appendingPathComponent(".gestures.json.icloud")
+        try Data().write(to: placeholder)
         try FileManager.default.removeItem(at: gesturesURL)
+        try waitFor("A cloud placeholder is visible without a reset action") {
+            gestures?.problem?.canReset == false
+        }
+        try expectError("An iCloud placeholder must not be replaced by reset") {
+            try runStoreOperation { store.gestures.reset(path: gesturesURL.path, completion: $0) }
+        }
+        try expect(!FileManager.default.fileExists(atPath: gesturesURL.path), "Reset left the pending download intact")
+        try FileManager.default.removeItem(at: placeholder)
         try waitFor("An externally removed gestures file becomes a valid empty document") {
             gestures?.document?.entries.isEmpty == true && gestures?.problem == nil
         }

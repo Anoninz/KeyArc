@@ -9,6 +9,8 @@ struct RuleDraft {
 }
 
 struct RuleDocument {
+    static let emptyText = "[]\n"
+
     let text: String
     let entries: [[String: Any]]
     let compiled: [CGKeyCode: [KeyRule]]
@@ -86,13 +88,14 @@ struct RuleSnapshot {
     var url: URL?
     var keyMap: KeyMap
     var document: RuleDocument?
-    var problem: String?
+    var problem: ConfigurationProblem?
 
     var hasRules: Bool { document?.entries.isEmpty == false }
 
     var editorData: [String: Any] {
         ["path": url?.path ?? "", "ready": document != nil, "revision": document?.text ?? "",
-         "rules": document?.entries ?? [], "problem": problem ?? "", "keys": keyMap.names,
+         "rules": document?.entries ?? [], "problem": problem?.message ?? "", "canReset": problem?.canReset ?? false,
+         "keys": keyMap.names,
          "keysByANSIPosition": keyMap.namesByANSIPosition, "media": MediaKey.choices]
     }
 }
@@ -126,9 +129,14 @@ final class RuleStore {
     func selectFolder(_ folder: URL, completion: @escaping (Result<FolderSelection, Error>) -> Void) {
         perform(completion) {
             let file = folder.appendingPathComponent("rules.json")
-            guard let text = try ConfigurationFile.read(file) else { return .newFile }
-            let document = try RuleDocument(text: text, keyMap: self.snapshot.keyMap)
-            self.open(file, document: document)
+            do {
+                guard try ConfigurationFile.read(file) != nil else { return .newFile }
+            } catch ConfigurationFileIssue.invalidContents {
+                // Select the folder so the editor can offer recovery for this file.
+            } catch ConfigurationFileIssue.downloading {
+                // The folder watcher will retry when iCloud makes the file available.
+            }
+            self.open(file)
             return .opened
         }
     }
@@ -143,7 +151,7 @@ final class RuleStore {
                     if let existing = try ConfigurationFile.readForWrite(target) {
                         return try RuleDocument(text: existing, keyMap: keyMap)
                     }
-                    let text = try example.map { try String(contentsOf: $0, encoding: .utf8) } ?? "[]\n"
+                    let text = try example.map { try String(contentsOf: $0, encoding: .utf8) } ?? RuleDocument.emptyText
                     let created = try RuleDocument(text: text, keyMap: keyMap)
                     try ConfigurationFile.write(text, to: target, replacing: nil)
                     return created
@@ -189,14 +197,31 @@ final class RuleStore {
                 throw ConfigurationFileIssue.missing(file.lastPathComponent)
             }
             guard force || snapshot.problem != nil || snapshot.document?.text != text else { return false }
-            apply(try RuleDocument(text: text, keyMap: snapshot.keyMap))
+            try apply(ConfigurationFile.validate { try RuleDocument(text: text, keyMap: snapshot.keyMap) })
         } catch {
-            let message = error.localizedDescription
-            guard force || message != snapshot.problem else { return false }
-            NSLog("KeyRemap rule load error: %@", message)
-            snapshot.problem = message
+            let problem = ConfigurationProblem(error)
+            guard force || problem != snapshot.problem else { return false }
+            NSLog("KeyRemap rule load error: %@", problem.message)
+            snapshot.problem = problem
         }
         return true
+    }
+
+    func reset(path: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        perform(completion) {
+            let file = try ConfigurationFile.selectedURL(self.snapshot.url, matching: path)
+            let keyMap = self.snapshot.keyMap
+            do {
+                let document = try ConfigurationFile.reset(file, to: RuleDocument.emptyText) {
+                    try RuleDocument(text: $0, keyMap: keyMap)
+                }
+                self.apply(document)
+                self.publish()
+            } catch {
+                self.loadCurrent()
+                throw error
+            }
+        }
     }
 
     func update(_ change: EntryChange<RuleDraft>, at revision: DocumentRevision,
@@ -232,10 +257,10 @@ final class RuleStore {
         }
     }
 
-    private func open(_ url: URL, document: RuleDocument) {
-        snapshot.url = url
+    private func open(_ url: URL, document: RuleDocument? = nil) {
+        if snapshot.url != url { snapshot = RuleSnapshot(url: url, keyMap: snapshot.keyMap) }
         watchFolder()
-        apply(document)
+        if let document { apply(document) }
         loadCurrent(force: true)
     }
 

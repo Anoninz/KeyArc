@@ -101,7 +101,9 @@
   .panel p:last-child { margin-bottom: 0; }
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
   .file-actions { flex-shrink: 0; }
-  #settings-rule-error { margin-top: 8px; }
+  .settings-group .configuration-problem { margin-top: 8px; }
+  .configuration-problem { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 9px; }
+  .configuration-problem .problem { flex: 1 1 18em; }
   .field-title { font-weight: 600; }
   .path { overflow-wrap: anywhere; font-size: 12px; }
   .problem { color: var(--error); margin: 0; }
@@ -434,7 +436,9 @@
       <p class="hint">先在通用设置选好规则文件夹，即可添加规则。</p>
       <button id="open-rule-settings" type="button">前往通用设置</button>
     </section>
-    <p id="rule-error" class="problem" role="status" hidden></p>
+    <div id="rule-error" class="configuration-problem" data-file="rules" hidden>
+      <p class="problem" role="status"></p>
+    </div>
     <div class="table" id="keyboard-table" hidden>
       <table aria-label="改键规则">
         <thead><tr><th scope="col">按下</th><th class="rule-arrow" aria-hidden="true"></th><th scope="col">改为</th><th scope="col" aria-label="操作"></th></tr></thead>
@@ -510,7 +514,9 @@
         <button id="add-gesture" class="primary" type="button">添加手势</button>
       </div>
     </div>
-    <p id="gesture-file-problem" class="problem" role="status" hidden></p>
+    <div id="gesture-file-problem" class="configuration-problem" data-file="gestures" hidden>
+      <p class="problem" role="status"></p>
+    </div>
     <div id="gesture-table" class="table" hidden>
       <table aria-label="手势规则">
         <thead><tr><th scope="col">手势</th><th scope="col">动作</th><th scope="col" aria-label="操作"></th></tr></thead>
@@ -587,7 +593,9 @@
         </div>
       </section>
       <p id="folder-error" class="problem" role="alert" hidden></p>
-      <p id="settings-rule-error" class="problem" role="status" hidden></p>
+      <div id="settings-rule-error" class="configuration-problem" data-file="rules" hidden>
+        <p class="problem" role="status"></p>
+      </div>
     </section>
 
     <section class="settings-group" aria-labelledby="launch-display-title">
@@ -722,6 +730,24 @@
         <button id="gesture-cancel-delete" type="button">取消</button>
         <button id="gesture-confirm-delete" type="button" class="destructive">确认删除</button>
       </div>
+    </div>
+  </form>
+</dialog>
+
+<template id="configuration-actions">
+  <div class="controls" hidden>
+    <button type="button" class="edit" data-reveal>在 Finder 中显示</button>
+    <button type="button" class="edit destructive" data-reset hidden>清空并重置…</button>
+  </div>
+</template>
+
+<dialog id="configuration-reset" aria-labelledby="configuration-reset-title" aria-describedby="configuration-reset-description">
+  <form method="dialog">
+    <h2 id="configuration-reset-title"></h2>
+    <p id="configuration-reset-description"></p>
+    <div class="actions">
+      <button type="button" id="cancel-configuration-reset" autofocus>取消</button>
+      <button type="submit" id="confirm-configuration-reset" class="destructive">确认清空并重置</button>
     </div>
   </form>
 </dialog>
@@ -1296,11 +1322,7 @@
 
   function renderGestureState(state, previous, busy) {
     const gestures = state.gestures;
-    const problem = gestures.problem && gestures.ready
-      ? `${gestures.problem} 正在使用上次成功读取的手势。`
-      : gestures.problem;
-    $("#gesture-file-problem").hidden = !problem;
-    $("#gesture-file-problem").textContent = problem;
+    renderConfigurationProblem("#gesture-file-problem", gestures, "手势配置", busy);
     $("#gesture-setup").hidden = Boolean(gestures.path);
     $("#gesture-list-header").hidden = !gestures.ready;
     $("#gesture-table").hidden = !gestures.ready;
@@ -1316,9 +1338,75 @@
       renderExcludedApps();
     }
     for (const button of document.querySelectorAll("#gesture-rows button, #excluded-app-list button")) button.disabled = !canEdit;
-    if (gestureDialog.open && previous?.problem && !problem) reportGestureError("");
+    if (gestureDialog.open && previous?.problem && !gestures.problem) reportGestureError("");
     checkGestureDraft();
   }
+
+  function scrollDirectionHint(settings) {
+    const natural = settings.systemNaturalScroll;
+    if (typeof natural !== "boolean") {
+      return "暂时无法读取系统「自然滚动」状态。反转仅影响鼠标滚轮，触控板保持系统方向。";
+    }
+    const system = natural ? "系统已开启「自然滚动」" : "系统未开启「自然滚动」";
+    const trackpad = natural ? "自然滚动" : "传统方向";
+    const reversed = natural ? "传统方向" : "自然滚动";
+    if (settings.mouseScrollState === "active") {
+      return `${system}：触控板保持${trackpad}，鼠标滚轮已反转为${reversed}。`;
+    }
+    const when = settings.reverseMouseScroll ? "反转生效后" : "开启后";
+    return `${system}：${when}仅鼠标滚轮转为${reversed}，触控板保持不变。`;
+  }
+
+  const resetDialog = $("#configuration-reset");
+  let resetSelection;
+
+  function configurationModel(file) {
+    return file === "rules" ? model : gestureModel;
+  }
+
+  function renderConfigurationProblem(selector, document, name, busy) {
+    const group = $(selector);
+    const message = group.querySelector(".problem");
+    const problem = document.problem && document.ready
+      ? `${document.problem} 正在使用上次成功读取的${name}。`
+      : document.problem;
+    group.hidden = !problem;
+    if (message.textContent !== problem) message.textContent = problem;
+    group.querySelector(".controls").hidden = !document.path;
+    group.querySelector("[data-reveal]").disabled = busy;
+    const reset = group.querySelector("[data-reset]");
+    reset.hidden = !document.canReset;
+    reset.disabled = busy;
+  }
+
+  for (const group of document.querySelectorAll(".configuration-problem")) {
+    group.append($("#configuration-actions").content.cloneNode(true));
+    const { file } = group.dataset;
+    const name = file + ".json";
+    const reveal = group.querySelector("[data-reveal]");
+    reveal.setAttribute("aria-label", `在 Finder 中显示 ${name}`);
+    reveal.onclick = () => runAction("showConfiguration", { file, path: configurationModel(file).path });
+    const reset = group.querySelector("[data-reset]");
+    reset.setAttribute("aria-label", `清空并重置 ${name}`);
+    reset.onclick = () => {
+      const { path, canReset } = configurationModel(file);
+      if (!canReset || !path) return;
+      resetSelection = { file, path };
+      $("#configuration-reset-title").textContent = `清空并重置 ${name}？`;
+      const content = file === "rules" ? "全部键盘规则" : "全部手势和排除应用";
+      $("#configuration-reset-description").textContent =
+        `这会清空 ${name} 中的${content}。共用这个文件夹的其他 Mac 也会同步此更改。`;
+      $("#confirm-configuration-reset").disabled = false;
+      resetDialog.showModal();
+    };
+  }
+  $("#cancel-configuration-reset").onclick = () => resetDialog.close();
+  resetDialog.querySelector("form").onsubmit = (event) => {
+    event.preventDefault();
+    if ($("#confirm-configuration-reset").disabled) return;
+    resetDialog.close();
+    return runAction("resetConfiguration", resetSelection, "已重置配置文件");
+  };
 
   function renderListener(id, state, activeText, disabled) {
     const status = $(`#${id}-status`);
@@ -1596,6 +1684,9 @@
       $("#show-in-menu-bar").checked = state.settings.showInMenuBar;
       $("#launch-at-login").checked = state.settings.launchAtLogin;
     }
+    const scrollHint = $("#scroll-hint");
+    const directionHint = scrollDirectionHint(state.settings);
+    if (scrollHint.textContent !== directionHint) scrollHint.textContent = directionHint;
     renderListener("mouse-scroll", state.settings.mouseScrollState, "滚轮反转已启用", busy);
     renderListener("mouse-gesture", state.settings.mouseGestureState, "右键手势已启用", busy);
     renderGestureState(state, previousGestures, busy);
@@ -1636,12 +1727,13 @@
     $("#folder-error").hidden = !state.folderError;
     $("#folder-error").textContent = state.folderError;
     $("#file-bar").hidden = !model.path || waitingForCreation;
-    const ruleProblem = model.problem && model.ready
-      ? `${model.problem} 正在使用上次成功读取的规则。`
-      : model.problem;
     for (const selector of ["#rule-error", "#settings-rule-error"]) {
-      $(selector).hidden = !ruleProblem;
-      $(selector).textContent = ruleProblem;
+      renderConfigurationProblem(selector, model, "规则", busy);
+    }
+    if (resetDialog.open) {
+      const document = configurationModel(resetSelection.file);
+      $("#confirm-configuration-reset").disabled =
+        busy || !document.canReset || document.path !== resetSelection.path;
     }
     $("#keyboard-table").hidden = !model.ready;
     $("#add").hidden = !model.ready;

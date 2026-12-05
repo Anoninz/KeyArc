@@ -30,6 +30,8 @@ struct GestureAction {
 }
 
 struct GestureDocument {
+    static let emptyText = "{\n  \"excludedApps\" : [],\n  \"gestures\" : []\n}\n"
+
     private struct FilePayload: Codable {
         let gestures: [GestureDraft]
         let excludedApps: [String]?
@@ -40,6 +42,7 @@ struct GestureDocument {
     let excludedApps: [String]
     let excludedBundleIDs: Set<String>
     let compiled: [String: GestureAction]
+    private let hasCanonicalFormat: Bool
 
     init(text: String?, keyMap: KeyMap) throws {
         self.text = text
@@ -49,15 +52,18 @@ struct GestureDocument {
             if let list = try? JSONDecoder().decode([GestureDraft].self, from: data) {
                 entries = list
                 rawExcluded = []
+                hasCanonicalFormat = false
             } else if let payload = try? JSONDecoder().decode(FilePayload.self, from: data) {
                 entries = payload.gestures
                 rawExcluded = payload.excludedApps ?? []
+                hasCanonicalFormat = payload.excludedApps != nil
             } else {
                 throw RuleError("gestures.json 必须是 JSON 列表或包含 gestures 的配置对象，字段类型须正确。")
             }
         } else {
             entries = []
             rawExcluded = []
+            hasCanonicalFormat = false
         }
         var normalizedExcluded: [String] = []
         var excludedSet: Set<String> = []
@@ -132,15 +138,10 @@ struct GestureDocument {
 
     private func replacing(entries updatedEntries: [GestureDraft], excludedApps updatedExcluded: [String],
                            keyMap: KeyMap) throws -> GestureDocument {
-        guard updatedEntries != entries || updatedExcluded != excludedApps else { return self }
+        guard !hasCanonicalFormat || updatedEntries != entries || updatedExcluded != excludedApps else { return self }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let data: Data
-        if updatedExcluded.isEmpty {
-            data = try encoder.encode(updatedEntries)
-        } else {
-            data = try encoder.encode(FilePayload(gestures: updatedEntries, excludedApps: updatedExcluded))
-        }
+        let data = try encoder.encode(FilePayload(gestures: updatedEntries, excludedApps: updatedExcluded))
         let text = String(decoding: data, as: UTF8.self) + "\n"
         return try GestureDocument(text: text, keyMap: keyMap)
     }
@@ -167,13 +168,13 @@ struct GestureDocument {
 struct GestureSnapshot {
     var url: URL?
     var document: GestureDocument?
-    var problem: String?
+    var problem: ConfigurationProblem?
 
     var editorData: [String: Any] {
         ["path": url?.path ?? "", "ready": document != nil, "revision": document?.text ?? "",
          "entries": document?.entries.map(\.editorData) ?? [],
          "excludedApps": document?.excludedApps ?? [],
-         "problem": problem ?? ""]
+         "problem": problem?.message ?? "", "canReset": problem?.canReset ?? false]
     }
 }
 
@@ -209,15 +210,35 @@ final class GestureStore {
         do {
             let text = try ConfigurationFile.read(url)
             if !force, let document = snapshot.document, document.text == text, snapshot.problem == nil { return false }
-            snapshot.document = try GestureDocument(text: text, keyMap: keyMap)
+            snapshot.document = try ConfigurationFile.validate { try GestureDocument(text: text, keyMap: keyMap) }
             snapshot.problem = nil
         } catch {
-            let message = error.localizedDescription
-            if !force, message == snapshot.problem { return false }
-            snapshot.problem = message
-            NSLog("KeyRemap gesture load error: %@", message)
+            let problem = ConfigurationProblem(error)
+            if !force, problem == snapshot.problem { return false }
+            snapshot.problem = problem
+            NSLog("KeyRemap gesture load error: %@", problem.message)
         }
         return true
+    }
+
+    func reset(path: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        queue.async {
+            let result = Result {
+                let file = try ConfigurationFile.selectedURL(self.snapshot.url, matching: path)
+                let keyMap = self.keyMap
+                do {
+                    self.snapshot.document = try ConfigurationFile.reset(file, to: GestureDocument.emptyText) {
+                        try GestureDocument(text: $0, keyMap: keyMap)
+                    }
+                    self.snapshot.problem = nil
+                } catch {
+                    self.reloadCurrent()
+                    throw error
+                }
+            }
+            self.didChange?()
+            DispatchQueue.main.async { completion(result) }
+        }
     }
 
     func update(_ change: EntryChange<GestureDraft>, at revision: DocumentRevision,
