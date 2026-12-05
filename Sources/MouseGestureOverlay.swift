@@ -100,7 +100,7 @@ final class MouseGestureOverlay {
         }
         guard !sequence.isEmpty else { return }
         let arrows = sequence.compactMap { Self.arrows[$0] }.joined(separator: " ")
-        text = arrows + "   " + (action?.title ?? "未匹配")
+        text = arrows + "   " + (action?.title ?? L("未匹配"))
         guard !pendingDraw else { return }
         pendingDraw = true
         DispatchQueue.main.async { [weak self] in

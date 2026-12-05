@@ -6,7 +6,7 @@ import ServiceManagement
 import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private enum EditorPage: String { case rules, mouse, settings }
+    private enum EditorPage: String { case rules, mouse, settings, about }
     private enum ConfigurationKind: String { case rules, gestures }
 
     private enum RemappingState: String {
@@ -32,14 +32,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case gestures = "mouseGesturesEnabled"
     }
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let stateItem = NSMenuItem(title: "规则未就绪", action: nil, keyEquivalent: "")
-    private let enableItem = NSMenuItem(title: "启用改键", action: #selector(runMenuRemappingAction), keyEquivalent: "")
-    private let checkItem = NSMenuItem(title: "重新检查", action: #selector(runMenuRemappingAction), keyEquivalent: "")
-    private let pauseItem = NSMenuItem(title: "暂停改键", action: #selector(runMenuRemappingAction), keyEquivalent: "")
-    private let reverseScrollItem = NSMenuItem(title: "反转鼠标滚轮", action: #selector(toggleMouseFeature), keyEquivalent: "")
-    private let mouseGesturesItem = NSMenuItem(title: "右键鼠标手势", action: #selector(toggleMouseFeature), keyEquivalent: "")
-    private let loginItem = NSMenuItem(title: "登录时打开", action: #selector(toggleLogin), keyEquivalent: "")
-    private let updateItem = NSMenuItem(title: "安装已下载的新版…", action: #selector(showUpdateOffer), keyEquivalent: "")
+    private lazy var keyboardItem = item("", action: #selector(toggleKeyboard))
+    private lazy var reverseScrollItem = item("", action: #selector(toggleMouseFeature))
+    private lazy var mouseGesturesItem = item("", action: #selector(toggleMouseFeature))
+    private lazy var loginItem = item("", action: #selector(toggleLogin))
+    private lazy var settingsItem = item("", action: #selector(showSettings), key: ",")
+    private lazy var updateItem = item("", action: #selector(runMenuUpdate))
+    private lazy var quitItem = item("", action: #selector(quit), key: "q")
+    private var shortcutMenuItems: [NSMenuItem] = []
+    private var excludedAppCache: [String: AppIdentity] = [:]
+    private lazy var appIcon = Self.iconURL(NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath))
+    private lazy var notices = Bundle.main.url(forResource: "THIRD-PARTY-NOTICES", withExtension: "txt")
+        .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
     private var editor: EditorWindow?
     private var runningApps = RunningApps()
     private var activationObserver: NSObjectProtocol?
@@ -81,7 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let launchEvent = NSAppleEventManager.shared().currentAppleEvent
         let launchedAtLogin = launchEvent?.eventID == kAEOpenApplication
             && launchEvent?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
-        rules = RuleSnapshot(url: initialRulesURL(), keyMap: KeyMap.current())
+        let location = initialRulesLocation()
+        rules = RuleSnapshot(url: location.url, keyMap: KeyMap.current())
         remapper.isRecordingShortcut = { [weak self] in
             guard let self, self.recordingShortcut else { return false }
             return NSApp.isActive && self.editor?.window?.isKeyWindow == true
@@ -92,6 +97,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.onChange = { [weak self] rules, gestures in
             guard let self else { return }
             self.rules = rules
+            if rules.document != nil && self.preferences.string(forKey: "rulesFilePath")?.isEmpty != false {
+                self.saveRulesPath()
+            }
             if self.gestures.url != gestures.url { self.mouseGestures.cancel() }
             self.gestures = gestures
             self.remapper.rules = rules.document?.compiled ?? [:]
@@ -121,41 +129,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let menu = NSMenu()
         menu.delegate = self
-        menu.addItem(stateItem)
-        menu.addItem(.separator())
-        menu.addItem(item("改键规则…", action: #selector(showRules)))
-        menu.addItem(item("鼠标与手势…", action: #selector(showMouse)))
-        menu.addItem(item("设置…", action: #selector(showSettings)))
-        updateItem.target = self
-        menu.addItem(updateItem)
-        menu.addItem(.separator())
-        checkItem.representedObject = "check"
-        pauseItem.representedObject = "pause"
-        for actionItem in [enableItem, checkItem, pauseItem] {
-            actionItem.target = self
-            menu.addItem(actionItem)
+        menu.autoenablesItems = false
+        reverseScrollItem.representedObject = MouseFeature.scroll.rawValue
+        mouseGesturesItem.representedObject = MouseFeature.gestures.rawValue
+        for item in [reverseScrollItem, mouseGesturesItem, .separator(),
+                     keyboardItem, .separator(), loginItem, settingsItem, updateItem, quitItem] {
+            menu.addItem(item)
         }
-        for (menuItem, feature) in [(reverseScrollItem, MouseFeature.scroll), (mouseGesturesItem, .gestures)] {
-            menuItem.target = self
-            menuItem.representedObject = feature.rawValue
-            menu.addItem(menuItem)
-        }
-        menu.addItem(.separator())
-        loginItem.target = self
-        menu.addItem(loginItem)
-        menu.addItem(.separator())
-        menu.addItem(item("退出键位", action: #selector(quit)))
+
+        // The app menu supplies the same shortcuts while the settings window has focus.
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        shortcutMenuItems = [item("", action: #selector(showSettings), key: ","),
+                             item("", action: #selector(quit), key: "q")]
+        shortcutMenuItems.forEach(appMenu.addItem)
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+        NSApp.mainMenu = mainMenu
 
         statusItem.button?.image = Self.makeMenuBarIcon()
         statusItem.button?.imagePosition = .imageOnly
-        statusItem.button?.setAccessibilityLabel("键位")
-        statusItem.button?.toolTip = "键位"
         statusItem.menu = menu
         statusItem.isVisible = preferences.object(forKey: "showInMenuBar") as? Bool ?? true
 
         refreshListeners()
         publishState()
-        store.start()
+        store.start(creatingDefault: location.creatingDefault)
         if !launchedAtLogin {
             showDefaultEditor()
         }
@@ -204,30 +204,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return image
     }
 
-    private func initialRulesURL() -> URL? {
-        let savedPath = preferences.string(forKey: "rulesFilePath") ?? ""
-        if savedPath.isEmpty {
-            guard !preferences.bool(forKey: "didMigrateRulesPath") else { return nil }
-            preferences.set(true, forKey: "didMigrateRulesPath")
-            guard preferences.bool(forKey: "hasOpenedEditor") else { return nil }
-        }
-
+    private func initialRulesLocation() -> (url: URL, creatingDefault: Bool) {
+        let saved = preferences.string(forKey: "rulesFilePath")
         let files = FileManager.default
         let home = files.homeDirectoryForCurrentUser
-        let legacyPath = "Documents/dotfiles/hammerspoon2/rules.json"
-        let legacy = home.appendingPathComponent(legacyPath)
-        let cloudLegacy = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs")
-            .appendingPathComponent(legacyPath)
-        var selected = savedPath.isEmpty ? legacy : URL(fileURLWithPath: savedPath)
-        let oldFolder = selected.deletingLastPathComponent()
-        if [legacy.path, cloudLegacy.path].contains(selected.standardizedFileURL.path),
-           !files.fileExists(atPath: oldFolder.path) {
-            let renamed = oldFolder.deletingLastPathComponent().appendingPathComponent("keyremap/rules.json")
-            if files.fileExists(atPath: renamed.path) { selected = renamed }
+        var legacyURL: URL?
+        if saved?.isEmpty != false && !preferences.bool(forKey: "didMigrateRulesPath") {
+            preferences.set(true, forKey: "didMigrateRulesPath")
+            if preferences.bool(forKey: "hasOpenedEditor") {
+                let folder = home.appendingPathComponent("Documents/dotfiles")
+                legacyURL = ["hammerspoon2/rules.json", "keyremap/rules.json"]
+                    .map { folder.appendingPathComponent($0) }.first { files.fileExists(atPath: $0.path) }
+            }
         }
-
-        if selected.path != savedPath { preferences.set(selected.path, forKey: "rulesFilePath") }
-        return selected
+        return (RulesLocation.url(savedPath: saved, legacyURL: legacyURL, home: home),
+                saved?.isEmpty != false && legacyURL == nil)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -265,10 +256,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         publishState()
     }
 
-    @objc private func showRules() { showEditor(on: .rules) }
-
-    @objc private func showMouse() { showEditor(on: .mouse) }
-
     @objc private func showSettings() { showEditor(on: .settings) }
 
     private func showDefaultEditor() {
@@ -296,7 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let window = EditorWindow(asset: asset) { [weak self] body, reply in
                 guard let self else {
-                    reply(nil, "规则窗口已关闭。")
+                    reply(nil, L("规则窗口已关闭。"))
                     return
                 }
                 self.handleEditorRequest(body, reply: reply)
@@ -324,8 +311,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         folderError = ""
         publishState()
         let panel = NSOpenPanel()
-        panel.message = "选择一个保存规则的文件夹。放在 iCloud Drive 里的文件夹可以在多台 Mac 上使用。"
-        panel.prompt = "选择文件夹"
+        panel.message = L("选择一个保存规则的文件夹。放在 iCloud Drive 里的文件夹可以在多台 Mac 上使用。")
+        panel.prompt = L("选择文件夹")
         panel.directoryURL = pendingFolder ?? rules.url?.deletingLastPathComponent()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -366,7 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch action {
         case "setShortcutRecording":
             guard let enabled = body["enabled"] as? Bool else {
-                reply(nil, "无法读取快捷键录制状态。")
+                reply(nil, L("无法读取快捷键录制状态。"))
                 return
             }
             recordingShortcut = enabled
@@ -374,10 +361,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         case "state":
             refreshListeners()
+        case "setLanguage":
+            guard let value = body["language"] as? String, let choice = AppLanguage(rawValue: value) else {
+                reply(nil, L("无法识别此语言。"))
+                return
+            }
+            preferences.set(choice.rawValue, forKey: "appLanguage")
+            permissionGuide?.refreshLanguage()
+            publishState()
         case "listRunningApps":
-            let candidates = NSWorkspace.shared.runningApplications.map(Self.runningAppCandidate)
-            let apps = runningApps.entries(from: candidates, excluding: Bundle.main.bundleIdentifier)
-            reply(apps.map { ["bundleId": $0.bundleID, "name": $0.name] }, nil)
+            reply(runningAppItems(), nil)
             return
         case "showConfiguration", "resetConfiguration":
             do {
@@ -393,7 +386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let finish: (Result<Void, Error>) -> Void = { [weak self] result in
                         switch result {
                         case .success: reply(self?.editorState(), nil)
-                        case .failure(let error): reply(nil, error.localizedDescription)
+                        case .failure(let error): reply(nil, L(error.localizedDescription))
                         }
                     }
                     switch kind {
@@ -403,29 +396,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return
                 }
             } catch {
-                reply(nil, error.localizedDescription)
+                reply(nil, L(error.localizedDescription))
                 return
             }
         case "reload":
             store.reload { [weak self] in reply(self?.editorState(), nil) }
             return
-        case "save", "delete", "saveGesture", "deleteGesture", "importGestures", "addExcludedApp", "removeExcludedApp":
+        case "save", "delete", "setRuleEnabled", "saveGesture", "deleteGesture", "setGestureEnabled",
+             "importGestures", "addExcludedApp", "removeExcludedApp":
             let finish: (Result<Void, Error>) -> Void = { [weak self] result in
                 switch result {
                 case .success: reply(self?.editorState(), nil)
-                case .failure(let error): reply(nil, error.localizedDescription)
+                case .failure(let error): reply(nil, L(error.localizedDescription))
                 }
             }
             do {
                 let revision = try Self.decodeRevision(body)
                 switch action {
+                case "setRuleEnabled":
+                    store.update(try Self.decodeEnabled(body), at: revision, completion: finish)
+                case "setGestureEnabled":
+                    store.gestures.update(try Self.decodeEnabled(body), at: revision, completion: finish)
                 case "save", "delete":
                     let change = try Self.decodeEdit(body, deleting: action == "delete", draftKey: "rule") { draft in
                         guard let source = draft["from"] as? String,
                               let allowExtra = draft["allowExtraModifiers"] as? Bool else {
                             throw RuleError("请选择原按键。")
                         }
-                        return RuleDraft(source: source, output: try Self.decodeOutput(draft), allowExtraModifiers: allowExtra)
+                        return RuleDraft(source: source, output: try Self.decodeOutput(draft), allowExtraModifiers: allowExtra,
+                                         name: draft["name"] as? String, enabled: draft["enabled"] as? Bool ?? true)
                     }
                     store.update(change, at: revision, completion: finish)
                 case "importGestures":
@@ -457,33 +456,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     store.gestures.update(change, at: revision, completion: finish)
                 }
             } catch {
-                reply(nil, error.localizedDescription)
-            }
-            return
-        case "chooseExcludedApp":
-            do {
-                let revision = try Self.decodeRevision(body)
-                chooseExcludedApp(at: revision, reply: reply)
-            } catch {
-                reply(nil, error.localizedDescription)
+                reply(nil, L(error.localizedDescription))
             }
             return
         case "navigate":
             guard let name = body["page"] as? String, let page = EditorPage(rawValue: name) else {
-                reply(nil, "找不到这个设置页面。")
+                reply(nil, L("找不到这个设置页面。"))
                 return
             }
             setEditorPage(page)
         case "setMenuBarVisible":
             guard let visible = body["enabled"] as? Bool else {
-                reply(nil, "无法读取菜单栏开关。")
+                reply(nil, L("无法读取菜单栏开关。"))
                 return
             }
             preferences.set(visible, forKey: "showInMenuBar")
             statusItem.isVisible = visible
         case "setReverseMouseScroll", "setMouseGestures", "setGestureOverlay":
             guard let enabled = body["enabled"] as? Bool else {
-                reply(nil, "无法读取鼠标功能开关。")
+                reply(nil, L("无法读取鼠标功能开关。"))
                 return
             }
             switch action {
@@ -495,14 +486,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case "setLoginEnabled":
             guard let enabled = body["enabled"] as? Bool else {
-                reply(nil, "无法读取登录启动开关。")
+                reply(nil, L("无法读取登录启动开关。"))
                 return
             }
             do {
                 try setLoginEnabled(enabled)
             } catch {
                 publishState()
-                reply(nil, error.localizedDescription)
+                reply(nil, L(error.localizedDescription))
                 return
             }
         case "openLoginSettings":
@@ -511,9 +502,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             checkForUpdates()
         case "openUpdatePackage":
             showUpdateOffer()
+        case "openRepository":
+            guard NSWorkspace.shared.open(URL(string: "https://github.com/Anoninz/KeyRemap")!) else {
+                reply(nil, L("无法打开 GitHub 项目。"))
+                return
+            }
         case "openLatestRelease":
             guard NSWorkspace.shared.open(UpdatePackage.releases) else {
-                reply(nil, "无法打开 GitHub 发布页。")
+                reply(nil, L("无法打开 GitHub 发布页。"))
                 return
             }
         case "chooseFolder":
@@ -522,13 +518,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !isChoosingFolder { pendingFolder = nil }
         case "createEmpty", "createExample":
             guard let folder = pendingFolder, !isChoosingFolder else {
-                reply(nil, "请先选择规则文件夹。")
+                reply(nil, L("请先选择规则文件夹。"))
                 return
             }
             let example = Bundle.main.url(forResource: "example-rules", withExtension: "json")
             let useExample = body["action"] as? String == "createExample"
             guard !useExample || example != nil else {
-                reply(nil, "找不到示例规则。")
+                reply(nil, L("找不到示例规则。"))
                 return
             }
             isChoosingFolder = true
@@ -536,7 +532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             publishState()
             store.create(in: folder, example: useExample ? example : nil) { [weak self] result in
                 guard let self else {
-                    reply(nil, "规则窗口已关闭。")
+                    reply(nil, L("规则窗口已关闭。"))
                     return
                 }
                 self.isChoosingFolder = false
@@ -553,13 +549,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "openSettings":
             let settings = URL(fileURLWithPath: "/System/Applications/System Settings.app")
             guard NSWorkspace.shared.open(settings) else {
-                reply(nil, "无法打开系统设置。")
+                reply(nil, L("无法打开系统设置。"))
                 return
             }
         case "openKeyboardSettings":
             let keyboard = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension")!
             guard NSWorkspace.shared.open(keyboard) else {
-                reply(nil, "无法打开系统键盘设置。")
+                reply(nil, L("无法打开系统键盘设置。"))
                 return
             }
         case "enable", "pause", "check":
@@ -569,7 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refreshListeners(retry: true)
             publishState()
         default:
-            reply(nil, "无法识别此操作。")
+            reply(nil, L("无法识别此操作。"))
             return
         }
         reply(editorState(), nil)
@@ -600,6 +596,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard let draft = body[draftKey] as? [String: Any] else { throw RuleError("无法读取规则设置。") }
         return .save(index: index, try decodeDraft(draft))
+    }
+
+    private static func decodeEnabled<Draft>(_ body: [String: Any]) throws -> EntryChange<Draft> {
+        guard let number = body["index"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let index = number as? Int, index >= 0, let enabled = body["enabled"] as? Bool else {
+            throw RuleError("找不到这条规则。请重新读取。")
+        }
+        return .setEnabled(index: index, enabled)
     }
 
     private static func decodeOutput(_ draft: [String: Any]) throws -> RuleOutput {
@@ -664,10 +668,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         presentingUpdateOffer = true
         preferences.set(package.version, forKey: "lastOfferedUpdate")
         let alert = NSAlert()
-        alert.messageText = "键位 \(package.version) 已下载"
-        alert.informativeText = "打开安装包会退出当前「键位」。把窗口里的「键位」拖到 Applications，点「替换」，再打开新版。"
-        alert.addButton(withTitle: "打开安装包并退出")
-        alert.addButton(withTitle: "稍后")
+        alert.messageText = L("键位 \(package.version) 已下载")
+        alert.informativeText = L("打开安装包会退出当前「键位」。把窗口里的「键位」拖到 Applications，点「替换」，再打开新版。")
+        alert.addButton(withTitle: L("打开安装包并退出"))
+        alert.addButton(withTitle: L("稍后"))
         let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             self?.presentingUpdateOffer = false
             if response == .alertFirstButtonReturn { self?.openUpdatePackage(package) }
@@ -688,8 +692,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quit()
     }
 
-    @objc private func runMenuRemappingAction(_ sender: NSMenuItem) {
-        if let action = sender.representedObject as? String { runRemappingAction(action) }
+    @objc private func runMenuUpdate() {
+        if updatePackage != nil { showUpdateOffer() } else {
+            showEditor(on: .about)
+            checkForUpdates()
+        }
+    }
+
+    @objc private func toggleKeyboard() {
+        switch remappingState {
+        case .active: runRemappingAction("pause")
+        case .permission, .paused: runRemappingAction("enable")
+        case .listener: runRemappingAction("check")
+        case .rules: break
+        }
     }
 
     @objc private func toggleMouseFeature(_ sender: NSMenuItem) {
@@ -801,26 +817,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return start() ? .active : .listener
     }
 
-    private var primaryAction: String {
-        switch remappingState {
-        case .rules: return ""
-        case .paused, .permission: return "enable"
-        case .listener: return "check"
-        case .active: return "pause"
-        }
-    }
-
-    private var primaryTitle: String {
-        switch primaryAction {
-        case "enable": return permissionGranted ? "启用改键" : "授权并启用"
-        case "check": return "重新检查"
-        case "pause": return "暂停改键"
-        default: return ""
-        }
-    }
-
-    private var canPausePending: Bool { rules.hasRules && wantsRemapping && remappingState != .active }
-
     private var inputStatus: (RemappingState, String) {
         if needsPermission { return (.permission, "需要授权") }
         if listenerFailed { return (.listener, "部分监听未启动") }
@@ -836,51 +832,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               activationPolicy: app.activationPolicy, isTerminated: app.isTerminated)
     }
 
-    private func chooseExcludedApp(at revision: DocumentRevision, reply: @escaping EditorWindow.Reply) {
-        guard let window = editor?.window else {
-            reply(nil, "规则窗口已关闭。")
-            return
-        }
-        let panel = NSOpenPanel()
-        panel.message = "选择一个在前台时自动停用右键手势的 App。"
-        panel.prompt = "排除此 App"
-        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
-        panel.allowedContentTypes = [.applicationBundle]
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.beginSheetModal(for: window) { [weak self] response in
-            guard let self else {
-                reply(nil, "规则窗口已关闭。")
-                return
-            }
-            guard response == .OK, let appURL = panel.url else {
-                reply(self.editorState(), nil)
-                return
-            }
-            guard let bundleID = Bundle(url: appURL)?.bundleIdentifier, !bundleID.isEmpty else {
-                reply(nil, "无法读取所选 App 的 Bundle ID。")
-                return
-            }
-            self.store.gestures.addExcludedApp(bundleID, at: revision) { [weak self] result in
-                switch result {
-                case .success: reply(self?.editorState(), nil)
-                case .failure(let error): reply(nil, error.localizedDescription)
-                }
-            }
+    private struct AppIdentity {
+        let name: String
+        let icon: String
+
+        func payload(bundleID: String) -> [String: String] {
+            ["bundleId": bundleID, "name": name, "icon": icon]
         }
     }
 
-    private func resolvedAppName(for bundleID: String) -> String {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return "" }
-        let bundle = Bundle(url: url)
-        if let display = bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, !display.isEmpty {
-            return display
+    private func runningAppItems() -> [[String: String]] {
+        let processes = NSWorkspace.shared.runningApplications
+        let candidates = processes.map(Self.runningAppCandidate)
+        let entries = runningApps.entries(from: candidates, excluding: Bundle.main.bundleIdentifier)
+        var icons: [String: NSRunningApplication] = [:]
+        for (app, candidate) in zip(processes, candidates) {
+            if let id = candidate.selectableID?.lowercased(), icons[id] == nil { icons[id] = app }
         }
-        if let name = bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String, !name.isEmpty {
-            return name
+        return entries.map { entry in
+            let app = icons[entry.bundleID.lowercased()]
+            let image = app?.icon ?? app?.bundleURL.map { NSWorkspace.shared.icon(forFile: $0.path) }
+            return AppIdentity(name: entry.name, icon: Self.iconURL(image)).payload(bundleID: entry.bundleID)
         }
-        return url.deletingPathExtension().lastPathComponent
+    }
+
+    private func excludedApp(_ bundleID: String) -> [String: String] {
+        let key = bundleID.lowercased()
+        if let cached = excludedAppCache[key] { return cached.payload(bundleID: bundleID) }
+        let workspace = NSWorkspace.shared
+        let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+        let url = app?.bundleURL ?? workspace.urlForApplication(withBundleIdentifier: bundleID)
+        let bundle = url.flatMap { Bundle(url: $0) }
+        let name = app?.localizedName ?? bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? url?.deletingPathExtension().lastPathComponent ?? bundleID
+        let icon = app?.icon ?? url.map { workspace.icon(forFile: $0.path) }
+            ?? workspace.icon(for: .applicationBundle)
+        let identity = AppIdentity(name: name, icon: Self.iconURL(icon))
+        excludedAppCache[key] = identity
+        return identity.payload(bundleID: bundleID)
+    }
+
+    private static func iconURL(_ image: NSImage?) -> String {
+        let size = 64
+        var rect = CGRect(x: 0, y: 0, width: size, height: size)
+        guard let source = image?.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+              let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return "" }
+        let scale = CGFloat(size) / CGFloat(max(source.width, source.height))
+        let width = CGFloat(source.width) * scale
+        let height = CGFloat(source.height) * scale
+        context.interpolationQuality = .high
+        context.draw(source, in: CGRect(x: (CGFloat(size) - width) / 2, y: (CGFloat(size) - height) / 2,
+                                        width: width, height: height))
+        guard let raster = context.makeImage(),
+              let png = NSBitmapImageRep(cgImage: raster).representation(using: .png, properties: [:]) else { return "" }
+        return "data:image/png;base64," + png.base64EncodedString()
     }
 
     private func editorState() -> [String: Any] {
@@ -888,19 +896,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let permissionPane: String
         let dragAuthorization: Bool
         if #available(macOS 27.3, *) {
-            permissionPane = "System & App Protection Override（系统与 App 保护覆盖）"
+            permissionPane = L("System & App Protection Override（系统与 App 保护覆盖）")
             dragAuthorization = false
         } else {
-            permissionPane = "Accessibility（辅助功能）"
+            permissionPane = L("Accessibility（辅助功能）")
             dragAuthorization = true
         }
         let loginStatus = SMAppService.mainApp.status
         let (inputState, inputText) = inputStatus
         var gestureData = gestures.editorData
-        gestureData["excludedAppItems"] = (gestures.document?.excludedApps ?? []).map { bundleID in
-            ["bundleId": bundleID, "name": resolvedAppName(for: bundleID)]
-        }
-        return ["serial": stateSerial, "inputStatus": ["state": inputState.rawValue, "text": inputText], "page": editorPage.rawValue,
+        let excluded = gestures.document?.excludedApps ?? []
+        let ids = Set(excluded.map { $0.lowercased() })
+        excludedAppCache = excludedAppCache.filter { ids.contains($0.key) }
+        gestureData["excludedAppItems"] = excluded.map(excludedApp)
+        let language = AppText.selection
+        return ["serial": stateSerial, "inputStatus": ["state": inputState.rawValue, "text": L(inputText)],
+                "page": editorPage.rawValue, "language": language.resolved().rawValue,
+                "languageSelection": language.rawValue,
+                "about": ["icon": appIcon, "version": appVersion, "notices": notices,
+                          "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""],
                 "settings": ["showInMenuBar": statusItem.isVisible,
                              "launchAtLogin": loginStatus == .enabled || loginStatus == .requiresApproval,
                              "loginNeedsApproval": loginStatus == .requiresApproval,
@@ -911,29 +925,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "permission": ["granted": permissionGranted, "listenerFailed": listenerFailed,
                                "pane": permissionPane, "dragAuthorization": dragAuthorization,
                                "appPath": Bundle.main.bundleURL.path],
-                "updates": ["status": updateStatus, "ready": updatePackage != nil, "checking": checkingForUpdate],
+                "updates": ["status": L(updateStatus), "ready": updatePackage != nil, "checking": checkingForUpdate],
                 "gestureRecognition": ["start": MouseGestureRecognizer.startThreshold,
                                        "turn": MouseGestureRecognizer.turnThreshold,
                                        "maxSteps": MouseGestureRecognizer.maxSteps],
                 "rules": rules.editorData, "gestures": gestureData, "pendingFolder": pendingFolder?.path ?? "",
-                "choosingFolder": isChoosingFolder, "folderError": folderError,
-                "remapping": ["state": remappingState.rawValue, "text": remappingState.title,
+                "choosingFolder": isChoosingFolder, "folderError": L(folderError),
+                "remapping": ["state": remappingState.rawValue, "text": L(remappingState.title),
                               "requested": wantsRemapping, "version": appVersion]]
     }
 
     private func publishState() {
-        stateItem.title = inputStatus.1
-        statusItem.button?.toolTip = "键位 · \(stateItem.title)"
-        enableItem.title = primaryTitle
-        enableItem.representedObject = primaryAction
-        enableItem.isHidden = primaryAction.isEmpty
-        checkItem.isHidden = !needsPermission && (remappingState == .listener || !listenerFailed)
-        pauseItem.isHidden = !canPausePending
+        statusItem.button?.setAccessibilityLabel(L("键位"))
+        statusItem.button?.toolTip = L("键位")
+        reverseScrollItem.title = L("反转鼠标滚轮")
+        mouseGesturesItem.title = L("启用鼠标手势")
+        keyboardItem.title = L("启用键盘改键")
+        loginItem.title = L("登录时启动")
+        settingsItem.title = L("设置…")
+        quitItem.title = L("退出")
+        NSApp.mainMenu?.items.first?.title = L("键位")
+        shortcutMenuItems.first?.title = settingsItem.title
+        shortcutMenuItems.last?.title = quitItem.title
+        updateItem.title = updatePackage == nil ? L("检查更新") : L("安装已下载的新版…")
         reverseScrollItem.state = wantsMouseScrollReversal ? .on : .off
         mouseGesturesItem.state = wantsMouseGestures ? .on : .off
+        keyboardItem.isEnabled = rules.hasRules
+        keyboardItem.state = remappingState == .active ? .on
+            : (wantsRemapping && rules.hasRules ? .mixed : .off)
         let loginStatus = SMAppService.mainApp.status
         loginItem.state = loginStatus == .requiresApproval ? .mixed : (loginStatus == .enabled ? .on : .off)
-        updateItem.isHidden = updatePackage == nil
         updateItem.isEnabled = !checkingForUpdate
         editor?.updateState(editorState())
     }
@@ -962,16 +983,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func quit() { NSApp.terminate(nil) }
 
-    private func item(_ title: String, action: Selector) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+    private func item(_ title: String, action: Selector, key: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self
         return item
     }
 
     private func showAlert(_ message: String) {
         let alert = NSAlert()
-        alert.messageText = message
-        alert.addButton(withTitle: "好")
+        alert.messageText = L(message)
+        alert.addButton(withTitle: L("好"))
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
     }

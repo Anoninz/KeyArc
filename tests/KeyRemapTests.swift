@@ -58,6 +58,10 @@ private struct KeyRemapTests {
             print("PASS SystemNaturalScroll")
             try testRunningApps()
             print("PASS RunningApps filtering and recent-use ordering")
+            try testLanguageAndRulesLocation()
+            print("PASS language resolution and default rules location")
+            try testRuleMetadata()
+            print("PASS rule descriptions and enabled state")
             try testDocuments(resources: resources)
             print("PASS RuleDocument and GestureDocument")
             try testStores(resources: resources)
@@ -66,6 +70,78 @@ private struct KeyRemapTests {
             FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8))
             exit(1)
         }
+    }
+
+    private static func testLanguageAndRulesLocation() throws {
+        for locale in ["zh", "zh-Hans-CN", "zh-Hant-TW"] {
+            try expect(AppLanguage.system.resolved(preferred: [locale]) == .zhHans, "\(locale) uses Simplified Chinese")
+        }
+        for locale in ["en-US", "ja-JP", "fr-FR"] {
+            try expect(AppLanguage.system.resolved(preferred: [locale, "zh-Hans"]) == .en,
+                       "\(locale) uses English even with Chinese as the second preference")
+        }
+        try expect(AppLanguage.system.resolved(preferred: []) == .en, "Missing preferred language falls back to English")
+        try expect(AppLanguage.en.resolved(preferred: ["zh-Hans"]) == .en, "Explicit English overrides the system")
+        try expect(AppLanguage.zhHans.resolved(preferred: ["fr-FR"]) == .zhHans, "Explicit Chinese overrides the system")
+
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("KeyRemapHome-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let path = RulesLocation.url(savedPath: nil, home: home)
+        try expect(path == home.appendingPathComponent(".configs/KeyRemap/rules.json"), "First launch uses ~/.configs/KeyRemap")
+        let existing = home.appendingPathComponent("Documents/dotfiles/keyremap/rules.json")
+        try expect(RulesLocation.url(savedPath: existing.path, legacyURL: path, home: home) == existing,
+                   "A saved path takes precedence over both migration and the default")
+        try expect(RulesLocation.url(savedPath: nil, legacyURL: existing, home: home) == existing,
+                   "An existing legacy rules file can still be migrated")
+        let store = RuleStore(snapshot: RuleSnapshot(url: path, keyMap: KeyMap()))
+        var ready = false
+        store.onChange = { rules, _ in ready = rules.document != nil }
+        store.start(creatingDefault: true)
+        try waitFor("First launch creates an editable rules file") { ready }
+        try expect(try String(contentsOf: path, encoding: .utf8) == RuleDocument.emptyText, "Default file is an empty JSON array")
+        let retained = #"[{"from":"a","to":"b"}]"# + "\n"
+        try Data(retained.utf8).write(to: path, options: .atomic)
+        store.start(creatingDefault: true)
+        var checked = false
+        store.reload { checked = true }
+        try waitFor("Startup rechecks the existing default file") { checked }
+        try expect(try String(contentsOf: path, encoding: .utf8) == retained, "Startup never replaces an existing default file")
+    }
+
+    private static func testRuleMetadata() throws {
+        let map = KeyMap()
+        let legacy = try RuleDocument(text: #"[{"from":"a","to":"b","custom":7}]"#, keyMap: map)
+        try expect(legacy.compiled.count == 1, "Legacy rules are enabled by default")
+        let named = try legacy.applying(.save(index: 0, RuleDraft(source: "a", output: .key("b"),
+                                                                 allowExtraModifiers: true, name: "  Forward  ", enabled: false)),
+                                        keyMap: map)
+        try expect(named.compiled.isEmpty && named.entries[0]["name"] as? String == "Forward"
+                   && named.entries[0]["enabled"] as? Bool == false && named.entries[0]["custom"] as? Int == 7,
+                   "Disabled named rules keep their metadata and are skipped by the remapper")
+        let enabled = try named.applying(.setEnabled(index: 0, true), keyMap: map)
+        try expect(enabled.compiled.count == 1 && enabled.entries[0]["enabled"] == nil
+                   && enabled.entries[0]["name"] as? String == "Forward",
+                   "Enabling a rule removes the override and preserves its description")
+        let unnamed = try enabled.applying(.save(index: 0, RuleDraft(source: "a", output: .key("b"),
+                                                                    allowExtraModifiers: true, name: "  ")), keyMap: map)
+        try expect(unnamed.entries[0]["name"] == nil, "Whitespace-only descriptions are not serialized")
+        let deleted = try unnamed.applying(.delete(index: 0), keyMap: map)
+        try expect(deleted.entries.isEmpty && deleted.compiled.isEmpty, "Legacy-format keyboard rows can still be deleted")
+        let unavailable = try RuleDocument(text: #"[{"from":"unavailable-key","to":"b","enabled":false}]"#, keyMap: map)
+        let added = try unavailable.applying(.save(index: nil, RuleDraft(source: "a", output: .key("b"),
+                                                                        allowExtraModifiers: true)), keyMap: map)
+        try expect(added.entries.count == 2 && added.compiled.count == 1,
+                   "An unavailable shortcut in a disabled row does not prevent adding other rules")
+
+        let gestures = try GestureDocument(text: #"[{"gesture":"L","media":"MUTE","name":"Silence"}]"#, keyMap: map)
+        let excluded = try gestures.addingExcludedApp("com.example.game", keyMap: map)
+        let disabled = try excluded.applying(.setEnabled(index: 0, false), keyMap: map)
+        try expect(disabled.compiled.isEmpty && disabled.entries[0].name == "Silence"
+                   && disabled.excludedBundleIDs.contains("com.example.game"), "Gesture toggle retains name and exclusions")
+        let restored = try disabled.applying(.setEnabled(index: 0, true), keyMap: map)
+        let unexcluded = try restored.removingExcludedApp("COM.EXAMPLE.GAME", keyMap: map)
+        try expect(unexcluded.compiled["L"] != nil && unexcluded.entries[0].enabled == nil
+                   && unexcluded.excludedApps.isEmpty, "Gesture and bundled-app exclusions toggle independently")
     }
 
     private static func testNaturalScroll() throws {

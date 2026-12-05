@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <title>键位</title>
 <style>
   :root {
@@ -26,6 +26,7 @@
   }
 
   * { box-sizing: border-box; }
+  html, body { overflow: hidden; }
   [hidden] { display: none !important; }
   body {
     margin: 0;
@@ -35,7 +36,7 @@
     background: var(--background);
   }
   .sidebar {
-    padding: 44px 12px 15px;
+    padding: 18px 12px 15px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -84,8 +85,8 @@
   .status-chip:is([data-state="permission"], [data-state="listener"])::before { background: var(--attention); }
   #app-version { font-size: 11px; margin-inline-start: 21px; }
   .hint { color: var(--muted); }
-  main { min-width: 0; min-height: 0; margin-top: 28px; padding-inline: 27px; overflow: auto; }
-  .page { display: grid; align-content: start; gap: 17px; max-width: 820px; margin: 16px auto 24px; }
+  main { min-width: 0; min-height: 0; padding-inline: 27px; overflow: auto; }
+  .page { display: grid; align-content: start; gap: 17px; max-width: 820px; margin: 22px auto 24px; }
   main [tabindex="-1"] { scroll-margin-top: 5px; }
   .page-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
   h1 { margin: 0; font-size: 26px; line-height: 1.25; letter-spacing: -.018em; font-weight: 670; }
@@ -146,7 +147,17 @@
   th:last-child { border-start-end-radius: 11px; }
   tbody tr:last-child td:first-child { border-end-start-radius: 11px; }
   tbody tr:last-child td:last-child { border-end-end-radius: 11px; }
-  #keyboard-table .rule-arrow { padding-inline: 2px; color: var(--muted); }
+  .rule-table th:first-child { width: 25%; }
+  .rule-table th:nth-child(2) { width: 25%; }
+  .rule-table .rule-operations { display: flex; gap: 2px; justify-content: flex-end; }
+  .rule-table .rule-disabled { color: var(--muted); }
+  .rule-table .rule-disabled kbd, .rule-table .rule-disabled .media-pill { opacity: .65; }
+  .rule-table .rule-note { overflow-wrap: anywhere; }
+  .rule-table .disabled-mark { font-size: 11px; display: block; }
+  .rule-table tfoot td { position: sticky; bottom: 0; z-index: 1; background: var(--surface); border-top: 1px solid var(--separator); border-radius: 0 0 11px 11px; }
+  .rule-table tfoot button { width: 100%; text-align: start; }
+  button.edit.destructive { color: var(--error); }
+  #rule-metadata { margin-top: 10px; }
   td { padding: 5px 13px; height: 38px; }
   tr + tr td { border-top: 1px solid var(--separator); }
   tbody tr:hover { background: var(--background); }
@@ -259,8 +270,7 @@
 
   dialog {
     width: min(525px, calc(100vw - 24px));
-    inset-block-start: 28px;
-    max-height: calc(100vh - 48px);
+    max-height: calc(100vh - 24px);
     padding: 0;
     color: inherit;
     background: var(--surface);
@@ -325,10 +335,7 @@
   .gesture-name { min-width: 0; overflow-wrap: anywhere; }
   .gesture-name-field { display: grid; gap: 4px; }
   .gesture-name-field input { min-height: 30px; padding: 4px 8px; border: 1px solid var(--separator); border-radius: 6px; background: var(--subtle); }
-  #gesture-table th:first-child { width: 23%; }
   #gesture-table .gesture-direction { color: var(--accent); white-space: nowrap; }
-  #gesture-table td:last-child .controls { justify-content: flex-end; }
-  #gesture-table .gesture-disabled { font-size: 11px; color: var(--muted); }
   .excluded-add { display: flex; gap: 7px; align-items: center; padding: 12px 15px; }
   .excluded-add input {
     flex: 1 1 auto;
@@ -354,25 +361,32 @@
   .excluded-empty { padding: 14px 15px; border-top: 1px solid var(--separator); color: var(--muted); font-size: 12px; margin: 0; }
   #excluded-apps-title { margin: 0; }
   .excluded-hint { margin: 6px 0 10px; font-size: 12px; }
-  #running-apps-title { margin: 0; }
-  #running-apps-status { margin: 12px 0; }
+  #running-apps-status { margin: 6px 0; }
+  .running-apps-panel { margin: 0 0 11px; }
+  .running-apps-panel > .page-header { padding: 8px 12px; }
+  .app-row-icon { width: 32px; height: 32px; object-fit: contain; flex: none; }
+  .app-row-identity { display: flex; align-items: center; min-width: 0; gap: 9px; }
+  .language-select { width: auto; min-width: 115px; }
+  .about-app { display: flex; align-items: center; gap: 14px; }
+  #about-icon { width: 56px; height: 56px; object-fit: contain; flex: none; }
+  #about-name { margin: 0 0 2px; font-size: 18px; }
+  #about-notices { font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 230px; overflow: auto; }
   #running-apps-list {
     list-style: none;
-    margin: 10px 0 13px;
+    margin: 0;
     padding: 0;
     max-height: min(48vh, 350px);
     overflow: auto;
   }
   #running-apps-list li:first-child { border-top: 0; }
-  #running-apps-dialog .feedback { position: absolute; inset: auto 16px 61px auto; }
   .setting-copy .problem { color: var(--error); }
 
 
   @media (max-width: 575px) {
     body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-    .sidebar { flex-direction: row; align-items: center; gap: 6px; padding: 32px 8px 7px 78px; border-inline-end: 0; border-bottom: 1px solid var(--separator); }
-    .sidebar nav { display: flex; }
-    .sidebar .nav-button { gap: 4px; padding-inline: 6px; }
+    .sidebar { flex-direction: row; align-items: center; gap: 6px; padding: 6px 8px; border-inline-end: 0; border-bottom: 1px solid var(--separator); }
+    .sidebar nav { display: flex; flex-wrap: wrap; }
+    .sidebar .nav-button { width: auto; gap: 4px; padding-inline: 6px; }
     .nav-symbol { width: 15px; height: 15px; }
     .sidebar-footer { padding-inline: 0; }
     #app-version { display: none; }
@@ -403,14 +417,17 @@
 <body>
 <aside class="sidebar">
   <nav aria-label="设置栏目">
+    <button type="button" class="nav-button" data-page="settings" aria-current="page">
+      <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><path d="M8 4v4m8 2v4m-6 2v4" stroke-width="2.5"/></svg>通用
+    </button>
     <button type="button" class="nav-button" data-page="rules">
-      <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="2.5" y="5.5" width="19" height="13" rx="3"/><path d="M6 9h1m3 0h1m3 0h1m3 0h1M6 13h1m3 0h1m3 0h1m3 0h1M9 16h6"/></svg>键盘改键
+      <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="2.5" y="5.5" width="19" height="13" rx="3"/><path d="M6 9h1m3 0h1m3 0h1m3 0h1M6 13h1m3 0h1m3 0h1m3 0h1M9 16h6"/></svg>键盘设置
     </button>
     <button type="button" class="nav-button" data-page="mouse">
-      <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M6 10h12M12 3v7"/></svg>鼠标
+      <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M6 10h12M12 3v7"/></svg>鼠标设置
     </button>
-    <button type="button" class="nav-button" data-page="settings" aria-current="page">
-      <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><path d="M8 4v4m8 2v4m-6 2v4" stroke-width="2.5"/></svg>通用设置
+    <button type="button" class="nav-button" data-page="about">
+      <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5m0-8h.01"/></svg>关于
     </button>
   </nav>
   <div class="sidebar-footer">
@@ -422,11 +439,8 @@
   <section class="page" id="rules-page" aria-labelledby="rules-title" hidden>
     <header class="page-header">
       <div>
-        <h1 id="rules-title" tabindex="-1">键盘改键</h1>
+        <h1 id="rules-title" tabindex="-1">键盘设置</h1>
         <p id="status" class="hint" role="status"></p>
-      </div>
-      <div class="controls">
-        <button id="add" class="primary" type="button" hidden>添加规则</button>
       </div>
     </header>
 
@@ -434,7 +448,7 @@
       <div class="settings-card">
         <div class="setting-row">
           <div class="setting-copy">
-            <label id="remapping-label" class="field-title" for="remapping-enabled">启用改键</label>
+            <label id="remapping-label" class="field-title" for="remapping-enabled">启用键盘改键</label>
             <p id="remapping-hint" class="hint"></p>
             <button id="keyboard-listener-action" type="button" class="edit" hidden></button>
           </div>
@@ -453,27 +467,28 @@
     <div id="rule-error" class="configuration-problem" data-file="rules" hidden>
       <p class="problem" role="status"></p>
     </div>
-    <div class="table" id="keyboard-table" hidden>
+    <div class="table rule-table" id="keyboard-table" hidden>
       <table aria-label="改键规则">
-        <thead><tr><th scope="col">按下</th><th class="rule-arrow" aria-hidden="true"></th><th scope="col">改为</th><th scope="col" aria-label="操作"></th></tr></thead>
+        <thead><tr><th scope="col">按下键位</th><th scope="col">触发按键</th><th scope="col">动作说明</th><th scope="col">操作</th></tr></thead>
         <tbody id="rules"></tbody>
+        <tfoot><tr><td colspan="4"><button id="add" class="edit" type="button">+ 新增规则</button></td></tr></tfoot>
       </table>
     </div>
     <footer class="rules-note">
       <details>
-        <summary>将 <span lang="en">Caps Lock</span> 改为 <span lang="en">Control</span></summary>
+        <summary>将 Caps Lock 改为 Control</summary>
         <ol class="hint">
-          <li>点「键盘快捷键」（<span lang="en">Keyboard Shortcuts</span>），再在侧栏选「修饰键」（<span lang="en">Modifier Keys</span>）。</li>
-          <li>有多个键盘时，先选要设置的键盘。将「大写锁定键」（<span lang="en">Caps Lock</span>）设为 <strong lang="en">Control</strong>，再点「完成」（<span lang="en">Done</span>）。</li>
+          <li>打开「系统设置 → 键盘 → 键盘快捷键」，在侧栏选「修饰键」。</li>
+          <li>选中要设置的键盘，将「大写锁定键」（Caps Lock）设为 Control，然后点「完成」。每台 Mac 分别设置。</li>
         </ol>
-        <p class="hint">每台 Mac 分别设置。</p>
+        <p class="hint">在 App 内直接接管 Caps Lock 通常需要额外的「输入监控」权限，或引入更底层的监听或驱动。键位采用轻量单进程和最小权限设计，建议用 macOS 内建的修饰键映射。系统会直接处理，无额外延迟，也更稳定。</p>
       </details>
       <button id="open-keyboard-settings" type="button">打开键盘设置…</button>
     </footer>
   </section>
 
   <section class="page" id="mouse-page" aria-labelledby="mouse-title" hidden>
-    <header class="page-header"><h1 id="mouse-title" tabindex="-1">鼠标</h1></header>
+    <header class="page-header"><h1 id="mouse-title" tabindex="-1">鼠标设置</h1></header>
     <section class="settings-group" aria-labelledby="scroll-title">
       <h2 id="scroll-title">滚轮</h2>
       <div class="settings-card">
@@ -496,7 +511,7 @@
       <div class="settings-card">
         <div class="setting-row">
           <div class="setting-copy">
-            <label class="field-title" for="mouse-gestures-enabled">启用右键鼠标手势</label>
+            <label class="field-title" for="mouse-gestures-enabled">启用鼠标手势</label>
             <p id="gesture-hint" class="hint">按住右键滑动触发动作。轻点仍打开右键菜单，按住任一 ⌘、⌥、⌃ 或 ⇧ 可照常右键拖动。</p>
             <p id="mouse-gesture-status" class="hint" role="status" hidden></p>
             <button id="mouse-gesture-action" type="button" class="edit" hidden></button>
@@ -525,27 +540,33 @@
       <h2>手势规则</h2>
       <div class="controls">
         <button id="import-gestures" type="button">导入 8 条常用手势</button>
-        <button id="add-gesture" class="primary" type="button">添加手势</button>
       </div>
     </div>
     <div id="gesture-file-problem" class="configuration-problem" data-file="gestures" hidden>
       <p class="problem" role="status"></p>
     </div>
-    <div id="gesture-table" class="table" hidden>
+    <div id="gesture-table" class="table rule-table" hidden>
       <table aria-label="手势规则">
-        <thead><tr><th scope="col">手势</th><th scope="col">动作</th><th scope="col" aria-label="操作"></th></tr></thead>
+        <thead><tr><th scope="col">手势</th><th scope="col">触发按键</th><th scope="col">动作说明</th><th scope="col">操作</th></tr></thead>
         <tbody id="gesture-rows"></tbody>
+        <tfoot><tr><td colspan="4"><button id="add-gesture" class="edit" type="button">+ 新增手势</button></td></tr></tfoot>
       </table>
     </div>
     <section id="gesture-exclusions" class="settings-group" aria-labelledby="excluded-apps-title" hidden>
       <div class="page-header">
         <h2 id="excluded-apps-title">排除应用</h2>
         <div class="controls">
-          <button id="choose-running-app" class="primary" type="button">从运行中的应用选择…</button>
-          <button id="choose-excluded-app" type="button">选择 App…</button>
+          <button id="choose-running-app" class="primary" type="button" aria-expanded="false" aria-controls="running-apps-panel">从运行中的应用选择</button>
         </div>
       </div>
       <p class="hint excluded-hint">在以下应用处于前台时自动跳过右键手势，适合游戏、3D 软件或远程桌面。</p>
+      <div id="running-apps-panel" class="settings-card running-apps-panel" hidden>
+        <div class="page-header">
+          <p id="running-apps-status" class="hint" role="status"></p>
+          <button id="refresh-running-apps" type="button">刷新</button>
+        </div>
+        <ul id="running-apps-list" role="list" aria-label="运行中的应用" hidden></ul>
+      </div>
       <div class="settings-card">
         <form id="excluded-app-form" class="excluded-add">
           <input id="excluded-app-input" type="text" placeholder="或输入 Bundle ID，如 com.valvesoftware.steam" aria-label="排除应用的 Bundle ID">
@@ -557,7 +578,7 @@
   </section>
 
   <section class="page" id="settings-page" aria-labelledby="settings-title" hidden>
-    <header class="page-header"><h1 id="settings-title">通用设置</h1></header>
+    <header class="page-header"><h1 id="settings-title" tabindex="-1">通用</h1></header>
 
     <section id="permission" class="panel" aria-labelledby="permission-title" tabindex="-1" hidden>
       <h2 id="permission-title"></h2>
@@ -570,7 +591,7 @@
       <details id="permission-details" class="help-details">
         <summary id="permission-summary">设置里的开关已打开？</summary>
         <ol>
-          <li>在「系统设置 → 隐私与安全性 → <span id="permission-pane"></span>」选中旧「键位」，点 <strong>−</strong> 移除。</li>
+          <li id="permission-replace"></li>
           <li id="permission-add">点 + 添加下面这个版本并打开开关。</li>
           <li>如果 macOS 要求退出，请重新打开该 App。</li>
           <li>回到「键位」，点「重新检查」。</li>
@@ -580,34 +601,14 @@
       </details>
     </section>
 
-    <section id="rule-location" class="settings-group" aria-labelledby="rule-location-title" tabindex="-1">
-      <h2 id="rule-location-title">规则文件</h2>
-      <div id="file-bar" class="settings-card" hidden>
-        <div class="setting-row">
-          <div class="setting-copy">
-            <div class="field-title">规则文件夹</div>
-            <p id="settings-rule-path" class="path hint"></p>
-          </div>
-          <div class="controls file-actions">
-            <button id="settings-choose-folder" type="button">换文件夹…</button>
-            <button id="reload" type="button">重新读取</button>
-          </div>
-        </div>
-      </div>
-      <section id="setup" class="panel" aria-labelledby="setup-title" hidden>
-        <h2 id="setup-title">选择规则文件夹</h2>
-        <p id="setup-hint" class="hint">选择 iCloud Drive 中的文件夹，即可在多台 Mac 上使用同一份规则。</p>
-        <p id="pending-path" class="path" hidden></p>
-        <div class="controls">
-          <button id="choose-folder" type="button" class="primary">选择规则文件夹…</button>
-          <button id="create-empty" type="button" class="primary" hidden>新建空白规则</button>
-          <button id="create-example" type="button" hidden>使用示例规则</button>
-          <button id="cancel-new-file" type="button" hidden>取消</button>
-        </div>
-      </section>
-      <p id="folder-error" class="problem" role="alert" hidden></p>
-      <div id="settings-rule-error" class="configuration-problem" data-file="rules" hidden>
-        <p class="problem" role="status"></p>
+    <section class="settings-group" aria-labelledby="language-title">
+      <div class="settings-card setting-row">
+        <label id="language-title" class="field-title" for="app-language">语言</label>
+        <select id="app-language" class="language-select">
+          <option value="system">跟随系统</option>
+          <option value="en" lang="en">English</option>
+          <option value="zh-Hans" lang="zh-Hans">简体中文</option>
+        </select>
       </div>
     </section>
 
@@ -641,6 +642,51 @@
       </div>
     </section>
 
+    <section id="rule-location" class="settings-group" aria-labelledby="rule-location-title" tabindex="-1">
+      <h2 id="rule-location-title">规则文件</h2>
+      <div id="file-bar" class="settings-card" hidden>
+        <div class="setting-row">
+          <div class="setting-copy">
+            <div class="field-title">规则文件夹</div>
+            <p id="settings-rule-path" class="path hint"></p>
+          </div>
+          <div class="controls file-actions">
+            <button id="settings-choose-folder" type="button">换文件夹…</button>
+            <button id="reload" type="button">重新读取</button>
+          </div>
+        </div>
+      </div>
+      <section id="setup" class="panel" aria-labelledby="setup-title" hidden>
+        <h2 id="setup-title">选择规则文件夹</h2>
+        <p id="setup-hint" class="hint">选择 iCloud Drive 中的文件夹，即可在多台 Mac 上使用同一份规则。</p>
+        <p id="pending-path" class="path" hidden></p>
+        <div class="controls">
+          <button id="choose-folder" type="button" class="primary">选择规则文件夹…</button>
+          <button id="create-empty" type="button" class="primary" hidden>新建空白规则</button>
+          <button id="create-example" type="button" hidden>使用示例规则</button>
+          <button id="cancel-new-file" type="button" hidden>取消</button>
+        </div>
+      </section>
+      <p id="folder-error" class="problem" role="alert" hidden></p>
+      <div id="settings-rule-error" class="configuration-problem" data-file="rules" hidden>
+        <p class="problem" role="status"></p>
+      </div>
+    </section>
+
+  </section>
+
+  <section class="page" id="about-page" aria-labelledby="about-title" hidden>
+    <header class="page-header"><h1 id="about-title" tabindex="-1">关于</h1></header>
+    <section class="panel about-app" aria-labelledby="about-name">
+      <img id="about-icon" width="56" height="56" alt="" hidden>
+      <div>
+        <h2 id="about-name">键位</h2>
+        <p class="hint">自定义键盘改键、鼠标滚轮方向和右键手势。</p>
+        <p><span class="hint">作者</span> <strong>anoninz</strong></p>
+        <button id="open-repository" class="edit" type="button">GitHub</button>
+      </div>
+    </section>
+
     <section class="settings-group" aria-labelledby="update-settings-title">
       <h2 id="update-settings-title">软件更新</h2>
       <div class="settings-card">
@@ -656,6 +702,16 @@
           </div>
         </div>
       </div>
+    </section>
+
+    <section class="panel" aria-labelledby="credits-title">
+      <h2 id="credits-title">致谢</h2>
+      <p>感谢 Hammerspoon 2（MIT 许可）。本项目的键位映射、键盘改键及媒体键代码部分改编自 Hammerspoon 2。</p>
+      <p class="hint">版权所有 © 2026 Chris Jones 及其他作者。</p>
+      <details id="about-license">
+        <summary>查看完整第三方许可</summary>
+        <pre id="about-notices" lang="en"></pre>
+      </details>
     </section>
 
   </section>
@@ -682,6 +738,10 @@
           <select id="media" aria-label="目标媒体键" hidden></select>
         </div>
       </fieldset>
+      <div id="rule-metadata">
+        <label class="gesture-name-field">动作说明（可选）<input id="rule-name" type="text"></label>
+        <label class="checkbox"><input id="rule-enabled" type="checkbox">启用这条规则</label>
+      </div>
     </div>
     <p id="edit-error" role="alert" hidden></p>
     <div id="edit-actions" class="actions">
@@ -717,7 +777,7 @@
         <span id="gesture-pad-hint" class="hint">也可以用左键在画板上试划，最多 4 个方向。</span>
         <canvas id="gesture-pad" class="gesture-pad" aria-label="手势试划画板" aria-describedby="gesture-pad-hint"></canvas>
       </fieldset>
-      <label class="gesture-name-field">动作名称（可选）<input id="gesture-name" type="text"></label>
+      <label class="gesture-name-field">动作说明（可选）<input id="gesture-name" type="text"></label>
       <fieldset>
         <legend>触发动作</legend>
         <div class="output">
@@ -747,22 +807,6 @@
   </form>
 </dialog>
 
-<dialog id="running-apps-dialog" aria-labelledby="running-apps-title">
-  <form method="dialog">
-    <div class="page-header">
-      <h2 id="running-apps-title">从运行中的应用选择</h2>
-      <button id="refresh-running-apps" type="button">刷新</button>
-    </div>
-    <p id="running-apps-status" class="hint" role="status" hidden></p>
-    <ul id="running-apps-list" class="settings-card" role="list" aria-label="运行中的应用" hidden></ul>
-    <div class="actions">
-      <button id="done-running-apps" type="submit" autofocus>完成</button>
-    </div>
-    <p id="running-apps-success-feedback" class="feedback" role="status" hidden></p>
-    <p id="running-apps-error-feedback" class="feedback problem" role="alert" hidden></p>
-  </form>
-</dialog>
-
 <template id="configuration-actions">
   <div class="controls" hidden>
     <button type="button" class="edit" data-reveal>在 Finder 中显示</button>
@@ -786,6 +830,40 @@
 
 <script>
   const $ = (selector) => document.querySelector(selector);
+  let editorLanguage = "zh-Hans";
+  function t(source, ...values) {
+    const message = editorLanguage === "en" ? window.keyRemapEnglish?.[source] ?? source : source;
+    return message.replace(/\{(\d+)\}/g, (token, index) => values[index] ?? token);
+  }
+
+  // Capture the authored markup before any rule data has been rendered.
+  const staticCopy = [];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (!node.parentElement.closest("script") && /[\u3400-\u9fff]/.test(node.data)) {
+      const source = node.data;
+      staticCopy.push(() => { node.data = source.replace(source.trim(), () => t(source.trim())); });
+    }
+  }
+  for (const element of document.querySelectorAll("[aria-label], [placeholder], [title]")) {
+    for (const name of ["aria-label", "placeholder", "title"]) {
+      const source = element.getAttribute(name);
+      if (source && /[\u3400-\u9fff]/.test(source)) {
+        staticCopy.push(() => element.setAttribute(name, t(source)));
+      }
+    }
+  }
+
+  function setEditorLanguage(language) {
+    if (editorLanguage === language) return false;
+    editorLanguage = language;
+    document.documentElement.lang = language;
+    document.title = t("键位");
+    for (const apply of staticCopy) apply();
+    return true;
+  }
+
   const request = (data) => window.webkit.messageHandlers.keyboardRules.postMessage(data);
   const dialog = $("#rule-dialog");
   const choiceLabels = {
@@ -808,7 +886,7 @@
   ));
   Object.assign(modifierLabels, { fn: "Fn", capslock: "Caps Lock" });
   const modifierAliases = { control: "ctrl", command: "cmd", option: "alt" };
-  const keyLabel = (name) => choiceLabels[name] ?? (/^(?:[a-z]|f\d+)$/i.test(name) ? name.toUpperCase() : name);
+  const keyLabel = (name) => t(choiceLabels[name] ?? (/^(?:[a-z]|f\d+)$/i.test(name) ? name.toUpperCase() : name));
   const keyOrder = {
     "方向与编辑": ["up", "down", "left", "right", "home", "end", "pageup", "pagedown",
       "delete", "forwarddelete", "return", "tab", "space", "escape", "help"],
@@ -840,7 +918,7 @@
   let runningAppsRequest = 0;
   const directions = { U: "↑", D: "↓", L: "←", R: "→" };
   const gestureDialog = $("#gesture-dialog");
-  const runningAppsDialog = $("#running-apps-dialog");
+  const runningAppsPanel = $("#running-apps-panel");
   const trialCanvas = $("#gesture-pad");
 
   function option(value, label) {
@@ -853,16 +931,16 @@
     const toggle = document.createElement("button");
     toggle.type = "button";
     toggle.textContent = symbol + " " + name;
-    toggle.setAttribute("aria-label", label + "的 " + name);
+    toggle.setAttribute("aria-label", t("{0}的 {1}", label, name));
     const side = document.createElement("select");
-    side.setAttribute("aria-label", label + "的 " + name + " 侧别");
+    side.setAttribute("aria-label", t("{0}的 {1} 侧别", label, name));
     const both = values.slice(1).join("+");
-    side.replaceChildren(option(values[0], "任意"), option(values[1], "左"), option(values[2], "右"),
-      option(both, "双侧"), option("", "关闭"));
+    side.replaceChildren(option(values[0], t("任意")), option(values[1], t("左")), option(values[2], t("右")),
+      option(both, t("双侧")), option("", t("关闭")));
 
     function set(value) {
       if (value && !Array.from(side.options).some((choice) => choice.value === value)) {
-        side.add(option(value, value.split("+").map((part) => modifierLabels[part]).join(" + ")));
+        side.add(option(value, value.split("+").map((part) => t(modifierLabels[part])).join(" + ")));
       }
       side.value = value;
       side.hidden = !value;
@@ -915,16 +993,16 @@
     const record = document.createElement("button");
     record.className = "record-key";
     record.type = "button";
-    record.setAttribute("aria-label", "录制" + label);
+    record.setAttribute("aria-label", t("录制 {0}", label));
     const hint = document.createElement("span");
     hint.className = "hint";
     hint.setAttribute("role", "status");
     const held = new Set();
 
     function setActive(active) {
-      record.textContent = active ? "取消录制" : "按下录制";
+      record.textContent = active ? t("取消录制") : t("按下录制");
       record.setAttribute("aria-pressed", String(active));
-      record.setAttribute("aria-label", (active ? "取消录制" : "录制") + label);
+      record.setAttribute("aria-label", t(active ? "取消录制 {0}" : "录制 {0}", label));
     }
 
     function end() {
@@ -962,7 +1040,7 @@
       const key = recordedKey(event, supported);
       if (!key) {
         end();
-        hint.textContent = "此按键无法录制，请手动选择。";
+        hint.textContent = t("此按键无法录制，请手动选择。");
         return;
       }
       const modifiers = modifierSets.flatMap(([, values, , , flag]) => {
@@ -991,14 +1069,14 @@
       record.focus();
       stopShortcutRecording = end;
       setActive(true);
-      hint.textContent = "请按下组合键，按 Esc 取消";
+      hint.textContent = t("请按下组合键，按 Esc 取消");
       document.addEventListener("keydown", onKeyDown, true);
       document.addEventListener("keyup", onKeyUp, true);
       window.addEventListener("blur", end);
       request({ action: "setShortcutRecording", enabled: true }).catch(() => {
         if (stopShortcutRecording !== end) return;
         end();
-        hint.textContent = "无法开始录制，请手动选择。";
+        hint.textContent = t("无法开始录制，请手动选择。");
       });
     };
     setActive(false);
@@ -1013,7 +1091,7 @@
     const key = document.createElement("select");
     key.setAttribute("aria-label", label);
     const category = document.createElement("select");
-    category.setAttribute("aria-label", label + "分类");
+    category.setAttribute("aria-label", t("{0}分类", label));
 
     const groups = [
       ["字母", /^\p{L}$/u],
@@ -1036,13 +1114,13 @@
       const positions = new Map((keyOrder[group] ?? []).map((name, position) => [name, position]));
       const rank = (name) => positions.get(name) ?? positions.size;
       keys.sort((a, b) => rank(a) - rank(b) || naturalKeyOrder.compare(a, b));
-      category.add(option(group, group));
+      category.add(option(group, t(group)));
       if (keys.includes(selected)) category.value = group;
     }
     const selections = new Map();
     function showKeys(value = selections.get(category.value) ?? "") {
       const keys = choices.get(category.value) ?? [];
-      key.replaceChildren(option("", "选择键位"), ...keys.map((name) => option(name, keyLabel(name))));
+      key.replaceChildren(option("", t("选择键位")), ...keys.map((name) => option(name, keyLabel(name))));
       key.value = value;
       selections.set(category.value, key.value);
     }
@@ -1083,7 +1161,7 @@
   function shortcutLabel(shortcut) {
     const parts = shortcut.split("+");
     const name = parts.pop();
-    return [...parts.map((part) => modifierLabels[modifierAliases[part] ?? part] ?? part), keyLabel(name)];
+    return [...parts.map((part) => t(modifierLabels[modifierAliases[part] ?? part] ?? part)), keyLabel(name)];
   }
 
   function keysCell(cell, shortcut) {
@@ -1100,7 +1178,7 @@
   function mediaCell(cell, name) {
     const badge = document.createElement("span");
     badge.className = "media-pill";
-    badge.textContent = mediaLabels[name] ?? name;
+    badge.textContent = t(mediaLabels[name] ?? name);
     cell.append(badge);
   }
 
@@ -1108,6 +1186,63 @@
     row.ondblclick = (event) => {
       if (!event.target.closest("button, input, select, label, a")) button.click();
     };
+  }
+
+  function ruleActions(row, kind, rule, index, label) {
+    const cell = row.insertCell();
+    const controls = document.createElement("div");
+    controls.className = "rule-operations";
+    const isGesture = kind === "gestures";
+    const edit = isGesture ? editGesture : editRule;
+    const enabled = rule.enabled !== false;
+    const button = (title, action, destructive = false) => {
+      const control = document.createElement("button");
+      control.type = "button";
+      control.className = destructive ? "edit destructive" : "edit";
+      control.textContent = title;
+      control.setAttribute("aria-label", title + " " + label);
+      control.onclick = action;
+      controls.append(control);
+      return control;
+    };
+    const editButton = button(t("编辑"), () => edit(index));
+    button(t(enabled ? "停用" : "启用"), () => {
+      const document = isGesture ? gestureModel : model;
+      return runAction(isGesture ? "setGestureEnabled" : "setRuleEnabled", {
+        path: document.path, revision: document.revision, index, enabled: !enabled,
+      }, t(enabled ? "已停用" : "已启用"));
+    });
+    button(t("删除"), () => {
+      edit(index);
+      $(isGesture ? "#gesture-delete" : "#delete-rule").click();
+    }, true);
+    cell.append(controls);
+    enableRowAction(row, editButton);
+  }
+
+  function renderRuleTarget(cell, rule) {
+    if (typeof rule.media === "string") mediaCell(cell, rule.media);
+    else keysCell(cell, rule.to);
+  }
+
+  function ruleNote(row, rule) {
+    const note = row.insertCell();
+    note.className = "rule-note";
+    note.textContent = rule.name || "—";
+    if (rule.enabled === false) {
+      row.classList.add("rule-disabled");
+      const badge = document.createElement("span");
+      badge.className = "disabled-mark";
+      badge.textContent = t("已停用");
+      note.append(badge);
+    }
+  }
+
+  function emptyRuleTable(rows, message) {
+    const empty = rows.insertRow().insertCell();
+    empty.colSpan = 4;
+    empty.className = "empty";
+    empty.textContent = message;
   }
 
   function renderRules() {
@@ -1120,42 +1255,25 @@
       if (rule.allowExtraModifiers ?? !rule.from.includes("+")) {
         const extra = document.createElement("span");
         extra.className = "extra-modifiers";
-        extra.textContent = "+修饰";
-        extra.title = "允许同时按其他修饰键";
+        extra.textContent = t("+修饰");
+        extra.title = t("允许同时按其他修饰键");
         source.append(extra);
       }
-      const arrow = row.insertCell();
-      arrow.className = "rule-arrow";
-      arrow.setAttribute("aria-hidden", "true");
-      arrow.textContent = "→";
-      const result = row.insertCell();
-      if (rule.media) mediaCell(result, rule.media);
-      else keysCell(result, rule.to);
-      const edit = document.createElement("button");
-      edit.type = "button";
-      edit.className = "edit";
-      edit.textContent = "编辑";
-      edit.setAttribute("aria-label", "编辑 " + shortcutLabel(rule.from).join(" + "));
-      edit.onclick = () => editRule(position);
-      row.insertCell().append(edit);
-      enableRowAction(row, edit);
+      renderRuleTarget(row.insertCell(), rule);
+      ruleNote(row, rule);
+      ruleActions(row, "rules", rule, position, shortcutLabel(rule.from).join(" + "));
     });
-    if (!model.rules.length) {
-      const empty = rows.insertRow().insertCell();
-      empty.colSpan = 4;
-      empty.className = "empty";
-      empty.textContent = "还没有改键规则。";
-    }
+    if (!model.rules.length) emptyRuleTable(rows, t("还没有改键规则。"));
   }
 
   function outputPicker(prefix, rule) {
     const kind = $(`#${prefix}kind`);
     const keys = $(`#${prefix}to`);
     const media = $(`#${prefix}media`);
-    const picker = keyPicker(keys, rule.to, "目标按键");
+    const picker = keyPicker(keys, rule.to, t("目标按键"));
     kind.value = rule.media ? "media" : "key";
     const choices = new Set([...model.media, ...(rule.media ? [rule.media] : [])]);
-    media.replaceChildren(...[...choices].map((name) => option(name, mediaLabels[name] ?? name)));
+    media.replaceChildren(...[...choices].map((name) => option(name, t(mediaLabels[name] ?? name))));
     media.value = rule.media ?? model.media[0];
     const updateType = () => {
       const isMedia = kind.value === "media";
@@ -1176,7 +1294,7 @@
   }
 
   function showDeleteConfirmation(show) {
-    $("#edit-title").textContent = show ? "删除规则" : (index === null ? "添加规则" : "编辑规则");
+    $("#edit-title").textContent = show ? t("删除规则") : (index === null ? t("添加规则") : t("编辑规则"));
     $("#edit-fields").hidden = show;
     $("#edit-actions").hidden = show;
     $("#delete-confirmation").hidden = !show;
@@ -1187,11 +1305,13 @@
     editingRevision = model.revision;
     editingPath = model.path;
     const rule = model.rules[position] ?? {};
+    $("#rule-name").value = rule.name ?? "";
+    $("#rule-enabled").checked = rule.enabled ?? true;
     $("#delete-rule").hidden = position === null;
     $("#delete-description").textContent = position === null ? ""
-      : `「${shortcutLabel(rule.from).join(" + ")}」将被删除。共用这份规则文件的 Mac 也会同步删除。`;
+      : t("「{0}」将被删除。共用这份规则文件的 Mac 也会同步删除。", shortcutLabel(rule.from).join(" + "));
     showDeleteConfirmation(false);
-    sourcePicker = keyPicker($("#from"), rule.from, "原按键");
+    sourcePicker = keyPicker($("#from"), rule.from, t("原按键"));
     sourcePicker.key.required = true;
     targetPicker = outputPicker("", rule);
     $("#allow-extra").checked = rule.allowExtraModifiers ?? Boolean(rule.from && !rule.from.includes("+"));
@@ -1233,18 +1353,17 @@
     if (writingRule) return;
     if (changed) {
       reportEditError($("#delete-confirmation").hidden
-        ? "已读取更新的规则。你的草稿仍在这张表单里，关闭后请按最新规则重新编辑。"
-        : "已读取更新的规则。请关闭编辑窗口，从最新列表重新选择要删除的规则。");
+        ? t("已读取更新的规则。你的草稿仍在这张表单里，关闭后请按最新规则重新编辑。")
+        : t("已读取更新的规则。请关闭编辑窗口，从最新列表重新选择要删除的规则。"));
     } else if (model.problem) {
-      reportEditError("规则文件暂时无法更新。等文件恢复后再试。");
+      reportEditError(t("规则文件暂时无法更新。等文件恢复后再试。"));
     }
   }
 
   function showFeedback(message, isError = false) {
     clearTimeout(feedbackTimer);
     for (const toast of document.querySelectorAll(".feedback")) toast.hidden = true;
-    const prefix = runningAppsDialog.open ? "#running-apps-" : "#";
-    const visible = $(prefix + (isError ? "error-feedback" : "success-feedback"));
+    const visible = $(isError ? "#error-feedback" : "#success-feedback");
     visible.textContent = message;
     visible.hidden = false;
     feedbackTimer = setTimeout(() => { visible.hidden = true; }, isError ? 6500 : 3500);
@@ -1264,52 +1383,11 @@
       const badge = document.createElement("kbd");
       badge.textContent = gestureLabel(rule.gesture);
       arrows.append(badge);
-      const target = row.insertCell();
-      if (rule.name) {
-        const name = document.createElement("div");
-        name.className = "gesture-name field-title";
-        name.textContent = rule.name;
-        target.append(name);
-      }
-      if (rule.media) {
-        mediaCell(target, rule.media);
-      } else {
-        keysCell(target, rule.to);
-      }
-      if (!rule.enabled) {
-        const disabled = document.createElement("div");
-        disabled.className = "gesture-disabled";
-        disabled.textContent = "已停用";
-        target.append(disabled);
-      }
-
-      const actions = document.createElement("div");
-      actions.className = "controls";
-      const toggle = document.createElement("button");
-      toggle.className = "edit";
-      toggle.type = "button";
-      toggle.textContent = rule.enabled ? "停用" : "启用";
-      toggle.setAttribute("aria-label", toggle.textContent + " " + badge.textContent);
-      toggle.onclick = () => runAction("saveGesture", {
-        path: gestureModel.path, revision: gestureModel.revision, index: position,
-        gestureRule: { ...rule, name: rule.name ?? "", enabled: !rule.enabled },
-      }, rule.enabled ? "手势已停用" : "手势已启用");
-      const edit = document.createElement("button");
-      edit.className = "edit";
-      edit.type = "button";
-      edit.textContent = "编辑";
-      edit.setAttribute("aria-label", "编辑 " + badge.textContent);
-      edit.onclick = () => editGesture(position);
-      actions.append(toggle, edit);
-      row.insertCell().append(actions);
-      enableRowAction(row, edit);
+      renderRuleTarget(row.insertCell(), rule);
+      ruleNote(row, rule);
+      ruleActions(row, "gestures", rule, position, badge.textContent);
     });
-    if (!gestureModel.entries.length) {
-      const empty = rows.insertRow().insertCell();
-      empty.colSpan = 3;
-      empty.className = "empty";
-      empty.textContent = "添加一条手势，或导入 8 条常用手势。";
-    }
+    if (!gestureModel.entries.length) emptyRuleTable(rows, t("添加一条手势，或导入 8 条常用手势。"));
   }
 
   function excludedAppDetails(item) {
@@ -1325,7 +1403,17 @@
     bundle.className = "excluded-bundle";
     bundle.textContent = item.bundleId;
     meta.append(bundle);
-    return meta;
+    const identity = document.createElement("div");
+    identity.className = "app-row-identity";
+    if (item.icon?.startsWith("data:image/png;base64,")) {
+      const icon = document.createElement("img");
+      icon.className = "app-row-icon";
+      icon.src = item.icon;
+      icon.alt = "";
+      identity.append(icon);
+    }
+    identity.append(meta);
+    return identity;
   }
 
   function renderExcludedApps() {
@@ -1335,7 +1423,7 @@
     if (!items.length) {
       const empty = document.createElement("p");
       empty.className = "excluded-empty";
-      empty.textContent = "暂未排除任何应用。";
+      empty.textContent = t("暂未排除任何应用。");
       list.append(empty);
       return;
     }
@@ -1344,12 +1432,12 @@
       row.className = "excluded-row";
       const remove = document.createElement("button");
       remove.type = "button";
-      remove.className = "edit destructive";
-      remove.textContent = "移除";
-      remove.setAttribute("aria-label", "移除排除应用 " + (item.name || item.bundleId));
+      remove.className = "edit";
+      remove.textContent = t("取消排除");
+      remove.setAttribute("aria-label", t("取消排除 {0}", item.name || item.bundleId));
       remove.onclick = () => runAction("removeExcludedApp", {
         path: gestureModel.path, revision: gestureModel.revision, bundleId: item.bundleId,
-      }, "已移除排除应用");
+      }, t("已移除排除应用"));
       row.append(excludedAppDetails(item), remove);
       list.append(row);
     }
@@ -1359,15 +1447,25 @@
     return gestureModel.ready && !busy && !gestureModel.problem && !writingGesture;
   }
 
+  function setAppExclusion(item, excluded) {
+    return runAction(excluded ? "removeExcludedApp" : "addExcludedApp", {
+      path: gestureModel.path, revision: gestureModel.revision, bundleId: item.bundleId,
+    }, t(excluded ? "已取消排除 {0}" : "已排除 {0}", item.name || item.bundleId));
+  }
+
+  function isAppExcluded(bundleId) {
+    return gestureModel.excludedApps.some((id) => id.toLowerCase() === bundleId.toLowerCase());
+  }
+
   function updateRunningAppChoices(canEdit) {
-    if (!runningAppsDialog.open) return;
-    const excluded = new Set(gestureModel.excludedApps.map((id) => id.toLowerCase()));
+    if (runningAppsPanel.hidden) return;
     for (const button of document.querySelectorAll("#running-apps-list button")) {
-      const isExcluded = excluded.has(button.dataset.bundleId.toLowerCase());
-      const label = isExcluded ? "已排除" : "排除";
+      const excluded = isAppExcluded(button.dataset.bundleId);
+      const label = t(excluded ? "取消排除" : "排除");
       if (button.textContent !== label) button.textContent = label;
-      button.disabled = isExcluded || !canEdit;
-      button.setAttribute("aria-label", label + " " + button.dataset.name);
+      button.disabled = !canEdit;
+      button.setAttribute("aria-pressed", String(excluded));
+      button.setAttribute("aria-label", t(excluded ? "取消排除 {0}" : "排除 {0}", button.dataset.name));
     }
   }
 
@@ -1381,11 +1479,8 @@
       button.type = "button";
       button.className = "edit";
       button.dataset.bundleId = item.bundleId;
-      button.dataset.name = item.name;
-      button.onclick = () => runAction("addExcludedApp", {
-        path: gestureModel.path, revision: gestureModel.revision, bundleId: item.bundleId,
-      }, "已排除 " + item.name);
-      enableRowAction(row, button);
+      button.dataset.name = item.name || item.bundleId;
+      button.onclick = () => setAppExclusion(item, isAppExcluded(item.bundleId));
       row.append(excludedAppDetails(item), button);
       list.append(row);
     }
@@ -1393,38 +1488,46 @@
     updateRunningAppChoices(canEditGestureSettings());
   }
 
+  let runningAppsStatus = "";
+  function refreshRunningAppsStatus() {
+    const status = $("#running-apps-status");
+    status.textContent = t(runningAppsStatus);
+  }
+
   async function refreshRunningApps() {
     const generation = ++runningAppsRequest;
-    const current = () => runningAppsDialog.open && generation === runningAppsRequest;
+    const current = () => !runningAppsPanel.hidden && generation === runningAppsRequest;
     const refresh = $("#refresh-running-apps");
-    const status = $("#running-apps-status");
     refresh.disabled = true;
-    status.textContent = "正在读取运行中的应用…";
-    status.hidden = false;
+    runningAppsStatus = "正在读取运行中的应用…";
+    refreshRunningAppsStatus();
     renderRunningApps([]);
     try {
       const apps = await request({ action: "listRunningApps" });
       if (!current()) return;
       renderRunningApps(apps);
-      status.hidden = Boolean(apps.length);
-      status.textContent = apps.length ? "" : "当前没有可选择的运行中应用。";
+      runningAppsStatus = apps.length ? "运行中的应用" : "当前没有可选择的运行中应用。";
     } catch (error) {
-      if (current()) status.textContent = error?.message ?? String(error);
+      if (current()) runningAppsStatus = error?.message ?? "无法读取运行中的应用。";
     } finally {
-      if (current()) refresh.disabled = false;
+      if (current()) {
+        refresh.disabled = false;
+        refreshRunningAppsStatus();
+      }
     }
   }
 
-  $("#choose-running-app").onclick = () => {
-    for (const toast of runningAppsDialog.querySelectorAll(".feedback")) toast.hidden = true;
-    runningAppsDialog.showModal();
-    return refreshRunningApps();
+  $("#choose-running-app").onclick = (event) => {
+    const expanded = runningAppsPanel.hidden;
+    runningAppsPanel.hidden = !expanded;
+    event.currentTarget.setAttribute("aria-expanded", String(expanded));
+    if (expanded) return refreshRunningApps();
   };
   $("#refresh-running-apps").onclick = refreshRunningApps;
 
-  function renderGestureState(state, previous, busy) {
+  function renderGestureState(state, previous, busy, languageChanged) {
     const gestures = state.gestures;
-    renderConfigurationProblem("#gesture-file-problem", gestures, "手势配置", busy);
+    renderConfigurationProblem("#gesture-file-problem", gestures, t("手势配置"), busy);
     $("#gesture-setup").hidden = Boolean(gestures.path);
     $("#gesture-list-header").hidden = !gestures.ready;
     $("#gesture-table").hidden = !gestures.ready;
@@ -1432,16 +1535,16 @@
     const canEdit = canEditGestureSettings(busy);
     $("#add-gesture").disabled = !canEdit;
     $("#import-gestures").disabled = !canEdit;
-    $("#choose-excluded-app").disabled = !canEdit;
     $("#choose-running-app").disabled = !canEdit;
     $("#excluded-app-input").disabled = !canEdit;
     $("#add-excluded-app").disabled = !canEdit;
-    if (!previous || ["path", "ready", "revision"].some((key) => previous[key] !== gestures[key])) {
+    if (!previous || languageChanged || ["path", "ready", "revision"].some((key) => previous[key] !== gestures[key])) {
       renderGestures();
       renderExcludedApps();
     }
     for (const button of document.querySelectorAll("#gesture-rows button, #excluded-app-list button")) button.disabled = !canEdit;
     updateRunningAppChoices(canEdit);
+    if (languageChanged) refreshRunningAppsStatus();
     if (gestureDialog.open && previous?.problem && !gestures.problem) reportGestureError("");
     checkGestureDraft();
   }
@@ -1449,16 +1552,16 @@
   function scrollDirectionHint(settings) {
     const natural = settings.systemNaturalScroll;
     if (typeof natural !== "boolean") {
-      return "暂时无法读取系统「自然滚动」状态。反转仅影响鼠标滚轮，触控板保持系统方向。";
+      return t("暂时无法读取系统「自然滚动」状态。反转仅影响鼠标滚轮，触控板保持系统方向。");
     }
-    const system = natural ? "系统已开启「自然滚动」" : "系统未开启「自然滚动」";
-    const trackpad = natural ? "自然滚动" : "传统方向";
-    const reversed = natural ? "传统方向" : "自然滚动";
+    const system = natural ? t("系统已开启「自然滚动」") : t("系统未开启「自然滚动」");
+    const trackpad = natural ? t("自然滚动") : t("传统方向");
+    const reversed = natural ? t("传统方向") : t("自然滚动");
     if (settings.mouseScrollState === "active") {
-      return `${system}：触控板保持${trackpad}，鼠标滚轮已反转为${reversed}。`;
+      return t("{0}：触控板保持{1}，鼠标滚轮已反转为{2}。", system, trackpad, reversed);
     }
-    const when = settings.reverseMouseScroll ? "反转生效后" : "开启后";
-    return `${system}：${when}仅鼠标滚轮转为${reversed}，触控板保持不变。`;
+    const when = settings.reverseMouseScroll ? t("反转生效后") : t("开启后");
+    return t("{0}：{1}仅鼠标滚轮转为{2}，触控板保持不变。", system, when, reversed);
   }
 
   const resetDialog = $("#configuration-reset");
@@ -1472,15 +1575,20 @@
     const group = $(selector);
     const message = group.querySelector(".problem");
     const problem = document.problem && document.ready
-      ? `${document.problem} 正在使用上次成功读取的${name}。`
+      ? t("{0} 正在使用上次成功读取的{1}。", document.problem, name)
       : document.problem;
     group.hidden = !problem;
     if (message.textContent !== problem) message.textContent = problem;
     group.querySelector(".controls").hidden = !document.path;
-    group.querySelector("[data-reveal]").disabled = busy;
+    const reveal = group.querySelector("[data-reveal]");
+    reveal.disabled = busy;
+    reveal.textContent = t("在 Finder 中显示");
+    reveal.setAttribute("aria-label", t("在 Finder 中显示 {0}", group.dataset.file + ".json"));
     const reset = group.querySelector("[data-reset]");
     reset.hidden = !document.canReset;
     reset.disabled = busy;
+    reset.textContent = t("清空并重置…");
+    reset.setAttribute("aria-label", t("清空并重置 {0}", group.dataset.file + ".json"));
   }
 
   for (const group of document.querySelectorAll(".configuration-problem")) {
@@ -1488,18 +1596,16 @@
     const { file } = group.dataset;
     const name = file + ".json";
     const reveal = group.querySelector("[data-reveal]");
-    reveal.setAttribute("aria-label", `在 Finder 中显示 ${name}`);
     reveal.onclick = () => runAction("showConfiguration", { file, path: configurationModel(file).path });
     const reset = group.querySelector("[data-reset]");
-    reset.setAttribute("aria-label", `清空并重置 ${name}`);
     reset.onclick = () => {
       const { path, canReset } = configurationModel(file);
       if (!canReset || !path) return;
       resetSelection = { file, path };
-      $("#configuration-reset-title").textContent = `清空并重置 ${name}？`;
-      const content = file === "rules" ? "全部键盘规则" : "全部手势和排除应用";
+      $("#configuration-reset-title").textContent = t("清空并重置 {0}？", name);
+      const content = file === "rules" ? t("全部键盘规则") : t("全部手势和排除应用");
       $("#configuration-reset-description").textContent =
-        `这会清空 ${name} 中的${content}。共用这个文件夹的其他 Mac 也会同步此更改。`;
+        t("这会清空 {0} 中的{1}。共用这个文件夹的其他 Mac 也会同步此更改。", name, content);
       $("#confirm-configuration-reset").disabled = false;
       resetDialog.showModal();
     };
@@ -1509,16 +1615,16 @@
     event.preventDefault();
     if ($("#confirm-configuration-reset").disabled) return;
     resetDialog.close();
-    return runAction("resetConfiguration", resetSelection, "已重置配置文件");
+    return runAction("resetConfiguration", resetSelection, t("已重置配置文件"));
   };
 
   function renderListener(id, state, activeText, disabled) {
     const status = $(`#${id}-status`);
     const action = $(`#${id}-action`);
-    status.textContent = ({ active: activeText, permission: "等待授权", listener: "监听未启动" })[state] ?? "";
+    status.textContent = ({ active: activeText, permission: t("等待授权"), listener: t("监听未启动") })[state] ?? "";
     status.hidden = !status.textContent;
     action.hidden = state !== "permission" && state !== "listener";
-    action.textContent = state === "permission" ? "授权…" : "重新检查";
+    action.textContent = state === "permission" ? t("授权…") : t("重新检查");
     action.disabled = disabled;
     action.onclick = () => runAction(state === "permission" ? "authorize" : "check");
   }
@@ -1530,7 +1636,7 @@
     $("#gesture-enabled").checked = rule.enabled ?? true;
     $("#gesture-delete").hidden = position === null;
     $("#gesture-delete-description").textContent = position === null ? ""
-      : `「${gestureLabel(rule.gesture)}」将被删除。共用这份规则文件的 Mac 也会同步删除。`;
+      : t("「{0}」将被删除。共用这份规则文件的 Mac 也会同步删除。", gestureLabel(rule.gesture));
     gesturePicker = outputPicker("gesture-", rule);
     showGestureDelete(false);
     reportGestureError("");
@@ -1550,7 +1656,7 @@
   }
 
   function showGestureDelete(show) {
-    $("#gesture-edit-title").textContent = show ? "删除手势" : (gestureEdit.index === null ? "添加手势" : "编辑手势");
+    $("#gesture-edit-title").textContent = show ? t("删除手势") : (gestureEdit.index === null ? t("添加手势") : t("编辑手势"));
     $("#gesture-fields").hidden = show;
     $("#gesture-edit-actions").hidden = show;
     $("#gesture-delete-confirmation").hidden = !show;
@@ -1565,13 +1671,13 @@
     $("#gesture-cancel").disabled = writingGesture;
     $("#gesture-cancel-delete").disabled = writingGesture;
     if (writingGesture) return;
-    if (changed) reportGestureError("手势规则已更新。请关闭弹窗，按最新列表重新编辑。");
-    else if (gestureModel.problem) reportGestureError("手势文件暂时无法更新。等文件恢复后再试。");
+    if (changed) reportGestureError(t("手势规则已更新。请关闭弹窗，按最新列表重新编辑。"));
+    else if (gestureModel.problem) reportGestureError(t("手势文件暂时无法更新。等文件恢复后再试。"));
   }
 
   function updateGestureSequence(sequence) {
     gestureSequence = sequence;
-    $("#gesture-preview").textContent = sequence ? gestureLabel(sequence) : "选择方向或在下方试划";
+    $("#gesture-preview").textContent = sequence ? gestureLabel(sequence) : t("选择方向或在下方试划");
     for (const button of document.querySelectorAll("[data-direction]")) {
       button.disabled = sequence.length >= appState.gestureRecognition.maxSteps || sequence.endsWith(button.dataset.direction);
     }
@@ -1688,17 +1794,17 @@
     writingGesture = true;
     reportGestureError("");
     checkGestureDraft();
-    button.textContent = deleting ? "正在删除…" : "正在保存…";
+    button.textContent = deleting ? t("正在删除…") : t("正在保存…");
     try {
       const state = await request({ action, ...gestureEdit, ...fields });
       gestureDialog.close();
       window.showAppState(state);
-      showFeedback(deleting ? "已删除手势" : "已保存手势");
+      showFeedback(deleting ? t("已删除手势") : t("已保存手势"));
     } catch (error) {
       reportGestureError(error?.message ?? String(error));
     } finally {
       writingGesture = false;
-      button.textContent = deleting ? "确认删除" : "保存手势";
+      button.textContent = deleting ? t("确认删除") : t("保存手势");
       window.showAppState(appState);
     }
   }
@@ -1715,10 +1821,7 @@
   };
   $("#import-gestures").onclick = () => runAction("importGestures", {
     path: gestureModel.path, revision: gestureModel.revision,
-  }, "已导入常用手势");
-  $("#choose-excluded-app").onclick = () => runAction("chooseExcludedApp", {
-    path: gestureModel.path, revision: gestureModel.revision,
-  });
+  }, t("已导入常用手势"));
   $("#excluded-app-form").onsubmit = async (event) => {
     event.preventDefault();
     const input = $("#excluded-app-input");
@@ -1726,7 +1829,7 @@
     if (!bundleId) return;
     await runAction("addExcludedApp", {
       path: gestureModel.path, revision: gestureModel.revision, bundleId,
-    }, "已添加排除应用");
+    }, t("已添加排除应用"));
     if (gestureModel.excludedApps?.some((item) => item.toLowerCase() === bundleId.toLowerCase())) {
       input.value = "";
     }
@@ -1736,14 +1839,14 @@
     switch (state.inputStatus.state) {
       case "permission":
       case "listener":
-        return { page: "settings", target: "#permission", label: "查看输入权限" };
+        return { page: "settings", target: "#permission", label: t("查看输入权限") };
       case "rules":
-        return { page: "settings", target: "#rule-location", label: "查看规则文件夹" };
+        return { page: "settings", target: "#rule-location", label: t("查看规则文件夹") };
       case "active":
-        if (state.remapping.state !== "active") return { page: "mouse", target: "#mouse-title", label: "打开鼠标设置" };
+        if (state.remapping.state !== "active") return { page: "mouse", target: "#mouse-title", label: t("打开鼠标设置") };
         break;
     }
-    return { page: "rules", target: "#rules-title", label: "打开键盘改键" };
+    return { page: "rules", target: "#rules-title", label: t("打开键盘改键") };
   }
 
   async function navigateTo(page, target) {
@@ -1765,15 +1868,16 @@
     const previous = model;
     const previousGestures = gestureModel;
     const pageChanged = state.page !== appState?.page;
+    const languageChanged = setEditorLanguage(state.language ?? "zh-Hans");
     appState = state;
     model = state.rules;
     gestureModel = state.gestures;
     const waitingForCreation = Boolean(state.pendingFolder);
     const busy = state.choosingFolder || runningAction;
-    const hasRules = model.ready && model.rules.length > 0;
+    const hasRules = model.hasActiveRules ?? model.rules.some((rule) => rule.enabled !== false);
     const remapping = state.remapping;
     if (pageChanged) {
-      for (const page of ["rules", "settings", "mouse"]) $(`#${page}-page`).hidden = state.page !== page;
+      for (const page of ["rules", "settings", "mouse", "about"]) $(`#${page}-page`).hidden = state.page !== page;
       for (const button of document.querySelectorAll(".nav-button")) {
         if (button.dataset.page === state.page) button.setAttribute("aria-current", "page");
         else button.removeAttribute("aria-current");
@@ -1781,6 +1885,7 @@
       $("main").scrollTop = 0;
     }
     if (!runningAction) {
+      $("#app-language").value = state.languageSelection ?? "system";
       $("#remapping-enabled").checked = hasRules && remapping.requested;
       $("#reverse-mouse-scroll").checked = state.settings.reverseMouseScroll;
       $("#mouse-gestures-enabled").checked = state.settings.mouseGesturesEnabled;
@@ -1791,18 +1896,27 @@
     const scrollHint = $("#scroll-hint");
     const directionHint = scrollDirectionHint(state.settings);
     if (scrollHint.textContent !== directionHint) scrollHint.textContent = directionHint;
-    renderListener("mouse-scroll", state.settings.mouseScrollState, "滚轮反转已启用", busy);
-    renderListener("mouse-gesture", state.settings.mouseGestureState, "右键手势已启用", busy);
-    renderGestureState(state, previousGestures, busy);
+    renderListener("mouse-scroll", state.settings.mouseScrollState, t("滚轮反转已启用"), busy);
+    renderListener("mouse-gesture", state.settings.mouseGestureState, t("右键手势已启用"), busy);
+    renderGestureState(state, previousGestures, busy, languageChanged);
+    $("#app-language").disabled = busy;
     $("#remapping-enabled").disabled = busy || !hasRules;
-    $("#remapping-hint").textContent = hasRules ? remapping.text : "添加键盘规则后即可启用改键。";
+    $("#remapping-hint").textContent = hasRules ? remapping.text : t("添加或启用键盘规则后即可开启改键。");
     const keyboardAction = $("#keyboard-listener-action");
     keyboardAction.hidden = !["permission", "listener"].includes(remapping.state);
     keyboardAction.disabled = busy;
-    keyboardAction.textContent = remapping.state === "permission" ? "授权…" : "重新检查";
+    keyboardAction.textContent = remapping.state === "permission" ? t("授权…") : t("重新检查");
     keyboardAction.onclick = () => runAction(remapping.state === "permission" ? "authorize" : "check");
     $("#login-approval").hidden = !state.settings.loginNeedsApproval;
-    $("#update-version").textContent = `版本 ${remapping.version}`;
+    const about = state.about ?? { version: remapping.version };
+    $("#update-version").textContent = about.build ? t("版本 {0}（构建 {1}）", about.version, about.build) : t("版本 {0}", about.version);
+    const aboutIcon = $("#about-icon");
+    if (about.icon?.startsWith("data:image/png;base64,") && aboutIcon.getAttribute("src") !== about.icon) {
+      aboutIcon.src = about.icon;
+      aboutIcon.hidden = false;
+    }
+    $("#about-license").hidden = !about.notices;
+    if (about.notices && $("#about-notices").textContent !== about.notices) $("#about-notices").textContent = about.notices;
     if ($("#update-status").textContent !== state.updates.status) {
       $("#update-status").textContent = state.updates.status;
     }
@@ -1817,10 +1931,10 @@
     }
     $("#rules-setup-link").hidden = Boolean(model.path);
     $("#setup").hidden = Boolean(model.path) && !waitingForCreation;
-    $("#setup-title").textContent = waitingForCreation ? "在这个文件夹创建规则" : "选择规则文件夹";
+    $("#setup-title").textContent = waitingForCreation ? t("在这个文件夹创建规则") : t("选择规则文件夹");
     $("#setup-hint").textContent = waitingForCreation
-      ? "可以从空白开始，或加载 12 条 Ctrl 导航、删除和 F9–F12 媒体键示例。"
-      : "选择 iCloud Drive 中的文件夹，即可在多台 Mac 上使用同一份规则。";
+      ? t("可以从空白开始，或加载 12 条 Ctrl 导航、删除和 F9–F12 媒体键示例。")
+      : t("选择 iCloud Drive 中的文件夹，即可在多台 Mac 上使用同一份规则。");
     $("#pending-path").hidden = !waitingForCreation;
     $("#pending-path").textContent = state.pendingFolder;
     $("#choose-folder").hidden = waitingForCreation;
@@ -1832,7 +1946,7 @@
     $("#folder-error").textContent = state.folderError;
     $("#file-bar").hidden = !model.path || waitingForCreation;
     for (const selector of ["#rule-error", "#settings-rule-error"]) {
-      renderConfigurationProblem(selector, model, "规则", busy);
+      renderConfigurationProblem(selector, model, t("规则"), busy);
     }
     if (resetDialog.open) {
       const document = configurationModel(resetSelection.file);
@@ -1842,7 +1956,7 @@
     $("#keyboard-table").hidden = !model.ready;
     $("#add").hidden = !model.ready;
     $("#add").disabled = busy || Boolean(model.problem);
-    if (!previous || previous.revision !== model.revision || previous.path !== model.path || previous.problem !== model.problem) renderRules();
+    if (!previous || languageChanged || previous.revision !== model.revision || previous.path !== model.path || previous.problem !== model.problem) renderRules();
     for (const button of document.querySelectorAll("#rules button.edit")) button.disabled = busy || Boolean(model.problem);
     const draftHadProblem = previous?.problem && !model.problem && editingPath === model.path && editingRevision === model.revision;
     if (dialog.open && draftHadProblem && !writingRule) reportEditError("");
@@ -1852,27 +1966,27 @@
     status.dataset.state = state.inputStatus.state;
     const statusText = state.inputStatus.text;
     if (status.textContent !== statusText) status.textContent = statusText;
-    status.setAttribute("aria-label", statusText + "，" + statusDestination(state).label);
+    status.setAttribute("aria-label", t("{0}，{1}", statusText, statusDestination(state).label));
     status.disabled = busy;
-    $("#app-version").textContent = remapping.version ? `版本 ${remapping.version}` : "";
-    $("#status").textContent = model.ready ? `${model.rules.length} 条规则` : (model.path && !model.problem ? "正在读取规则…" : "");
+    $("#app-version").textContent = remapping.version ? t("版本 {0}", remapping.version) : "";
+    $("#status").textContent = model.ready ? t("{0} 条规则", model.rules.length) : (model.path && !model.problem ? t("正在读取规则…") : "");
     const permission = state.permission;
-    $("#permission-title").textContent = "输入权限";
+    $("#permission-title").textContent = t("输入权限");
     $("#permission-hint").textContent = permission.granted
-      ? (permission.listenerFailed ? "键位已获得授权，部分监听尚未启动。" : "键位已获得授权。")
+      ? (permission.listenerFailed ? t("键位已获得授权，部分监听尚未启动。") : t("键位已获得授权。"))
       : permission.dragAuthorization
-        ? "点「授权」，把引导小窗里的「键位」拖到辅助功能列表，再打开它的开关。"
-        : `在「${permission.pane}」允许「键位」处理键盘和鼠标输入。`;
+        ? t("点「授权」，把引导小窗里的「键位」拖到辅助功能列表，再打开它的开关。")
+        : t("在「{0}」允许「键位」处理键盘和鼠标输入。", permission.pane);
     $("#permission").hidden = false;
     $("#permission-action").hidden = permission.granted;
     $("#permission-action").disabled = busy;
     $("#permission-details").hidden = permission.granted;
-    $("#permission-pane").textContent = permission.pane;
-    $("#permission-summary").textContent = permission.dragAuthorization ? "拖不进去，或列表里已有键位？" : "设置里的开关已打开？";
+    $("#permission-replace").textContent = t("在「系统设置 → 隐私与安全性 → {0}」选中旧「键位」，点 − 移除。", permission.pane);
+    $("#permission-summary").textContent = permission.dragAuthorization ? t("拖不进去，或列表里已有键位？") : t("设置里的开关已打开？");
     $("#permission-add").textContent = permission.dragAuthorization
-      ? "把小窗里的「键位」拖进列表并打开开关。也可以点 + 添加下面这份 App。"
-      : "点 + 添加下面这个版本并打开开关。";
-    $("#current-version").textContent = `键位 ${remapping.version}`;
+      ? t("把小窗里的「键位」拖进列表并打开开关。也可以点 + 添加下面这份 App。")
+      : t("点 + 添加下面这个版本并打开开关。");
+    $("#current-version").textContent = t("键位 {0}", remapping.version);
     $("#current-app-path").textContent = permission.appPath;
     $("#check-permission").hidden = permission.granted && !permission.listenerFailed;
     $("#check-permission").disabled = busy;
@@ -1902,17 +2016,17 @@
     reportEditError("");
     writingRule = true;
     checkDraft();
-    button.textContent = deleting ? "正在删除…" : "正在保存…";
+    button.textContent = deleting ? t("正在删除…") : t("正在保存…");
     try {
       const state = await request({ action, path: editingPath, revision: editingRevision, index, ...fields });
       dialog.close();
       window.showAppState(state);
-      showFeedback(deleting ? "已删除规则" : "已保存规则");
+      showFeedback(deleting ? t("已删除规则") : t("已保存规则"));
     } catch (error) {
       reportEditError(error?.message ?? String(error));
     } finally {
       writingRule = false;
-      button.textContent = deleting ? "确认删除" : "保存规则";
+      button.textContent = deleting ? t("确认删除") : t("保存规则");
       checkDraft();
     }
   }
@@ -1921,7 +2035,10 @@
   $("#rule-form").onsubmit = (event) => {
     event.preventDefault();
     if (!$("#delete-confirmation").hidden) return;
-    const rule = { from: sourcePicker.value(), allowExtraModifiers: $("#allow-extra").checked, ...targetPicker.value() };
+    const rule = {
+      from: sourcePicker.value(), allowExtraModifiers: $("#allow-extra").checked,
+      name: $("#rule-name").value, enabled: $("#rule-enabled").checked, ...targetPicker.value(),
+    };
     return writeRule("save", { rule });
   };
 
@@ -1932,7 +2049,7 @@
     "settings-choose-folder": "chooseFolder", "open-login-settings": "openLoginSettings",
     "open-keyboard-settings": "openKeyboardSettings",
     "check-for-updates": "checkForUpdates", "open-update-package": "openUpdatePackage",
-    "open-latest-release": "openLatestRelease",
+    "open-latest-release": "openLatestRelease", "open-repository": "openRepository",
   };
   for (const [id, action] of Object.entries(actions)) $(`#${id}`).onclick = () => runAction(action);
   for (const button of document.querySelectorAll(".nav-button")) {
@@ -1942,6 +2059,7 @@
     };
   }
   $("#open-rule-settings").onclick = $("#open-gesture-settings").onclick = () => navigateTo("settings", "#rule-location");
+  $("#app-language").onchange = (event) => runAction("setLanguage", { language: event.target.value });
   $("#remapping-enabled").onchange = (event) => runAction(event.target.checked ? "enable" : "pause");
   $("#reverse-mouse-scroll").onchange = (event) => runAction("setReverseMouseScroll", { enabled: event.target.checked });
   $("#mouse-gestures-enabled").onchange = (event) => runAction("setMouseGestures", { enabled: event.target.checked });

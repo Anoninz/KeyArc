@@ -26,7 +26,13 @@ struct GestureDraft: Codable, Equatable {
 
 struct GestureAction {
     let target: KeyRule.Target
-    let title: String
+    let name: String
+    let label: String
+
+    var title: String {
+        let key = L(label)
+        return name.isEmpty ? key : "\(name) · \(key)"
+    }
 }
 
 struct GestureDocument {
@@ -91,7 +97,7 @@ struct GestureDocument {
                 if entry.enabled ?? true {
                     let label = Self.outputLabel(output)
                     let name = entry.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    actions[entry.gesture] = GestureAction(target: target, title: name.isEmpty ? label : "\(name) · \(label)")
+                    actions[entry.gesture] = GestureAction(target: target, name: name, label: label)
                 }
             } catch {
                 throw RuleError("第 \(index + 1) 条手势：\(error.localizedDescription)")
@@ -111,6 +117,9 @@ struct GestureDocument {
         case .delete(let index):
             guard entries.indices.contains(index) else { throw ConfigurationFileIssue.changed }
             updated.remove(at: index)
+        case .setEnabled(let index, let enabled):
+            guard entries.indices.contains(index) else { throw ConfigurationFileIssue.changed }
+            updated[index].enabled = enabled ? nil : false
         }
         return try replacing(entries: updated, excludedApps: excludedApps, keyMap: keyMap)
     }
@@ -174,7 +183,7 @@ struct GestureSnapshot {
         ["path": url?.path ?? "", "ready": document != nil, "revision": document?.text ?? "",
          "entries": document?.entries.map(\.editorData) ?? [],
          "excludedApps": document?.excludedApps ?? [],
-         "problem": problem?.message ?? "", "canReset": problem?.canReset ?? false]
+         "problem": L(problem?.message ?? ""), "canReset": problem?.canReset ?? false]
     }
 }
 

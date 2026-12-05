@@ -42,7 +42,7 @@ final class PermissionGuide: NSWindowController {
         stack.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(stack)
         panel.contentView = container
-        panel.title = content == .retry ? "重新检查监听" : "授权键位"
+        panel.title = content == .retry ? L("重新检查监听") : L("授权键位")
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
             stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
@@ -59,11 +59,11 @@ final class PermissionGuide: NSWindowController {
 
         let firstControl: NSButton
         if content == .retry {
-            addMessage("已授权，部分监听尚未启动", font: .systemFont(ofSize: 14, weight: .semibold))
-            firstControl = NSButton(title: "重试", target: self, action: #selector(checkPermission))
+            addMessage(L("已授权，部分监听尚未启动"), font: .systemFont(ofSize: 14, weight: .semibold))
+            firstControl = NSButton(title: L("重试"), target: self, action: #selector(checkPermission))
             stack.addArrangedSubview(firstControl)
         } else {
-            addMessage("把下面的「键位」拖到「辅助功能」的 App 列表，再打开它的开关。", font: .systemFont(ofSize: 13))
+            addMessage(L("把下面的「键位」拖到「辅助功能」的 App 列表，再打开它的开关。"), font: .systemFont(ofSize: 13))
             let appItem = DraggableAppView(appURL: appURL)
             stack.addArrangedSubview(appItem)
             NSLayoutConstraint.activate([
@@ -71,9 +71,9 @@ final class PermissionGuide: NSWindowController {
                 appItem.heightAnchor.constraint(equalToConstant: 48),
             ])
 
-            let reveal = NSButton(title: "在 Finder 中显示", target: self, action: #selector(revealApp))
-            reveal.setAccessibilityHelp("选中当前运行的「键位」App。")
-            let recovery = NSButton(title: content == .recovery ? "收起说明" : "开关已打开？",
+            let reveal = NSButton(title: L("在 Finder 中显示"), target: self, action: #selector(revealApp))
+            reveal.setAccessibilityHelp(L("选中当前运行的「键位」App。"))
+            let recovery = NSButton(title: content == .recovery ? L("收起说明") : L("开关已打开？"),
                                     target: self, action: #selector(toggleRecovery))
             for button in [reveal, recovery] {
                 button.isBordered = false
@@ -89,12 +89,17 @@ final class PermissionGuide: NSWindowController {
             firstControl = recovery
 
             if content == .recovery {
-                addMessage("1. 选中旧「键位」，点「−」移除。\n2. 拖入上方的「键位」并打开开关。\n3. 点「重新检查」。", font: .systemFont(ofSize: 13))
-                stack.addArrangedSubview(NSButton(title: "重新检查", target: self, action: #selector(checkPermission)))
+                addMessage(L("1. 选中旧「键位」，点「−」移除。\n2. 拖入上方的「键位」并打开开关。\n3. 点「重新检查」。"), font: .systemFont(ofSize: 13))
+                stack.addArrangedSubview(NSButton(title: L("重新检查"), target: self, action: #selector(checkPermission)))
             }
         }
         panel.initialFirstResponder = firstControl
         if panel.isKeyWindow { panel.makeFirstResponder(firstControl) }
+    }
+
+    func refreshLanguage() {
+        updateContent()
+        positionGuide()
     }
 
     func present(from editor: NSWindow?) {
@@ -145,7 +150,14 @@ final class PermissionGuide: NSWindowController {
 
     private func positionGuide() {
         guard let window else { return }
-        window.setContentSize(NSSize(width: 328, height: content == .recovery ? 224 : 140))
+        let english = AppText.selection.resolved() == .en
+        let height: CGFloat
+        switch content {
+        case .retry: height = 86
+        case .instructions: height = english ? 152 : 140
+        case .recovery: height = english ? 246 : 224
+        }
+        window.setContentSize(NSSize(width: english ? 354 : 328, height: height))
         if let placement, placement.alignToList {
             window.setFrame(Self.guideFrame(alignedToListIn: placement.target, height: window.frame.height,
                                            in: placement.bounds), display: true)
@@ -181,7 +193,7 @@ final class PermissionGuide: NSWindowController {
     }
 
     static func showSuccess(near anchor: NSWindow?) {
-        let message = "键位已获得授权"
+        let message = L("键位已获得授权")
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 224, height: 52),
             styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
@@ -343,9 +355,9 @@ private final class DraggableAppView: NSView, NSDraggingSource {
         iconView = NSImageView(image: NSWorkspace.shared.icon(forFile: appURL.path))
         super.init(frame: .zero)
 
-        let name = NSTextField(labelWithString: "键位")
+        let name = NSTextField(labelWithString: L("键位"))
         name.font = .systemFont(ofSize: 15, weight: .semibold)
-        let destination = NSTextField(labelWithString: "拖到列表 →")
+        let destination = NSTextField(labelWithString: L("拖到列表 →"))
         destination.font = .systemFont(ofSize: 12, weight: .medium)
         destination.textColor = .secondaryLabelColor
         destination.setContentHuggingPriority(.defaultHigh, for: .horizontal)
@@ -366,8 +378,8 @@ private final class DraggableAppView: NSView, NSDraggingSource {
         ])
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
-        setAccessibilityLabel("键位")
-        setAccessibilityHelp("把这个 App 拖到辅助功能列表，也可以用下方的 Finder 按钮定位。")
+        setAccessibilityLabel(L("键位"))
+        setAccessibilityHelp(L("把这个 App 拖到辅助功能列表，也可以用下方的 Finder 按钮定位。"))
         setAccessibilityChildren([])
     }
 

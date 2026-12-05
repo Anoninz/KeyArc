@@ -17,6 +17,11 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
 
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
+        if let strings = try? String(contentsOf: asset.deletingLastPathComponent().appendingPathComponent("en.json"), encoding: .utf8) {
+            configuration.userContentController.addUserScript(WKUserScript(
+                source: "window.keyRemapEnglish = \(strings)", injectionTime: .atDocumentStart, forMainFrameOnly: true
+            ))
+        }
         webView = WKWebView(frame: .zero, configuration: configuration)
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 760, height: 596),
@@ -39,7 +44,7 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
         }
         window.contentView = content
         NSLayoutConstraint.activate([
-            webView.topAnchor.constraint(equalTo: content.topAnchor),
+            webView.topAnchor.constraint(equalTo: dragStrip.bottomAnchor),
             webView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             webView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
@@ -57,6 +62,7 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
     required init?(coder: NSCoder) { fatalError() }
 
     func updateState(_ state: [String: Any]) {
+        window?.title = L("键位")
         guard let data = try? JSONSerialization.data(withJSONObject: state) else { return }
         let json = String(decoding: data, as: UTF8.self)
         webView.evaluateJavaScript("window.showAppState?.(\(json))")
@@ -82,7 +88,7 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
         guard message.frameInfo.isMainFrame,
               message.frameInfo.request.url?.standardizedFileURL == asset.standardizedFileURL,
               let body = message.body as? [String: Any] else {
-            replyHandler(nil, "无法读取规则窗口的请求。")
+            replyHandler(nil, L("无法读取规则窗口的请求。"))
             return
         }
         handleRequest(body, replyHandler)

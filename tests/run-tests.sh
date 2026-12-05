@@ -8,6 +8,7 @@ trap 'rm -rf "$scratch"' EXIT
 xcrun --sdk macosx swiftc -swift-version 5 \
     -target "$(uname -m)-apple-macos27.0" \
     -module-cache-path "$scratch/module-cache" \
+    "$project/Sources/AppLocalization.swift" \
     "$project/Sources/ConfigurationFile.swift" \
     "$project/Sources/EventTap.swift" \
     "$project/Sources/GestureStore.swift" \

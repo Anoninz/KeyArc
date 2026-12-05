@@ -51,6 +51,7 @@ struct DocumentRevision {
 enum EntryChange<Draft> {
     case save(index: Int?, Draft)
     case delete(index: Int)
+    case setEnabled(index: Int, Bool)
 }
 
 enum RuleOutput {

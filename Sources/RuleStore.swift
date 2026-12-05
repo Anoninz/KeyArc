@@ -6,6 +6,8 @@ struct RuleDraft {
     let source: String
     let output: RuleOutput
     let allowExtraModifiers: Bool
+    var name: String? = nil
+    var enabled = true
 }
 
 struct RuleDocument {
@@ -34,7 +36,6 @@ struct RuleDocument {
                 guard let source = entry["from"] as? String else {
                     throw RuleError("请选择原按键。")
                 }
-                let from = try Shortcut(source, keyMap: keyMap)
                 let output: RuleOutput
                 // Older documents allow media to take precedence when both fields are present.
                 if let media = entry["media"] as? String {
@@ -44,6 +45,8 @@ struct RuleDocument {
                 } else {
                     throw RuleError("请选择目标按键。")
                 }
+                if entry["enabled"] as? Bool == false { continue }
+                let from = try Shortcut(source, keyMap: keyMap)
                 let target = try output.compile(keyMap: keyMap)
                 let allowExtra = entry["allowExtraModifiers"] as? Bool ?? from.modifiers.isEmpty
                 result[from.key, default: []].append(KeyRule(from: from, to: target, allowExtra: allowExtra))
@@ -60,12 +63,17 @@ struct RuleDocument {
         case .delete(let index):
             guard entries.indices.contains(index) else { throw ConfigurationFileIssue.changed }
             updated.remove(at: index)
+        case .setEnabled(let index, let enabled):
+            guard entries.indices.contains(index) else { throw ConfigurationFileIssue.changed }
+            if (entries[index]["enabled"] as? Bool ?? true) == enabled { return self }
+            updated[index]["enabled"] = enabled ? nil : false
         case .save(let index, let draft):
             if let index, !entries.indices.contains(index) { throw ConfigurationFileIssue.changed }
             let from = try Shortcut(draft.source, keyMap: keyMap)
             for (position, other) in entries.enumerated() where position != index {
-                guard let name = other["from"] as? String else { continue }
-                if try Shortcut(name, keyMap: keyMap) == from {
+                guard let source = other["from"] as? String,
+                      let shortcut = try? Shortcut(source, keyMap: keyMap) else { continue }
+                if shortcut == from {
                     throw RuleError("这组按键已有规则，可以在列表里编辑那一条。")
                 }
             }
@@ -75,6 +83,9 @@ struct RuleDocument {
             entry["to"] = draft.output.keyText
             entry["media"] = draft.output.mediaName
             entry["allowExtraModifiers"] = draft.allowExtraModifiers == from.modifiers.isEmpty ? nil : draft.allowExtraModifiers
+            let name = draft.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+            entry["name"] = name?.isEmpty == false ? name : nil
+            entry["enabled"] = draft.enabled ? nil : false
             if NSDictionary(dictionary: previous).isEqual(to: entry) { return self }
             if let index { updated[index] = entry } else { updated.append(entry) }
         }
@@ -90,11 +101,12 @@ struct RuleSnapshot {
     var document: RuleDocument?
     var problem: ConfigurationProblem?
 
-    var hasRules: Bool { document?.entries.isEmpty == false }
+    var hasRules: Bool { document?.compiled.isEmpty == false }
 
     var editorData: [String: Any] {
         ["path": url?.path ?? "", "ready": document != nil, "revision": document?.text ?? "",
-         "rules": document?.entries ?? [], "problem": problem?.message ?? "", "canReset": problem?.canReset ?? false,
+         "rules": document?.entries ?? [], "hasActiveRules": hasRules, "problem": L(problem?.message ?? ""),
+         "canReset": problem?.canReset ?? false,
          "keys": keyMap.names,
          "keysByANSIPosition": keyMap.namesByANSIPosition, "media": MediaKey.choices]
     }
@@ -119,8 +131,23 @@ final class RuleStore {
 
     deinit { stopWatching() }
 
-    func start() {
+    func start(creatingDefault: Bool = false) {
         queue.async {
+            if creatingDefault, let file = self.snapshot.url {
+                let folder = file.deletingLastPathComponent()
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    // Never replace an existing configuration during startup.
+                    if try ConfigurationFile.read(file) == nil {
+                        try ConfigurationFile.coordinateWrite(to: file, options: []) {
+                            try ConfigurationFile.write(RuleDocument.emptyText, to: $0, replacing: nil)
+                        }
+                    }
+                } catch {
+                    // The regular load below reports the current file or directory error.
+                    NSLog("KeyRemap default rules setup: %@", error.localizedDescription)
+                }
+            }
             self.watchFolder()
             self.loadCurrent()
         }

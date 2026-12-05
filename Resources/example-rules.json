@@ -1,14 +1,14 @@
 [
-  { "from": "f9", "media": "PLAY" },
-  { "from": "f10", "media": "FAST" },
-  { "from": "f11", "media": "SOUND_DOWN" },
-  { "from": "f12", "media": "SOUND_UP" },
-  { "from": "leftCtrl+h", "to": "delete" },
-  { "from": "leftCtrl+d", "to": "forwarddelete" },
-  { "from": "leftCtrl+a", "to": "leftCmd+left", "allowExtraModifiers": true },
-  { "from": "leftCtrl+e", "to": "leftCmd+right", "allowExtraModifiers": true },
-  { "from": "leftCtrl+p", "to": "up", "allowExtraModifiers": true },
-  { "from": "leftCtrl+n", "to": "down", "allowExtraModifiers": true },
-  { "from": "leftCtrl+b", "to": "left", "allowExtraModifiers": true },
-  { "from": "leftCtrl+f", "to": "right", "allowExtraModifiers": true }
+  { "from": "f9", "media": "PLAY", "name": "播放或暂停" },
+  { "from": "f10", "media": "FAST", "name": "快进" },
+  { "from": "f11", "media": "SOUND_DOWN", "name": "降低音量" },
+  { "from": "f12", "media": "SOUND_UP", "name": "提高音量" },
+  { "from": "leftCtrl+h", "to": "delete", "name": "向后删除" },
+  { "from": "leftCtrl+d", "to": "forwarddelete", "name": "向前删除" },
+  { "from": "leftCtrl+a", "to": "leftCmd+left", "allowExtraModifiers": true, "name": "移到行首" },
+  { "from": "leftCtrl+e", "to": "leftCmd+right", "allowExtraModifiers": true, "name": "移到行尾" },
+  { "from": "leftCtrl+p", "to": "up", "allowExtraModifiers": true, "name": "光标上移" },
+  { "from": "leftCtrl+n", "to": "down", "allowExtraModifiers": true, "name": "光标下移" },
+  { "from": "leftCtrl+b", "to": "left", "allowExtraModifiers": true, "name": "光标左移" },
+  { "from": "leftCtrl+f", "to": "right", "allowExtraModifiers": true, "name": "光标右移" }
 ]
