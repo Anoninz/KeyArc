@@ -15,6 +15,7 @@ xcrun --sdk macosx swiftc -swift-version 5 \
     "$project/Sources/KeyboardRemapper.swift" \
     "$project/Sources/KeyMap.swift" \
     "$project/Sources/MediaKey.swift" \
+    "$project/Sources/MenuBarStatus.swift" \
     "$project/Sources/MouseGestureRecognizer.swift" \
     "$project/Sources/RuleStore.swift" \
     "$project/Sources/RunningApps.swift" \

@@ -37,8 +37,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var mouseGesturesItem = item("", action: #selector(toggleMouseFeature))
     private lazy var loginItem = item("", action: #selector(toggleLogin))
     private lazy var settingsItem = item("", action: #selector(showSettings), key: ",")
-    private lazy var updateItem = item("", action: #selector(runMenuUpdate))
+    private lazy var updateItem = item("", action: #selector(showUpdateOffer))
     private lazy var quitItem = item("", action: #selector(quit), key: "q")
+    private var menuBarIconState: (keyboard: Bool, mouse: Bool)?
     private var shortcutMenuItems: [NSMenuItem] = []
     private var excludedAppCache: [String: AppIdentity] = [:]
     private lazy var appIcon = Self.iconURL(NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath))
@@ -78,7 +79,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var wantsMouseGestures: Bool { preferences.bool(forKey: MouseFeature.gestures.rawValue) }
     private var showsGestureOverlay: Bool { preferences.object(forKey: "showGestureOverlay") as? Bool ?? true }
     private var listenerFailed: Bool { [remappingState, mouseScrollState, mouseGestureState].contains(.listener) }
-    private var needsPermission: Bool { [remappingState, mouseScrollState, mouseGestureState].contains(.permission) }
     private var hasRequestedListener: Bool { (rules.hasRules && wantsRemapping) || wantsMouseScrollReversal || wantsMouseGestures }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -148,7 +148,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mainMenu.addItem(appMenuItem)
         NSApp.mainMenu = mainMenu
 
-        statusItem.button?.image = Self.makeMenuBarIcon()
         statusItem.button?.imagePosition = .imageOnly
         statusItem.menu = menu
         statusItem.isVisible = preferences.object(forKey: "showInMenuBar") as? Bool ?? true
@@ -162,7 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startUpdateChecks()
     }
 
-    private static func makeMenuBarIcon() -> NSImage {
+    static func makeMenuBarIcon(keyboardActive: Bool, mouseActive: Bool) -> NSImage {
         // Matches Resources/MenuBarIcon.svg: hero keycap with ↓→ gesture + lower-left mouse.
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
@@ -171,6 +170,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             context.setLineCap(.round)
             context.setLineJoin(.round)
 
+            context.saveGState()
+            context.setAlpha(keyboardActive ? 1 : 0.34)
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            context.setAlpha(1)
             // Hero keycap frame with clean knockout around the lower-left mouse.
             context.move(to: CGPoint(x: 5.2, y: 5.7))
             context.addLine(to: CGPoint(x: 5.2, y: 3.9))
@@ -191,13 +194,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             context.addLine(to: CGPoint(x: 14.0, y: 9.4))
             context.addLine(to: CGPoint(x: 12.4, y: 10.9))
             context.strokePath()
+            context.endTransparencyLayer()
+            context.restoreGState()
 
             // Foreground mini mouse at lower-left.
+            context.saveGState()
+            context.setAlpha(mouseActive ? 1 : 0.34)
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            context.setAlpha(1)
             let mouse = CGRect(x: 1.6, y: 7.8, width: 5.8, height: 8.4)
             context.addPath(CGPath(roundedRect: mouse, cornerWidth: 2.9, cornerHeight: 2.9, transform: nil))
             context.move(to: CGPoint(x: 4.5, y: 8.0))
             context.addLine(to: CGPoint(x: 4.5, y: 10.8))
             context.strokePath()
+            context.endTransparencyLayer()
+            context.restoreGState()
             return true
         }
         image.isTemplate = true
@@ -692,13 +703,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quit()
     }
 
-    @objc private func runMenuUpdate() {
-        if updatePackage != nil { showUpdateOffer() } else {
-            showEditor(on: .about)
-            checkForUpdates()
-        }
-    }
-
     @objc private func toggleKeyboard() {
         switch remappingState {
         case .active: runRemappingAction("pause")
@@ -817,16 +821,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return start() ? .active : .listener
     }
 
-    private var inputStatus: (RemappingState, String) {
-        if needsPermission { return (.permission, "需要授权") }
-        if listenerFailed { return (.listener, "部分监听未启动") }
-        if remappingState == .active { return (.active, remappingState.title) }
-        if mouseScrollState == .active && mouseGestureState == .active { return (.active, "鼠标功能已启用") }
-        if mouseGestureState == .active { return (.active, "右键手势已启用") }
-        if mouseScrollState == .active { return (.active, "滚轮反转已启用") }
-        return (remappingState, remappingState.title)
-    }
-
     private static func runningAppCandidate(_ app: NSRunningApplication) -> RunningApps.Candidate {
         RunningApps.Candidate(bundleID: app.bundleIdentifier, localizedName: app.localizedName,
                               activationPolicy: app.activationPolicy, isTerminated: app.isTerminated)
@@ -903,15 +897,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             dragAuthorization = true
         }
         let loginStatus = SMAppService.mainApp.status
-        let (inputState, inputText) = inputStatus
         var gestureData = gestures.editorData
         let excluded = gestures.document?.excludedApps ?? []
         let ids = Set(excluded.map { $0.lowercased() })
         excludedAppCache = excludedAppCache.filter { ids.contains($0.key) }
         gestureData["excludedAppItems"] = excluded.map(excludedApp)
         let language = AppText.selection
-        return ["serial": stateSerial, "inputStatus": ["state": inputState.rawValue, "text": L(inputText)],
-                "page": editorPage.rawValue, "language": language.resolved().rawValue,
+        return ["serial": stateSerial, "page": editorPage.rawValue, "language": language.resolved().rawValue,
                 "languageSelection": language.rawValue,
                 "about": ["icon": appIcon, "version": appVersion, "notices": notices,
                           "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""],
@@ -936,8 +928,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func publishState() {
-        statusItem.button?.setAccessibilityLabel(L("键位"))
-        statusItem.button?.toolTip = L("键位")
+        let status = MenuBarStatus(keyboardActive: remappingState == .active,
+                                   scrollActive: mouseScrollState == .active,
+                                   gesturesActive: mouseGestureState == .active)
+        if let button = statusItem.button {
+            if menuBarIconState?.keyboard != status.keyboardActive || menuBarIconState?.mouse != status.mouseActive {
+                button.image = Self.makeMenuBarIcon(keyboardActive: status.keyboardActive, mouseActive: status.mouseActive)
+                menuBarIconState = (status.keyboardActive, status.mouseActive)
+            }
+            let toolTip = status.toolTip()
+            if button.toolTip != toolTip {
+                button.toolTip = toolTip
+                button.setAccessibilityLabel(toolTip)
+            }
+        }
         reverseScrollItem.title = L("反转鼠标滚轮")
         mouseGesturesItem.title = L("启用鼠标手势")
         keyboardItem.title = L("启用键盘改键")
@@ -947,7 +951,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.mainMenu?.items.first?.title = L("键位")
         shortcutMenuItems.first?.title = settingsItem.title
         shortcutMenuItems.last?.title = quitItem.title
-        updateItem.title = updatePackage == nil ? L("检查更新") : L("安装已下载的新版…")
+        updateItem.isHidden = updatePackage == nil
+        updateItem.title = L("安装已下载的新版…")
         reverseScrollItem.state = wantsMouseScrollReversal ? .on : .off
         mouseGesturesItem.state = wantsMouseGestures ? .on : .off
         keyboardItem.isEnabled = rules.hasRules

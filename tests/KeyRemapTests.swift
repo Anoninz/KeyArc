@@ -60,6 +60,8 @@ private struct KeyRemapTests {
             print("PASS RunningApps filtering and recent-use ordering")
             try testLanguageAndRulesLocation()
             print("PASS language resolution and default rules location")
+            try testMenuBarStatus(resources: resources)
+            print("PASS menu bar lighting and localized running-feature labels")
             try testRuleMetadata()
             print("PASS rule descriptions and enabled state")
             try testDocuments(resources: resources)
@@ -70,6 +72,23 @@ private struct KeyRemapTests {
             FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8))
             exit(1)
         }
+    }
+
+    private static func testMenuBarStatus(resources: URL) throws {
+        let english = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: resources.appendingPathComponent("en.json")))
+        let cases: [(MenuBarStatus, Bool, String)] = [
+            (.init(keyboardActive: false, scrollActive: false, gesturesActive: false), false, "No features running"),
+            (.init(keyboardActive: true, scrollActive: false, gesturesActive: false), false, "Keyboard"),
+            (.init(keyboardActive: false, scrollActive: true, gesturesActive: false), true, "Scroll"),
+            (.init(keyboardActive: false, scrollActive: false, gesturesActive: true), true, "Gestures"),
+            (.init(keyboardActive: true, scrollActive: true, gesturesActive: true), true, "Keyboard · Scroll · Gestures"),
+        ]
+        for (status, mouseActive, runningNames) in cases {
+            try expect(status.mouseActive == mouseActive, "Either running mouse feature lights the mouse")
+            try expect(status.toolTip { english[$0] ?? $0 } == "KeyRemap · \(runningNames)",
+                       "Only the running features are shown in the English tooltip")
+        }
+        try expect(cases[3].0.toolTip { $0 } == "键位 · 鼠标手势", "The Chinese tooltip names the running mouse feature")
     }
 
     private static func testLanguageAndRulesLocation() throws {

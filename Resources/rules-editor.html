@@ -62,6 +62,7 @@
   .nav-button[aria-current="page"] { background: var(--selection); color: var(--accent); font-weight: 650; }
   .nav-symbol { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
   .sidebar-footer { display: grid; gap: 4px; padding-inline: 6px; }
+  .sidebar-status-list { display: grid; gap: 2px; }
   button.status-chip {
     display: flex;
     align-items: center;
@@ -72,6 +73,7 @@
     font-size: 12px;
     font-weight: 600;
     text-align: start;
+    min-height: 25px;
   }
   button.status-chip:hover { background: var(--selection); }
   .status-chip::before {
@@ -83,7 +85,14 @@
   }
   .status-chip[data-state="active"]::before { background: var(--success); }
   .status-chip:is([data-state="permission"], [data-state="listener"])::before { background: var(--attention); }
-  #app-version { font-size: 11px; margin-inline-start: 21px; }
+  #status-summary { display: none; }
+  #app-version {
+    padding: 2px 7px 2px 21px;
+    min-height: 22px;
+    color: var(--muted);
+    font-size: 11px;
+    text-align: start;
+  }
   .hint { color: var(--muted); }
   main { min-width: 0; min-height: 0; padding-inline: 27px; overflow: auto; }
   .page { display: grid; align-content: start; gap: 17px; max-width: 820px; margin: 22px auto 24px; }
@@ -389,7 +398,15 @@
     .sidebar .nav-button { width: auto; gap: 4px; padding-inline: 6px; }
     .nav-symbol { width: 15px; height: 15px; }
     .sidebar-footer { padding-inline: 0; }
-    #app-version { display: none; }
+    .sidebar-status-list, #app-version { display: none; }
+    #status-summary {
+      display: inline-flex;
+      justify-content: center;
+      width: 30px;
+      min-height: 30px;
+      border-color: var(--separator);
+      border-radius: 999px;
+    }
     main { margin-top: 0; padding-inline: 17px; }
     .page { gap: 13px; margin-block: 17px; }
     td, th { padding-inline: 9px; }
@@ -431,8 +448,13 @@
     </button>
   </nav>
   <div class="sidebar-footer">
-    <button type="button" id="remapping-status" class="status-chip" aria-label="正在检查输入状态" disabled>正在检查…</button>
-    <div id="app-version" class="hint"></div>
+    <div class="sidebar-status-list" role="group" aria-label="功能状态">
+      <button type="button" id="keyboard-status" class="status-chip" disabled>键盘改键</button>
+      <button type="button" id="scroll-status" class="status-chip" disabled>滚轮反转</button>
+      <button type="button" id="gestures-status" class="status-chip" disabled>鼠标手势</button>
+    </div>
+    <button type="button" id="status-summary" class="status-chip" aria-label="功能状态" disabled></button>
+    <button type="button" id="app-version" class="edit" title="打开关于" disabled></button>
   </div>
 </aside>
 <main>
@@ -490,7 +512,7 @@
   <section class="page" id="mouse-page" aria-labelledby="mouse-title" hidden>
     <header class="page-header"><h1 id="mouse-title" tabindex="-1">鼠标设置</h1></header>
     <section class="settings-group" aria-labelledby="scroll-title">
-      <h2 id="scroll-title">滚轮</h2>
+      <h2 id="scroll-title" tabindex="-1">滚轮</h2>
       <div class="settings-card">
         <div class="setting-row">
           <div class="setting-copy">
@@ -507,7 +529,7 @@
       </div>
     </section>
     <section class="settings-group" aria-labelledby="gesture-settings-title">
-      <h2 id="gesture-settings-title">右键鼠标手势</h2>
+      <h2 id="gesture-settings-title" tabindex="-1">右键鼠标手势</h2>
       <div class="settings-card">
         <div class="setting-row">
           <div class="setting-copy">
@@ -1835,19 +1857,17 @@
     }
   };
 
-  function statusDestination(state) {
-    switch (state.inputStatus.state) {
-      case "permission":
-      case "listener":
-        return { page: "settings", target: "#permission", label: t("查看输入权限") };
-      case "rules":
-        return { page: "settings", target: "#rule-location", label: t("查看规则文件夹") };
-      case "active":
-        if (state.remapping.state !== "active") return { page: "mouse", target: "#mouse-title", label: t("打开鼠标设置") };
-        break;
-    }
-    return { page: "rules", target: "#rules-title", label: t("打开键盘改键") };
-  }
+  const sidebarStatuses = [
+    { button: $("#keyboard-status"), page: "rules", target: "#rules-title" },
+    { button: $("#scroll-status"), page: "mouse", target: "#scroll-title" },
+    { button: $("#gestures-status"), page: "mouse", target: "#gesture-settings-title" },
+  ];
+  const compactStatus = $("#status-summary");
+  const versionButton = $("#app-version");
+  const statusText = {
+    active: "运行中", permission: "需要授权", listener: "监听未启动", rules: "规则未就绪", paused: "未启用",
+  };
+  const needsAttention = (state) => state === "permission" || state === "listener";
 
   async function navigateTo(page, target) {
     if (!appState || runningAction) return;
@@ -1858,10 +1878,37 @@
     element.scrollIntoView({ block: "start" });
   }
 
-  $("#remapping-status").onclick = () => {
-    const { page, target } = statusDestination(appState);
+  function openStatusSettings({ button, page, target }) {
+    if (needsAttention(button.dataset.state)) return navigateTo("settings", "#permission");
     return navigateTo(page, target);
-  };
+  }
+
+  for (const status of sidebarStatuses) status.button.onclick = () => openStatusSettings(status);
+  versionButton.onclick = () => navigateTo("about", "#about-title");
+
+  function renderSidebarStatus(state, busy) {
+    const states = [state.remapping.state, state.settings.mouseScrollState, state.settings.mouseGestureState];
+    const descriptions = sidebarStatuses.map(({ button }, index) => {
+      const status = states[index];
+      const description = t("{0}，{1}", button.textContent, t(statusText[status] ?? statusText.paused));
+      button.dataset.state = status;
+      button.disabled = busy;
+      button.title = description;
+      button.setAttribute("aria-label", description);
+      return description;
+    });
+    const attention = states.findIndex(needsAttention);
+    const active = states.indexOf("active");
+    const index = Math.max(0, attention >= 0 ? attention : active);
+    compactStatus.dataset.state = states[index];
+    compactStatus.disabled = busy;
+    compactStatus.title = descriptions.join("\n");
+    compactStatus.setAttribute("aria-label", `${t("功能状态")} · ${descriptions.join(" · ")}`);
+    compactStatus.onclick = () => openStatusSettings(sidebarStatuses[index]);
+    versionButton.textContent = state.remapping.version ? t("版本 {0}", state.remapping.version) : "";
+    versionButton.hidden = !state.remapping.version;
+    versionButton.disabled = busy;
+  }
 
   window.showAppState = (state) => {
     if (!state || (appState && state.serial < appState.serial)) return;
@@ -1962,13 +2009,7 @@
     if (dialog.open && draftHadProblem && !writingRule) reportEditError("");
     checkDraft();
 
-    const status = $("#remapping-status");
-    status.dataset.state = state.inputStatus.state;
-    const statusText = state.inputStatus.text;
-    if (status.textContent !== statusText) status.textContent = statusText;
-    status.setAttribute("aria-label", t("{0}，{1}", statusText, statusDestination(state).label));
-    status.disabled = busy;
-    $("#app-version").textContent = remapping.version ? t("版本 {0}", remapping.version) : "";
+    renderSidebarStatus(state, busy);
     $("#status").textContent = model.ready ? t("{0} 条规则", model.rules.length) : (model.path && !model.problem ? t("正在读取规则…") : "");
     const permission = state.permission;
     $("#permission-title").textContent = t("输入权限");
