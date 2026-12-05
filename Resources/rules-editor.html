@@ -349,8 +349,22 @@
     border-top: 1px solid var(--separator);
   }
   .excluded-meta { min-width: 0; display: grid; gap: 1px; }
+  .excluded-meta .field-title { overflow-wrap: anywhere; }
   .excluded-bundle { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
   .excluded-empty { padding: 14px 15px; border-top: 1px solid var(--separator); color: var(--muted); font-size: 12px; margin: 0; }
+  #excluded-apps-title { margin: 0; }
+  .excluded-hint { margin: 6px 0 10px; font-size: 12px; }
+  #running-apps-title { margin: 0; }
+  #running-apps-status { margin: 12px 0; }
+  #running-apps-list {
+    list-style: none;
+    margin: 10px 0 13px;
+    padding: 0;
+    max-height: min(48vh, 350px);
+    overflow: auto;
+  }
+  #running-apps-list li:first-child { border-top: 0; }
+  #running-apps-dialog .feedback { position: absolute; inset: auto 16px 61px auto; }
   .setting-copy .problem { color: var(--error); }
 
 
@@ -525,14 +539,13 @@
     </div>
     <section id="gesture-exclusions" class="settings-group" aria-labelledby="excluded-apps-title" hidden>
       <div class="page-header">
-        <div>
-          <h2 id="excluded-apps-title">排除应用</h2>
-          <p class="hint" style="margin:2px 0 0;font-size:12px;">在以下应用处于前台时自动跳过右键手势，适合游戏、3D 软件或远程桌面。</p>
-        </div>
+        <h2 id="excluded-apps-title">排除应用</h2>
         <div class="controls">
+          <button id="choose-running-app" class="primary" type="button">从运行中的应用选择…</button>
           <button id="choose-excluded-app" type="button">选择 App…</button>
         </div>
       </div>
+      <p class="hint excluded-hint">在以下应用处于前台时自动跳过右键手势，适合游戏、3D 软件或远程桌面。</p>
       <div class="settings-card">
         <form id="excluded-app-form" class="excluded-add">
           <input id="excluded-app-input" type="text" placeholder="或输入 Bundle ID，如 com.valvesoftware.steam" aria-label="排除应用的 Bundle ID">
@@ -734,6 +747,22 @@
   </form>
 </dialog>
 
+<dialog id="running-apps-dialog" aria-labelledby="running-apps-title">
+  <form method="dialog">
+    <div class="page-header">
+      <h2 id="running-apps-title">从运行中的应用选择</h2>
+      <button id="refresh-running-apps" type="button">刷新</button>
+    </div>
+    <p id="running-apps-status" class="hint" role="status" hidden></p>
+    <ul id="running-apps-list" class="settings-card" role="list" aria-label="运行中的应用" hidden></ul>
+    <div class="actions">
+      <button id="done-running-apps" type="submit" autofocus>完成</button>
+    </div>
+    <p id="running-apps-success-feedback" class="feedback" role="status" hidden></p>
+    <p id="running-apps-error-feedback" class="feedback problem" role="alert" hidden></p>
+  </form>
+</dialog>
+
 <template id="configuration-actions">
   <div class="controls" hidden>
     <button type="button" class="edit" data-reveal>在 Finder 中显示</button>
@@ -808,8 +837,10 @@
   let trial;
   let trialPath = [];
   let feedbackTimer;
+  let runningAppsRequest = 0;
   const directions = { U: "↑", D: "↓", L: "←", R: "→" };
   const gestureDialog = $("#gesture-dialog");
+  const runningAppsDialog = $("#running-apps-dialog");
   const trialCanvas = $("#gesture-pad");
 
   function option(value, label) {
@@ -1073,9 +1104,9 @@
     cell.append(badge);
   }
 
-  function enableRowEditing(row, edit) {
+  function enableRowAction(row, button) {
     row.ondblclick = (event) => {
-      if (!event.target.closest("button, input, select, label, a")) edit.click();
+      if (!event.target.closest("button, input, select, label, a")) button.click();
     };
   }
 
@@ -1107,7 +1138,7 @@
       edit.setAttribute("aria-label", "编辑 " + shortcutLabel(rule.from).join(" + "));
       edit.onclick = () => editRule(position);
       row.insertCell().append(edit);
-      enableRowEditing(row, edit);
+      enableRowAction(row, edit);
     });
     if (!model.rules.length) {
       const empty = rows.insertRow().insertCell();
@@ -1211,9 +1242,9 @@
 
   function showFeedback(message, isError = false) {
     clearTimeout(feedbackTimer);
-    const visible = $(isError ? "#error-feedback" : "#success-feedback");
-    const other = $(isError ? "#success-feedback" : "#error-feedback");
-    other.hidden = true;
+    for (const toast of document.querySelectorAll(".feedback")) toast.hidden = true;
+    const prefix = runningAppsDialog.open ? "#running-apps-" : "#";
+    const visible = $(prefix + (isError ? "error-feedback" : "success-feedback"));
     visible.textContent = message;
     visible.hidden = false;
     feedbackTimer = setTimeout(() => { visible.hidden = true; }, isError ? 6500 : 3500);
@@ -1271,7 +1302,7 @@
       edit.onclick = () => editGesture(position);
       actions.append(toggle, edit);
       row.insertCell().append(actions);
-      enableRowEditing(row, edit);
+      enableRowAction(row, edit);
     });
     if (!gestureModel.entries.length) {
       const empty = rows.insertRow().insertCell();
@@ -1279,6 +1310,22 @@
       empty.className = "empty";
       empty.textContent = "添加一条手势，或导入 8 条常用手势。";
     }
+  }
+
+  function excludedAppDetails(item) {
+    const meta = document.createElement("div");
+    meta.className = "excluded-meta";
+    if (item.name && item.name !== item.bundleId) {
+      const title = document.createElement("div");
+      title.className = "field-title";
+      title.textContent = item.name;
+      meta.append(title);
+    }
+    const bundle = document.createElement("div");
+    bundle.className = "excluded-bundle";
+    bundle.textContent = item.bundleId;
+    meta.append(bundle);
+    return meta;
   }
 
   function renderExcludedApps() {
@@ -1295,18 +1342,6 @@
     for (const item of items) {
       const row = document.createElement("div");
       row.className = "excluded-row";
-      const meta = document.createElement("div");
-      meta.className = "excluded-meta";
-      if (item.name) {
-        const title = document.createElement("div");
-        title.className = "field-title";
-        title.textContent = item.name;
-        meta.append(title);
-      }
-      const bundle = document.createElement("div");
-      bundle.className = "excluded-bundle";
-      bundle.textContent = item.bundleId;
-      meta.append(bundle);
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "edit destructive";
@@ -1315,10 +1350,77 @@
       remove.onclick = () => runAction("removeExcludedApp", {
         path: gestureModel.path, revision: gestureModel.revision, bundleId: item.bundleId,
       }, "已移除排除应用");
-      row.append(meta, remove);
+      row.append(excludedAppDetails(item), remove);
       list.append(row);
     }
   }
+
+  function canEditGestureSettings(busy = appState.choosingFolder || runningAction) {
+    return gestureModel.ready && !busy && !gestureModel.problem && !writingGesture;
+  }
+
+  function updateRunningAppChoices(canEdit) {
+    if (!runningAppsDialog.open) return;
+    const excluded = new Set(gestureModel.excludedApps.map((id) => id.toLowerCase()));
+    for (const button of document.querySelectorAll("#running-apps-list button")) {
+      const isExcluded = excluded.has(button.dataset.bundleId.toLowerCase());
+      const label = isExcluded ? "已排除" : "排除";
+      if (button.textContent !== label) button.textContent = label;
+      button.disabled = isExcluded || !canEdit;
+      button.setAttribute("aria-label", label + " " + button.dataset.name);
+    }
+  }
+
+  function renderRunningApps(apps) {
+    const list = $("#running-apps-list");
+    list.replaceChildren();
+    for (const item of apps) {
+      const row = document.createElement("li");
+      row.className = "excluded-row";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "edit";
+      button.dataset.bundleId = item.bundleId;
+      button.dataset.name = item.name;
+      button.onclick = () => runAction("addExcludedApp", {
+        path: gestureModel.path, revision: gestureModel.revision, bundleId: item.bundleId,
+      }, "已排除 " + item.name);
+      enableRowAction(row, button);
+      row.append(excludedAppDetails(item), button);
+      list.append(row);
+    }
+    list.hidden = !apps.length;
+    updateRunningAppChoices(canEditGestureSettings());
+  }
+
+  async function refreshRunningApps() {
+    const generation = ++runningAppsRequest;
+    const current = () => runningAppsDialog.open && generation === runningAppsRequest;
+    const refresh = $("#refresh-running-apps");
+    const status = $("#running-apps-status");
+    refresh.disabled = true;
+    status.textContent = "正在读取运行中的应用…";
+    status.hidden = false;
+    renderRunningApps([]);
+    try {
+      const apps = await request({ action: "listRunningApps" });
+      if (!current()) return;
+      renderRunningApps(apps);
+      status.hidden = Boolean(apps.length);
+      status.textContent = apps.length ? "" : "当前没有可选择的运行中应用。";
+    } catch (error) {
+      if (current()) status.textContent = error?.message ?? String(error);
+    } finally {
+      if (current()) refresh.disabled = false;
+    }
+  }
+
+  $("#choose-running-app").onclick = () => {
+    for (const toast of runningAppsDialog.querySelectorAll(".feedback")) toast.hidden = true;
+    runningAppsDialog.showModal();
+    return refreshRunningApps();
+  };
+  $("#refresh-running-apps").onclick = refreshRunningApps;
 
   function renderGestureState(state, previous, busy) {
     const gestures = state.gestures;
@@ -1327,10 +1429,11 @@
     $("#gesture-list-header").hidden = !gestures.ready;
     $("#gesture-table").hidden = !gestures.ready;
     $("#gesture-exclusions").hidden = !gestures.ready;
-    const canEdit = gestures.ready && !busy && !gestures.problem && !writingGesture;
+    const canEdit = canEditGestureSettings(busy);
     $("#add-gesture").disabled = !canEdit;
     $("#import-gestures").disabled = !canEdit;
     $("#choose-excluded-app").disabled = !canEdit;
+    $("#choose-running-app").disabled = !canEdit;
     $("#excluded-app-input").disabled = !canEdit;
     $("#add-excluded-app").disabled = !canEdit;
     if (!previous || ["path", "ready", "revision"].some((key) => previous[key] !== gestures[key])) {
@@ -1338,6 +1441,7 @@
       renderExcludedApps();
     }
     for (const button of document.querySelectorAll("#gesture-rows button, #excluded-app-list button")) button.disabled = !canEdit;
+    updateRunningAppChoices(canEdit);
     if (gestureDialog.open && previous?.problem && !gestures.problem) reportGestureError("");
     checkGestureDraft();
   }

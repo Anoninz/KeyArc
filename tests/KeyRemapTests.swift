@@ -56,6 +56,8 @@ private struct KeyRemapTests {
             print("PASS KeyboardRemapper")
             try testNaturalScroll()
             print("PASS SystemNaturalScroll")
+            try testRunningApps()
+            print("PASS RunningApps filtering and recent-use ordering")
             try testDocuments(resources: resources)
             print("PASS RuleDocument and GestureDocument")
             try testStores(resources: resources)
@@ -71,6 +73,40 @@ private struct KeyRemapTests {
         try expect(SystemNaturalScroll.resolve(kCFBooleanTrue) == true, "Explicit natural scrolling is recognized")
         try expect(SystemNaturalScroll.resolve(kCFBooleanFalse) == false, "Explicit traditional scrolling is recognized")
         try expect(SystemNaturalScroll.resolve("invalid" as CFString) == nil, "An invalid preference leaves the direction unknown")
+    }
+
+    private static func testRunningApps() throws {
+        let app2 = RunningApps.Candidate(bundleID: "local.app2", localizedName: "App 2",
+                                         activationPolicy: .regular, isTerminated: false)
+        let app10 = RunningApps.Candidate(bundleID: "local.app10", localizedName: "App 10",
+                                          activationPolicy: .regular, isTerminated: false)
+        let game = RunningApps.Candidate(bundleID: "com.steam.example", localizedName: "Steam Game",
+                                         activationPolicy: .regular, isTerminated: false)
+        let duplicate = RunningApps.Candidate(bundleID: "COM.STEAM.EXAMPLE", localizedName: "Steam Game",
+                                              activationPolicy: .regular, isTerminated: false)
+        let editor = RunningApps.Candidate(bundleID: "local.editor", localizedName: "Editor",
+                                           activationPolicy: .regular, isTerminated: false)
+        let candidates = [
+            app10, game, duplicate, editor, app2,
+            .init(bundleID: "COM.KEYREMAP", localizedName: "KeyRemap", activationPolicy: .regular, isTerminated: false),
+            .init(bundleID: "local.accessory", localizedName: "Accessory", activationPolicy: .accessory, isTerminated: false),
+            .init(bundleID: "local.service", localizedName: "Service", activationPolicy: .prohibited, isTerminated: false),
+            .init(bundleID: "local.exited", localizedName: "Exited", activationPolicy: .regular, isTerminated: true),
+            .init(bundleID: "", localizedName: "No ID", activationPolicy: .regular, isTerminated: false),
+            .init(bundleID: nil, localizedName: "Missing ID", activationPolicy: .regular, isTerminated: false),
+            .init(bundleID: "zz.unnamed", localizedName: nil, activationPolicy: .regular, isTerminated: false),
+        ]
+        var running = RunningApps()
+        running.recordActivation(of: game)
+        running.recordActivation(of: editor)
+        running.recordActivation(of: duplicate)
+        let entries = running.entries(from: candidates, excluding: "com.keyremap")
+        try expect(entries.map(\.bundleID) == ["com.steam.example", "local.editor", "local.app2", "local.app10", "zz.unnamed"],
+                   "Eligible apps are deduplicated and ordered by activation before natural name order")
+        try expect(entries.last?.name == "zz.unnamed", "An app without a localized name uses its bundle ID")
+        let withoutGame = candidates.filter { $0.bundleID?.lowercased() != "com.steam.example" }
+        try expect(running.entries(from: withoutGame, excluding: "com.keyremap").first?.bundleID == "local.editor",
+                   "A recently activated app that is no longer running is omitted")
     }
 
     private static func testRecognizer() throws {

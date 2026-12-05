@@ -41,6 +41,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let loginItem = NSMenuItem(title: "登录时打开", action: #selector(toggleLogin), keyEquivalent: "")
     private let updateItem = NSMenuItem(title: "安装已下载的新版…", action: #selector(showUpdateOffer), keyEquivalent: "")
     private var editor: EditorWindow?
+    private var runningApps = RunningApps()
+    private var activationObserver: NSObjectProtocol?
     private var recordingShortcut = false
     private var editorPage: EditorPage = .settings
     private var permissionGuide: PermissionGuide?
@@ -106,6 +108,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self, selector: #selector(naturalScrollChanged),
             name: SystemNaturalScroll.changeNotification, object: nil, suspensionBehavior: .deliverImmediately
         )
+        let workspace = NSWorkspace.shared
+        if let frontmost = workspace.frontmostApplication {
+            runningApps.recordActivation(of: Self.runningAppCandidate(frontmost))
+        }
+        activationObserver = workspace.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: workspace, queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.runningApps.recordActivation(of: Self.runningAppCandidate(app))
+        }
 
         let menu = NSMenu()
         menu.delegate = self
@@ -229,6 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         remapper.stop()
         mouseScroll.stop()
         mouseGestures.stop()
+        if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
         DistributedNotificationCenter.default().removeObserver(self)
     }
 
@@ -361,6 +374,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         case "state":
             refreshListeners()
+        case "listRunningApps":
+            let candidates = NSWorkspace.shared.runningApplications.map(Self.runningAppCandidate)
+            let apps = runningApps.entries(from: candidates, excluding: Bundle.main.bundleIdentifier)
+            reply(apps.map { ["bundleId": $0.bundleID, "name": $0.name] }, nil)
+            return
         case "showConfiguration", "resetConfiguration":
             do {
                 guard let file = body["file"] as? String, let kind = ConfigurationKind(rawValue: file),
@@ -811,6 +829,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if mouseGestureState == .active { return (.active, "右键手势已启用") }
         if mouseScrollState == .active { return (.active, "滚轮反转已启用") }
         return (remappingState, remappingState.title)
+    }
+
+    private static func runningAppCandidate(_ app: NSRunningApplication) -> RunningApps.Candidate {
+        RunningApps.Candidate(bundleID: app.bundleIdentifier, localizedName: app.localizedName,
+                              activationPolicy: app.activationPolicy, isTerminated: app.isTerminated)
     }
 
     private func chooseExcludedApp(at revision: DocumentRevision, reply: @escaping EditorWindow.Reply) {

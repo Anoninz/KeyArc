@@ -16,6 +16,7 @@ xcrun --sdk macosx swiftc -swift-version 5 \
     "$project/Sources/MediaKey.swift" \
     "$project/Sources/MouseGestureRecognizer.swift" \
     "$project/Sources/RuleStore.swift" \
+    "$project/Sources/RunningApps.swift" \
     "$project/Sources/SystemNaturalScroll.swift" \
     "$project/tests/KeyRemapTests.swift" -o "$scratch/KeyRemapTests"
 
