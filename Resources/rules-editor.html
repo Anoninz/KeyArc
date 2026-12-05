@@ -298,7 +298,7 @@
   .recording-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .recording-row .hint { font-size: 12px; }
   .record-key[aria-pressed="true"] { color: var(--accent); background: var(--selection); border-color: var(--accent); }
-  .key-selectors { display: grid; grid-template-columns: minmax(0, 120px) minmax(0, 1fr); gap: 6px; }
+  .key-selectors { display: grid; grid-template-columns: minmax(0, min(155px, 50%)) minmax(0, 1fr); gap: 6px; }
   .modifier-grid { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
   .modifier-chip { display: inline-flex; border: 1px solid var(--separator); border-radius: 999px; background: var(--subtle); }
   .modifier-chip button { padding: 1px 7px; border: 0; border-radius: inherit; background: transparent; }
@@ -310,7 +310,7 @@
   select { width: 100%; min-height: 30px; border: 1px solid var(--separator); border-radius: 6px; background: var(--subtle); }
   label.checkbox { display: flex; gap: 6px; align-items: center; margin-top: 7px; width: fit-content; }
   .output { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px; }
-  .output > select:first-child { width: 76px; }
+  .output > select:first-child { width: 90px; align-self: start; }
   #edit-error { color: var(--error); margin: 0 0 8px; }
   .actions { display: flex; justify-content: flex-end; gap: 7px; }
   #delete-rule { margin-inline-end: auto; }
