@@ -225,7 +225,7 @@ final class GestureStore {
             let problem = ConfigurationProblem(error)
             if !force, problem == snapshot.problem { return false }
             snapshot.problem = problem
-            NSLog("KeyRemap gesture load error: %@", problem.message)
+            NSLog("KeyArc gesture load error: %@", problem.message)
         }
         return true
     }

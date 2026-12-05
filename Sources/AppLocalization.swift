@@ -59,10 +59,3 @@ enum AppText {
 }
 
 func L(_ source: String) -> String { AppText.localize(source) }
-
-enum RulesLocation {
-    static func url(savedPath: String?, legacyURL: URL? = nil, home: URL) -> URL {
-        if let savedPath, !savedPath.isEmpty { return URL(fileURLWithPath: savedPath) }
-        return legacyURL ?? home.appendingPathComponent(".configs/KeyRemap/rules.json")
-    }
-}

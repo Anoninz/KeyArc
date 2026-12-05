@@ -122,7 +122,7 @@ final class RuleStore {
     var onChange: ((RuleSnapshot, GestureSnapshot) -> Void)?
 
     init(snapshot: RuleSnapshot) {
-        let queue = DispatchQueue(label: "local.keyremap.rules", qos: .userInitiated)
+        let queue = DispatchQueue(label: "local.keyarc.rules", qos: .userInitiated)
         self.queue = queue
         self.snapshot = snapshot
         gestures = GestureStore(queue: queue, rules: snapshot)
@@ -145,7 +145,7 @@ final class RuleStore {
                     }
                 } catch {
                     // The regular load below reports the current file or directory error.
-                    NSLog("KeyRemap default rules setup: %@", error.localizedDescription)
+                    NSLog("KeyArc default rules setup: %@", error.localizedDescription)
                 }
             }
             self.watchFolder()
@@ -228,7 +228,7 @@ final class RuleStore {
         } catch {
             let problem = ConfigurationProblem(error)
             guard force || problem != snapshot.problem else { return false }
-            NSLog("KeyRemap rule load error: %@", problem.message)
+            NSLog("KeyArc rule load error: %@", problem.message)
             snapshot.problem = problem
         }
         return true
@@ -294,7 +294,7 @@ final class RuleStore {
     private func apply(_ document: RuleDocument) {
         snapshot.document = document
         snapshot.problem = nil
-        NSLog("KeyRemap loaded %d rules.", document.entries.count)
+        NSLog("KeyArc loaded %d rules.", document.entries.count)
     }
 
     private func publish() {

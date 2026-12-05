@@ -1,95 +1,101 @@
 <!doctype html>
-<html lang="zh-Hans">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="键位是 macOS 菜单栏键盘和鼠标工具，支持改键、反转鼠标垂直滚动和右键鼠标手势，规则可通过 iCloud 共用。">
   <meta name="color-scheme" content="light dark">
-  <title>键位 · macOS 键盘和鼠标工具</title>
+  <meta name="description" content="KeyArc is a macOS menu bar app for keyboard remapping, mouse wheel reversal, and right-button gestures." data-zh="键芒是 macOS 菜单栏工具，支持键盘改键、鼠标滚轮反转和右键鼠标手势。">
+  <title data-zh="键芒 KeyArc · macOS 键盘和鼠标工具">KeyArc · Keyboard and mouse controls for macOS</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
   <link rel="stylesheet" href="./style.css">
+  <script src="./language.js" defer></script>
 </head>
 <body>
-  <header class="top wrap">
-    <a class="brand" href="./"><span class="brand-key" aria-hidden="true">↪</span>键位</a>
-    <nav aria-label="页面导航">
-      <a href="#install">安装指南</a>
-      <a href="https://github.com/Anoninz/KeyRemap">GitHub</a>
+  <header class="top wrap" id="top">
+    <a class="brand" href="#top"><img src="./icon.svg" width="38" height="38" alt=""><span data-zh="键芒">KeyArc</span></a>
+    <nav aria-label="Site navigation" data-zh-label="站点导航">
+      <a href="#features" data-zh="功能">Features</a>
+      <a href="#install" data-zh="安装">Install</a>
+      <a href="https://github.com/Anoninz/KeyArc">GitHub</a>
+      <div class="language" role="group" aria-label="Language" data-zh-label="语言">
+        <button type="button" data-language="en" aria-pressed="true" aria-label="English" lang="en">EN</button>
+        <button type="button" data-language="zh" aria-pressed="false" aria-label="简体中文" lang="zh-Hans">中文</button>
+      </div>
     </nav>
   </header>
 
   <main class="wrap">
     <section class="hero" aria-labelledby="title">
-      <div>
-        <p class="compatibility">macOS 27 · Apple 芯片</p>
-        <h1 id="title">键位</h1>
-        <p class="intro">在菜单栏设置键盘改键、鼠标滚轮方向和右键手势。多台 Mac 可以通过 iCloud 共用规则。</p>
+      <div class="hero-copy">
+        <p class="compatibility" data-zh="macOS 27+ · Apple 芯片">macOS 27+ · Apple silicon</p>
+        <h1 id="title" data-zh="键芒">KeyArc</h1>
+        <p class="alternate-name" lang="zh-Hans" data-zh-lang="en" data-zh="KeyArc">键芒</p>
+        <p class="intro" data-zh="改键、单独调整鼠标滚轮方向，用右键手势触发快捷键。三个开关，都在 macOS 菜单栏。">Remap keys, reverse your mouse wheel, and run shortcuts with right-button gestures. Control all three from the macOS menu bar.</p>
         <div class="hero-actions">
-          <a class="button" href="https://github.com/Anoninz/KeyRemap/releases/latest">下载 DMG 安装包</a>
-          <a class="text-link" href="#install">查看安装步骤</a>
+          <a class="button" href="https://github.com/Anoninz/KeyArc/releases/latest" data-zh="下载 DMG">Download DMG</a>
+          <a href="#install" data-zh="安装指南">Installation guide</a>
         </div>
       </div>
-      <div class="example">
-        <h2>改键示例</h2>
-        <dl>
-          <div>
-            <dt><kbd>左 Ctrl</kbd><span aria-label="加">+</span><kbd>F</kbd></dt>
-            <dd><span class="result-arrow" aria-hidden="true">→</span><kbd aria-label="右方向键">→</kbd></dd>
-          </div>
-          <div>
-            <dt><kbd>左 Ctrl</kbd><span aria-label="加">+</span><kbd>H</kbd></dt>
-            <dd><span class="result-arrow" aria-hidden="true">→</span><kbd>退格</kbd></dd>
-          </div>
-          <div>
-            <dt><kbd>F9</kbd></dt>
-            <dd><span class="result-arrow" aria-hidden="true">→</span><kbd>播放 / 暂停</kbd></dd>
-          </div>
-        </dl>
+      <div class="hero-art" aria-hidden="true">
+        <img src="./icon.svg" alt="" width="340" height="340">
       </div>
     </section>
 
-    <section class="guide" aria-labelledby="mouse-title">
-      <h2 id="mouse-title">鼠标滚轮和手势</h2>
-      <h3>反转鼠标垂直滚动</h3>
-      <p>单独调整鼠标滚轮的上下方向，触控板继续使用系统设置的滚动方向。</p>
-      <h3>右键鼠标手势</h3>
-      <p>按住右键滑动即可触发快捷键或媒体键，例如关闭标签页。轻点右键仍会打开原菜单，也可按应用排除游戏或 3D 软件。可以导入 8 条常用手势，也可以在画板上试划并录入自己的动作。</p>
+    <section class="section" id="features" aria-labelledby="features-title">
+      <h2 id="features-title" data-zh="键盘与鼠标，各自控制">Set up your keyboard and mouse</h2>
+      <div class="features">
+        <article class="card">
+          <div class="sample" aria-hidden="true"><kbd>Ctrl</kbd><kbd>F</kbd><span>→</span><kbd>→</kbd></div>
+          <h3 data-zh="键盘改键与媒体键">Key and media remapping</h3>
+          <p data-zh="录下组合键，再指定新的按键、快捷键或媒体动作。四列表格可以填写动作说明，也可单独停用规则。">Record a combination and assign a key, shortcut, or media action. Add descriptions or pause individual rules in the four-column editor.</p>
+        </article>
+        <article class="card">
+          <div class="sample" aria-hidden="true"><kbd>↕</kbd></div>
+          <h3 data-zh="鼠标滚轮反转">Mouse wheel reversal</h3>
+          <p data-zh="只反转鼠标滚轮的垂直方向，触控板保持系统方向。设置里实时显示「自然滚动」状态和两种设备各自的滚动效果。">Reverse vertical scrolling for the mouse wheel while the trackpad keeps the system direction. See the live Natural Scrolling setting and what it means for each device.</p>
+        </article>
+        <article class="card">
+          <div class="sample" aria-hidden="true"><kbd>←</kbd><kbd>→</kbd><span>→</span><kbd>⌘ W</kbd></div>
+          <h3 data-zh="右键鼠标手势">Right-button gestures</h3>
+          <p data-zh="按住右键滑动即可触发操作，轻点仍打开右键菜单。导入 8 条常用手势，或在画板自定义，使用实时轨迹预览动作。">Draw while holding the right button. A regular right click still opens the context menu. Import eight common gestures or make your own with a live trail.</p>
+          <p data-zh="从 ⌘Tab 可见的运行中应用选择排除项，为游戏和 3D 软件保留右键拖动。">Choose exclusions from running apps visible in ⌘Tab to keep right-button dragging in games and 3D apps.</p>
+        </article>
+      </div>
     </section>
 
-    <section class="guide" id="install" aria-labelledby="install-title">
-      <h2 id="install-title">安装和授权</h2>
-      <ol>
-        <li>
-          <h3>把 App 放进「应用程序」</h3>
-          <p>在发布附件里下载并打开 DMG。把「键位」拖到窗口里的 Applications，再从「应用程序」打开。<a href="https://github.com/Anoninz/KeyRemap/releases/latest">GitHub Releases</a></p>
-        </li>
-        <li>
-          <h3>如果 macOS 提示无法验证</h3>
-          <p>确认你下载的是项目发布的完整安装包，点「完成」。进入<strong>系统设置 → 隐私与安全性 → 安全性</strong>，点「仍要打开」（Open Anyway），然后确认「打开」。<a href="https://support.apple.com/zh-cn/102445">Apple 的说明</a></p>
-        </li>
-        <li>
-          <h3>选择规则，再启用改键</h3>
-          <p>在「通用设置」选择规则文件夹。可以创建空白规则、使用示例，或打开已有规则。开启键盘或鼠标功能时，按 App 提示完成系统授权。</p>
-          <p>想在多台 Mac 共用规则时，分别选同一个 iCloud Drive 文件夹，并在每台 Mac 上完成授权。</p>
-        </li>
-      </ol>
+    <section class="section detail-grid" aria-label="Rule sync and app settings" data-zh-label="规则同步和应用设置">
+      <article>
+        <h2 data-zh="多台 Mac 共用规则">Share rules across Macs</h2>
+        <p data-zh="在各台 Mac 选择同一个 iCloud Drive 文件夹，即可共用键盘规则、手势和应用排除。本机授权及功能开关分别设置。">Choose the same iCloud Drive folder on each Mac to share keyboard rules, gestures, and app exclusions. Permissions and feature switches stay on each Mac.</p>
+        <p><span data-zh="本地默认文件夹">Default local folder</span> <code>~/.configs/KeyArc</code></p>
+      </article>
+      <article>
+        <h2 data-zh="在菜单栏查看运行状态">See what is running</h2>
+        <p data-zh="菜单栏图标的键帽和鼠标随功能各自点亮。侧栏状态可直达对应设置或授权入口。App 支持简体中文和英文。">The keyboard and mouse portions of the menu bar icon light up independently. Sidebar indicators open the relevant settings or permission controls. KeyArc supports English and Simplified Chinese.</p>
+      </article>
     </section>
 
-    <section class="guide options" aria-labelledby="caps-title">
-      <h2 id="caps-title">用 Caps Lock 当 Control</h2>
-      <p>在「改键规则」底部点「打开键盘设置…」。进入<strong>键盘快捷键</strong>（Keyboard Shortcuts），再在侧栏选<strong>修饰键</strong>（Modifier Keys）。</p>
-      <p>有多把键盘时先选要设置的那一把，把「大写锁定键」（Caps Lock）设为 <strong>Control</strong>，然后点「完成」。每台 Mac 分别设置。<a href="https://support.apple.com/zh-hans/guide/mac-help/mchlp1011/mac">Apple 的步骤</a></p>
-    </section>
-
-    <section class="guide" aria-labelledby="update-title">
-      <h2 id="update-title">更新版本</h2>
-      <p>键位每天检查新版，下载好 DMG 后会提示你。点「打开安装包并退出」，把新版拖到 Applications，选择「替换」，再打开新版。</p>
-      <p>也可以在「通用设置 → 软件更新」主动检查，或打开已经下载的安装包。0.2.11 及更早版本可以先手动下载 DMG。<a href="https://github.com/Anoninz/KeyRemap/releases/latest">下载发布版</a></p>
+    <section class="section detail-grid" id="install" aria-labelledby="install-title">
+      <div>
+        <h2 id="install-title" data-zh="安装和授权">Install and authorize</h2>
+        <ol>
+          <li data-zh="下载并打开 DMG，把「键芒」拖到 Applications，再从「应用程序」打开。">Open the downloaded DMG, drag KeyArc to Applications, and launch it there.</li>
+          <li data-zh="若系统提示无法验证，请确认 DMG 来自项目发布页，再前往「系统设置 → 隐私与安全性」，点「仍要打开」并确认。">If macOS cannot verify the app, confirm the DMG is from the project release. In System Settings → Privacy &amp; Security, choose Open Anyway and confirm.</li>
+          <li data-zh="在「设置 → 通用 → 输入权限」按提示授权，再启用需要的键盘或鼠标功能。App 无需「输入监控」权限。">Follow Settings → General → Input Permission, then enable the keyboard or mouse features you want. KeyArc does not require Input Monitoring.</li>
+        </ol>
+      </div>
+      <div>
+        <h2 data-zh="升级和更新">Upgrade and update</h2>
+        <p data-zh="首次升级到 0.3.0 时，先退出旧版，再手动安装新 DMG。键芒会沿用已保存的规则路径和偏好，系统可能需要重新授权。">For the first upgrade to 0.3.0, quit the previous app and install the new DMG manually. KeyArc carries over your saved rules path and preferences. macOS may ask for permission again.</p>
+        <p data-zh="之后可在「设置 → 关于」检查更新。下载完成后打开安装包，将新版拖到 Applications 并选择「替换」，然后重新打开。">For later updates, check Settings → About. When the DMG is ready, open it, drag the new app to Applications, choose Replace, and reopen KeyArc.</p>
+        <a href="https://github.com/Anoninz/KeyArc/releases/latest" data-zh="查看发布页">View releases</a>
+      </div>
     </section>
   </main>
 
   <footer class="bottom wrap">
-    <span>键位 · MIT 开源</span>
-    <a href="https://github.com/Anoninz/KeyRemap/issues">反馈问题</a>
+    <span data-zh="键芒 · MIT 开源">KeyArc · MIT licensed</span>
+    <a href="https://github.com/Anoninz/KeyArc/issues" data-zh="反馈问题">Report an issue</a>
   </footer>
 </body>
 </html>

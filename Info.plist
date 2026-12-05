@@ -4,19 +4,19 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh-Hans</string>
+    <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>键位</string>
+    <string>KeyArc</string>
     <key>CFBundleExecutable</key>
-    <string>KeyRemap</string>
+    <string>KeyArc</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>local.keyremap.KeyRemap</string>
+    <string>local.keyarc.KeyArc</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>键位</string>
+    <string>KeyArc</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>
@@ -24,6 +24,6 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSDocumentsFolderUsageDescription</key>
-    <string>键位需要读取和保存 iCloud Drive 中的改键规则。</string>
+    <string>KeyArc needs to read and save keyboard and mouse rules in iCloud Drive.</string>
 </dict>
 </plist>

@@ -38,14 +38,14 @@ project="$(cd "$(dirname "$0")" && pwd)"
 read -r version build_number extra < "$project/VERSION"
 version_format='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 if [[ ! "$version" =~ $version_format || ! "$build_number" =~ ^[1-9][0-9]*$ || -n "$extra" ]]; then
-    printf 'VERSION must contain a release version and build number, for example: 0.2.13 17\n' >&2
+    printf 'VERSION must contain a release version and build number, for example: 0.3.0 19\n' >&2
     exit 1
 fi
 output="$project/build"
 mkdir -p "$output"
 stage="$(mktemp -d "$output/.stage.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
-app="$stage/KeyRemap.app"
+app="$stage/KeyArc.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$project/Info.plist" "$app/Contents/"
 /usr/bin/plutil -insert CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
@@ -53,15 +53,16 @@ cp "$project/Info.plist" "$app/Contents/"
 cp "$project/Resources/rules-editor.html" "$project/Resources/en.json" "$project/Resources/example-rules.json" \
    "$project/Resources/example-gestures.json" "$project/Resources/AppIcon.icns" \
    "$project/LICENSE" "$project/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/"
+cp -R "$project/Resources/en.lproj" "$project/Resources/zh-Hans.lproj" "$app/Contents/Resources/"
 
 xcrun --sdk macosx swiftc -swift-version 5 -O \
     -target "$(uname -m)-apple-macos27.0" \
     -module-cache-path "$stage/.module-cache" \
-    "$project"/Sources/*.swift -o "$app/Contents/MacOS/KeyRemap"
+    "$project"/Sources/*.swift -o "$app/Contents/MacOS/KeyArc"
 /usr/bin/codesign --force --sign "$signing_identity" --timestamp=none "$app"
 /usr/bin/codesign --verify --strict "$app"
 
-destination="$output/KeyRemap.app"
+destination="$output/KeyArc.app"
 if [[ -e "$destination" ]]; then
     mv "$destination" "$stage/previous.app"
 fi

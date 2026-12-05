@@ -70,7 +70,7 @@ struct Shortcut: Hashable {
         var parts = text.components(separatedBy: "+")
         let name = parts.removeLast()
         guard let key = keyMap.code(for: name) else {
-            throw RuleError("未知键位「\(name)」。")
+            throw RuleError("未知按键「\(name)」。")
         }
         self.key = key
         modifiers = Set(try parts.map(Modifiers.normalized))

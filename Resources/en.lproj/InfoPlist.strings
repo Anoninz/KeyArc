@@ -1,0 +1,3 @@
+"CFBundleDisplayName" = "KeyArc";
+"CFBundleName" = "KeyArc";
+"NSDocumentsFolderUsageDescription" = "KeyArc needs to read and save keyboard and mouse rules in iCloud Drive.";

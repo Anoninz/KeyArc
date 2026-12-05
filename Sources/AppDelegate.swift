@@ -82,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hasRequestedListener: Bool { (rules.hasRules && wantsRemapping) || wantsMouseScrollReversal || wantsMouseGestures }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppPreferences.migrateLegacyDefaults(into: preferences)
         let launchEvent = NSAppleEventManager.shared().currentAppleEvent
         let launchedAtLogin = launchEvent?.eventID == kAEOpenApplication
             && launchEvent?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
@@ -228,8 +229,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     .map { folder.appendingPathComponent($0) }.first { files.fileExists(atPath: $0.path) }
             }
         }
-        return (RulesLocation.url(savedPath: saved, legacyURL: legacyURL, home: home),
-                saved?.isEmpty != false && legacyURL == nil)
+        let selected = RulesLocation.url(savedPath: saved, legacyURL: legacyURL, home: home)
+        return (selected, saved?.isEmpty != false && selected == RulesLocation.defaultURL(in: home))
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -514,7 +515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "openUpdatePackage":
             showUpdateOffer()
         case "openRepository":
-            guard NSWorkspace.shared.open(URL(string: "https://github.com/Anoninz/KeyRemap")!) else {
+            guard NSWorkspace.shared.open(UpdatePackage.repository) else {
                 reply(nil, L("无法打开 GitHub 项目。"))
                 return
             }
@@ -679,8 +680,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         presentingUpdateOffer = true
         preferences.set(package.version, forKey: "lastOfferedUpdate")
         let alert = NSAlert()
-        alert.messageText = L("键位 \(package.version) 已下载")
-        alert.informativeText = L("打开安装包会退出当前「键位」。把窗口里的「键位」拖到 Applications，点「替换」，再打开新版。")
+        alert.messageText = L("键芒 \(package.version) 已下载")
+        alert.informativeText = L("打开安装包会退出当前「键芒」。把窗口里的「键芒」拖到 Applications，点「替换」，再打开新版。")
         alert.addButton(withTitle: L("打开安装包并退出"))
         alert.addButton(withTitle: L("稍后"))
         let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
@@ -948,7 +949,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         loginItem.title = L("登录时启动")
         settingsItem.title = L("设置…")
         quitItem.title = L("退出")
-        NSApp.mainMenu?.items.first?.title = L("键位")
+        NSApp.mainMenu?.items.first?.title = L("键芒")
         shortcutMenuItems.first?.title = settingsItem.title
         shortcutMenuItems.last?.title = quitItem.title
         updateItem.isHidden = updatePackage == nil

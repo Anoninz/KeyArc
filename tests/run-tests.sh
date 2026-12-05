@@ -2,13 +2,14 @@
 set -euo pipefail
 
 project="$(cd "$(dirname "$0")/.." && pwd)"
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/keyremap-tests.XXXXXXXX")"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/keyarc-tests.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 
 xcrun --sdk macosx swiftc -swift-version 5 \
     -target "$(uname -m)-apple-macos27.0" \
     -module-cache-path "$scratch/module-cache" \
     "$project/Sources/AppLocalization.swift" \
+    "$project/Sources/AppPreferences.swift" \
     "$project/Sources/ConfigurationFile.swift" \
     "$project/Sources/EventTap.swift" \
     "$project/Sources/GestureStore.swift" \
@@ -20,6 +21,7 @@ xcrun --sdk macosx swiftc -swift-version 5 \
     "$project/Sources/RuleStore.swift" \
     "$project/Sources/RunningApps.swift" \
     "$project/Sources/SystemNaturalScroll.swift" \
-    "$project/tests/KeyRemapTests.swift" -o "$scratch/KeyRemapTests"
+    "$project/Sources/UpdatePackage.swift" \
+    "$project/tests/KeyArcTests.swift" -o "$scratch/KeyArcTests"
 
-"$scratch/KeyRemapTests" "$project/Resources"
+"$scratch/KeyArcTests" "$project/Resources"

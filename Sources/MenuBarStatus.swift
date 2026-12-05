@@ -11,6 +11,6 @@ struct MenuBarStatus {
         if scrollActive { running.append(localize("滚轮反转")) }
         if gesturesActive { running.append(localize("鼠标手势")) }
         let summary = running.isEmpty ? localize("暂无功能运行") : running.joined(separator: " · ")
-        return "\(localize("键位")) · \(summary)"
+        return "\(localize("键芒")) · \(summary)"
     }
 }

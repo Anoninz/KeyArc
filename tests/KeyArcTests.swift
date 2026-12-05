@@ -46,7 +46,7 @@ private func runStoreOperation(
 }
 
 @main
-private struct KeyRemapTests {
+private struct KeyArcTests {
     static func main() {
         let resources = URL(fileURLWithPath: CommandLine.arguments[1])
         do {
@@ -60,6 +60,8 @@ private struct KeyRemapTests {
             print("PASS RunningApps filtering and recent-use ordering")
             try testLanguageAndRulesLocation()
             print("PASS language resolution and default rules location")
+            try testRenamingMigration()
+            print("PASS legacy preferences and KeyArc update identity")
             try testMenuBarStatus(resources: resources)
             print("PASS menu bar lighting and localized running-feature labels")
             try testRuleMetadata()
@@ -85,10 +87,10 @@ private struct KeyRemapTests {
         ]
         for (status, mouseActive, runningNames) in cases {
             try expect(status.mouseActive == mouseActive, "Either running mouse feature lights the mouse")
-            try expect(status.toolTip { english[$0] ?? $0 } == "KeyRemap · \(runningNames)",
+            try expect(status.toolTip { english[$0] ?? $0 } == "KeyArc · \(runningNames)",
                        "Only the running features are shown in the English tooltip")
         }
-        try expect(cases[3].0.toolTip { $0 } == "键位 · 鼠标手势", "The Chinese tooltip names the running mouse feature")
+        try expect(cases[3].0.toolTip { $0 } == "键芒 · 鼠标手势", "The Chinese tooltip names the running mouse feature")
     }
 
     private static func testLanguageAndRulesLocation() throws {
@@ -103,21 +105,27 @@ private struct KeyRemapTests {
         try expect(AppLanguage.en.resolved(preferred: ["zh-Hans"]) == .en, "Explicit English overrides the system")
         try expect(AppLanguage.zhHans.resolved(preferred: ["fr-FR"]) == .zhHans, "Explicit Chinese overrides the system")
 
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent("KeyRemapHome-\(UUID())")
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("KeyArcHome-\(UUID())")
         defer { try? FileManager.default.removeItem(at: home) }
         let path = RulesLocation.url(savedPath: nil, home: home)
-        try expect(path == home.appendingPathComponent(".configs/KeyRemap/rules.json"), "First launch uses ~/.configs/KeyRemap")
+        try expect(path == home.appendingPathComponent(".configs/KeyArc/rules.json"), "First launch uses ~/.configs/KeyArc")
         let existing = home.appendingPathComponent("Documents/dotfiles/keyremap/rules.json")
         try expect(RulesLocation.url(savedPath: existing.path, legacyURL: path, home: home) == existing,
                    "A saved path takes precedence over both migration and the default")
         try expect(RulesLocation.url(savedPath: nil, legacyURL: existing, home: home) == existing,
                    "An existing legacy rules file can still be migrated")
+        let previous = home.appendingPathComponent(".configs/KeyRemap/rules.json")
+        try FileManager.default.createDirectory(at: previous.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("[]\n".utf8).write(to: previous)
+        try expect(RulesLocation.url(savedPath: nil, home: home) == previous, "An upgrade reuses the previous default file in place")
+        try expect(!FileManager.default.fileExists(atPath: path.path), "Resolving the legacy path does not create a second file")
         let store = RuleStore(snapshot: RuleSnapshot(url: path, keyMap: KeyMap()))
         var ready = false
         store.onChange = { rules, _ in ready = rules.document != nil }
         store.start(creatingDefault: true)
         try waitFor("First launch creates an editable rules file") { ready }
         try expect(try String(contentsOf: path, encoding: .utf8) == RuleDocument.emptyText, "Default file is an empty JSON array")
+        try expect(RulesLocation.url(savedPath: nil, home: home) == path, "An existing KeyArc file takes precedence over the old default")
         let retained = #"[{"from":"a","to":"b"}]"# + "\n"
         try Data(retained.utf8).write(to: path, options: .atomic)
         store.start(creatingDefault: true)
@@ -125,6 +133,48 @@ private struct KeyRemapTests {
         store.reload { checked = true }
         try waitFor("Startup rechecks the existing default file") { checked }
         try expect(try String(contentsOf: path, encoding: .utf8) == retained, "Startup never replaces an existing default file")
+    }
+
+    private static func testRenamingMigration() throws {
+        let oldDomain = "KeyArcTests.old.\(UUID())"
+        let newDomain = "KeyArcTests.new.\(UUID())"
+        let old = UserDefaults(suiteName: oldDomain)!
+        let current = UserDefaults(suiteName: newDomain)!
+        defer {
+            old.removePersistentDomain(forName: oldDomain)
+            current.removePersistentDomain(forName: newDomain)
+        }
+        let rulesPath = "/test/iCloud/keyremap/rules.json"
+        old.setPersistentDomain([
+            "rulesFilePath": rulesPath, "remappingEnabled": true, "reverseMouseScroll": false,
+            "mouseGesturesEnabled": true, "showGestureOverlay": true, "showInMenuBar": false,
+            "appLanguage": "zh-Hans", "editorPage": "mouse", "hasOpenedEditor": true, "didMigrateRulesPath": true,
+            "downloadedUpdate": ["version": "0.3.0"],
+        ], forName: oldDomain)
+        current.set(false, forKey: "showGestureOverlay")
+        AppPreferences.migrateLegacyDefaults(into: current, from: oldDomain)
+        try expect(current.string(forKey: "rulesFilePath") == rulesPath, "The saved folder path is copied verbatim")
+        try expect(current.bool(forKey: "remappingEnabled") && current.bool(forKey: "mouseGesturesEnabled"),
+                   "Enabled feature preferences are carried over")
+        try expect(current.object(forKey: "reverseMouseScroll") as? Bool == false
+                   && current.object(forKey: "showInMenuBar") as? Bool == false, "Explicit off values are carried over")
+        try expect(!current.bool(forKey: "showGestureOverlay"), "A setting already made in KeyArc takes precedence")
+        try expect(current.string(forKey: "appLanguage") == "zh-Hans" && current.string(forKey: "editorPage") == "mouse"
+                   && current.bool(forKey: "hasOpenedEditor") && current.bool(forKey: "didMigrateRulesPath"),
+                   "The language, last page, and previous migration are preserved")
+        try expect(current.object(forKey: "downloadedUpdate") == nil, "Downloaded state belongs to the old updater and cache")
+        current.removeObject(forKey: "rulesFilePath")
+        AppPreferences.migrateLegacyDefaults(into: current, from: oldDomain)
+        try expect(current.object(forKey: "rulesFilePath") == nil, "The old path is not recopied after the one-time migration")
+        let package = UpdatePackage(version: "0.3.1", digest: "")
+        #if arch(arm64)
+        let architecture = "arm64"
+        #else
+        let architecture = "x86_64"
+        #endif
+        try expect(package.url.lastPathComponent == "KeyArc-0.3.1-macOS27-\(architecture).dmg", "The updater matches the KeyArc DMG name")
+        try expect(UpdatePackage.releases.absoluteString == "https://github.com/Anoninz/KeyArc/releases/latest",
+                   "The updater and the About page use the renamed repository")
     }
 
     private static func testRuleMetadata() throws {
@@ -183,7 +233,7 @@ private struct KeyRemapTests {
                                            activationPolicy: .regular, isTerminated: false)
         let candidates = [
             app10, game, duplicate, editor, app2,
-            .init(bundleID: "COM.KEYREMAP", localizedName: "KeyRemap", activationPolicy: .regular, isTerminated: false),
+            .init(bundleID: "LOCAL.KEYARC.KEYARC", localizedName: "KeyArc", activationPolicy: .regular, isTerminated: false),
             .init(bundleID: "local.accessory", localizedName: "Accessory", activationPolicy: .accessory, isTerminated: false),
             .init(bundleID: "local.service", localizedName: "Service", activationPolicy: .prohibited, isTerminated: false),
             .init(bundleID: "local.exited", localizedName: "Exited", activationPolicy: .regular, isTerminated: true),
@@ -195,12 +245,12 @@ private struct KeyRemapTests {
         running.recordActivation(of: game)
         running.recordActivation(of: editor)
         running.recordActivation(of: duplicate)
-        let entries = running.entries(from: candidates, excluding: "com.keyremap")
+        let entries = running.entries(from: candidates, excluding: "local.keyarc.KeyArc")
         try expect(entries.map(\.bundleID) == ["com.steam.example", "local.editor", "local.app2", "local.app10", "zz.unnamed"],
                    "Eligible apps are deduplicated and ordered by activation before natural name order")
         try expect(entries.last?.name == "zz.unnamed", "An app without a localized name uses its bundle ID")
         let withoutGame = candidates.filter { $0.bundleID?.lowercased() != "com.steam.example" }
-        try expect(running.entries(from: withoutGame, excluding: "com.keyremap").first?.bundleID == "local.editor",
+        try expect(running.entries(from: withoutGame, excluding: "local.keyarc.KeyArc").first?.bundleID == "local.editor",
                    "A recently activated app that is no longer running is omitted")
     }
 
@@ -364,7 +414,7 @@ private struct KeyRemapTests {
     }
 
     private static func testStores(resources: URL) throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("KeyRemapTests-\(UUID())", isDirectory: true)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("KeyArcTests-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
         let rulesURL = folder.appendingPathComponent("rules.json")

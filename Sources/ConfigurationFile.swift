@@ -130,7 +130,7 @@ enum ConfigurationFile {
         }
 
         // Publish a complete file atomically without replacing one just created by another writer.
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".keyremap-\(UUID().uuidString).tmp")
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".keyarc-\(UUID().uuidString).tmp")
         defer { try? FileManager.default.removeItem(at: temporary) }
         try data.write(to: temporary, options: .withoutOverwriting)
         if renamex_np(temporary.path, url.path, UInt32(RENAME_EXCL)) != 0 {

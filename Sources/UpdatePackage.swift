@@ -14,7 +14,7 @@ struct UpdatePackage {
     let version: String
     let digest: String
 
-    private static let repository = URL(string: "https://github.com/Anoninz/KeyRemap")!
+    static let repository = URL(string: "https://github.com/Anoninz/KeyArc")!
     static let releases = repository.appendingPathComponent("releases/latest")
 
     private static func assetName(for version: String) -> String {
@@ -23,12 +23,12 @@ struct UpdatePackage {
         #else
         let architecture = "x86_64"
         #endif
-        return "KeyRemap-\(version)-macOS27-\(architecture).dmg"
+        return "KeyArc-\(version)-macOS27-\(architecture).dmg"
     }
 
     var url: URL {
         URL.cachesDirectory
-            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "local.keyremap.KeyRemap", isDirectory: true)
+            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "local.keyarc.KeyArc", isDirectory: true)
             .appendingPathComponent("Updates", isDirectory: true)
             .appendingPathComponent(Self.assetName(for: version))
     }
@@ -46,10 +46,10 @@ struct UpdatePackage {
     }
 
     static func downloadNewer(than current: String) async throws -> UpdatePackage? {
-        let endpoint = URL(string: "https://api.github.com/repos/Anoninz/KeyRemap/releases/latest")!
+        let endpoint = URL(string: "https://api.github.com/repos/Anoninz/KeyArc/releases/latest")!
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("KeyRemap/\(current)", forHTTPHeaderField: "User-Agent")
+        request.setValue("KeyArc/\(current)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
 

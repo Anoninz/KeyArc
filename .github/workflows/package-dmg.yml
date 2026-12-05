@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: keyremap-release-${{ github.event_name }}
+  group: keyarc-release-${{ github.event_name }}
   cancel-in-progress: false
 
 jobs:
@@ -83,7 +83,7 @@ jobs:
             exit 1
           fi
 
-          signing_dir="$(mktemp -d "$RUNNER_TEMP/keyremap-signing.XXXXXXXX")"
+          signing_dir="$(mktemp -d "$RUNNER_TEMP/keyarc-signing.XXXXXXXX")"
           keychain="$signing_dir/signing.keychain-db"
           certificate="$signing_dir/signer.cer"
           mountpoint="$signing_dir/image"
@@ -123,9 +123,9 @@ jobs:
           mkdir "$mountpoint"
           /usr/bin/hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$image"
           mounted=true
-          app="$mountpoint/KeyRemap.app"
+          app="$mountpoint/KeyArc.app"
           /usr/bin/codesign --verify --strict "$app"
-          expected="identifier \"local.keyremap.KeyRemap\" and certificate leaf = H\"$SIGNER\""
+          expected="identifier \"local.keyarc.KeyArc\" and certificate leaf = H\"$SIGNER\""
           requirement="$(/usr/bin/codesign -d -r- "$app" 2>&1 | sed -n 's/^designated => //p')"
           if [[ "$requirement" != "$expected" ]]; then
             printf '%s\n' 'The packaged app did not keep the expected signing requirement.' >&2
@@ -135,7 +135,7 @@ jobs:
       - name: Upload verified package
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: KeyRemap-${{ needs.version.outputs.release }}
+          name: KeyArc-${{ needs.version.outputs.release }}
           path: ${{ steps.package.outputs.path }}
           if-no-files-found: error
 
@@ -148,7 +148,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
-          name: KeyRemap-${{ needs.version.outputs.release }}
+          name: KeyArc-${{ needs.version.outputs.release }}
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -161,6 +161,6 @@ jobs:
             printf '%s\n' 'The latest release changed during packaging. Re-run the workflow to compare versions again.' >&2
             exit 1
           fi
-          gh release create "v$RELEASE_VERSION" "KeyRemap-$RELEASE_VERSION-macOS27-arm64.dmg" \
+          gh release create "v$RELEASE_VERSION" "KeyArc-$RELEASE_VERSION-macOS27-arm64.dmg" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "键位 $RELEASE_VERSION" --generate-notes --latest
+            --title "键芒 KeyArc $RELEASE_VERSION" --generate-notes --latest

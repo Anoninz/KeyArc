@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
-<title>键位</title>
+<title>键芒</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -491,7 +491,7 @@
     </div>
     <div class="table rule-table" id="keyboard-table" hidden>
       <table aria-label="改键规则">
-        <thead><tr><th scope="col">按下键位</th><th scope="col">触发按键</th><th scope="col">动作说明</th><th scope="col">操作</th></tr></thead>
+        <thead><tr><th scope="col">按下的键</th><th scope="col">触发按键</th><th scope="col">动作说明</th><th scope="col">操作</th></tr></thead>
         <tbody id="rules"></tbody>
         <tfoot><tr><td colspan="4"><button id="add" class="edit" type="button">+ 新增规则</button></td></tr></tfoot>
       </table>
@@ -503,7 +503,7 @@
           <li>打开「系统设置 → 键盘 → 键盘快捷键」，在侧栏选「修饰键」。</li>
           <li>选中要设置的键盘，将「大写锁定键」（Caps Lock）设为 Control，然后点「完成」。每台 Mac 分别设置。</li>
         </ol>
-        <p class="hint">在 App 内直接接管 Caps Lock 通常需要额外的「输入监控」权限，或引入更底层的监听或驱动。键位采用轻量单进程和最小权限设计，建议用 macOS 内建的修饰键映射。系统会直接处理，无额外延迟，也更稳定。</p>
+        <p class="hint">在 App 内直接接管 Caps Lock 通常需要额外的「输入监控」权限，或引入更底层的监听或驱动。键芒采用轻量单进程和最小权限设计，建议用 macOS 内建的修饰键映射。系统会直接处理，无额外延迟，也更稳定。</p>
       </details>
       <button id="open-keyboard-settings" type="button">打开键盘设置…</button>
     </footer>
@@ -616,7 +616,7 @@
           <li id="permission-replace"></li>
           <li id="permission-add">点 + 添加下面这个版本并打开开关。</li>
           <li>如果 macOS 要求退出，请重新打开该 App。</li>
-          <li>回到「键位」，点「重新检查」。</li>
+          <li>回到「键芒」，点「重新检查」。</li>
         </ol>
         <div id="current-version" class="hint"></div>
         <div id="current-app-path" class="path"></div>
@@ -640,7 +640,7 @@
         <div class="setting-row">
           <div class="setting-copy">
             <label id="menu-bar-label" class="field-title" for="show-in-menu-bar">显示在菜单栏</label>
-            <p id="menu-bar-hint" class="hint">隐藏后，从访达、聚焦或 Raycast 打开「键位」即可回到设置。</p>
+            <p id="menu-bar-hint" class="hint">隐藏后，从访达、聚焦或 Raycast 打开「键芒」即可回到设置。</p>
           </div>
           <label class="toggle">
             <input type="checkbox" id="show-in-menu-bar" role="switch" aria-labelledby="menu-bar-label" aria-describedby="menu-bar-hint">
@@ -650,7 +650,7 @@
         <div class="setting-row">
           <div class="setting-copy">
             <label id="login-label" class="field-title" for="launch-at-login">登录时打开</label>
-            <p id="login-hint" class="hint">登录这台 Mac 时在后台打开「键位」。</p>
+            <p id="login-hint" class="hint">登录这台 Mac 时在后台打开「键芒」。</p>
           </div>
           <label class="toggle">
             <input type="checkbox" id="launch-at-login" role="switch" aria-labelledby="login-label" aria-describedby="login-hint">
@@ -658,7 +658,7 @@
           </label>
         </div>
         <div id="login-approval" class="setting-approval controls" hidden>
-          <p role="status">请在 macOS 的登录项中允许「键位」。</p>
+          <p role="status">请在 macOS 的登录项中允许「键芒」。</p>
           <button id="open-login-settings" type="button">打开登录项</button>
         </div>
       </div>
@@ -702,7 +702,7 @@
     <section class="panel about-app" aria-labelledby="about-name">
       <img id="about-icon" width="56" height="56" alt="" hidden>
       <div>
-        <h2 id="about-name">键位</h2>
+        <h2 id="about-name">键芒</h2>
         <p class="hint">自定义键盘改键、鼠标滚轮方向和右键手势。</p>
         <p><span class="hint">作者</span> <strong>anoninz</strong></p>
         <button id="open-repository" class="edit" type="button">GitHub</button>
@@ -728,7 +728,7 @@
 
     <section class="panel" aria-labelledby="credits-title">
       <h2 id="credits-title">致谢</h2>
-      <p>感谢 Hammerspoon 2（MIT 许可）。本项目的键位映射、键盘改键及媒体键代码部分改编自 Hammerspoon 2。</p>
+      <p>感谢 Hammerspoon 2（MIT 许可）。本项目的按键映射、键盘改键及媒体键代码部分改编自 Hammerspoon 2。</p>
       <p class="hint">版权所有 © 2026 Chris Jones 及其他作者。</p>
       <details id="about-license">
         <summary>查看完整第三方许可</summary>
@@ -854,7 +854,7 @@
   const $ = (selector) => document.querySelector(selector);
   let editorLanguage = "zh-Hans";
   function t(source, ...values) {
-    const message = editorLanguage === "en" ? window.keyRemapEnglish?.[source] ?? source : source;
+    const message = editorLanguage === "en" ? window.keyArcEnglish?.[source] ?? source : source;
     return message.replace(/\{(\d+)\}/g, (token, index) => values[index] ?? token);
   }
 
@@ -881,7 +881,7 @@
     if (editorLanguage === language) return false;
     editorLanguage = language;
     document.documentElement.lang = language;
-    document.title = t("键位");
+    document.title = t("键芒");
     for (const apply of staticCopy) apply();
     return true;
   }
@@ -1142,7 +1142,7 @@
     const selections = new Map();
     function showKeys(value = selections.get(category.value) ?? "") {
       const keys = choices.get(category.value) ?? [];
-      key.replaceChildren(option("", t("选择键位")), ...keys.map((name) => option(name, keyLabel(name))));
+      key.replaceChildren(option("", t("选择按键")), ...keys.map((name) => option(name, keyLabel(name))));
       key.value = value;
       selections.set(category.value, key.value);
     }
@@ -2014,20 +2014,20 @@
     const permission = state.permission;
     $("#permission-title").textContent = t("输入权限");
     $("#permission-hint").textContent = permission.granted
-      ? (permission.listenerFailed ? t("键位已获得授权，部分监听尚未启动。") : t("键位已获得授权。"))
+      ? (permission.listenerFailed ? t("键芒已获得授权，部分监听尚未启动。") : t("键芒已获得授权。"))
       : permission.dragAuthorization
-        ? t("点「授权」，把引导小窗里的「键位」拖到辅助功能列表，再打开它的开关。")
-        : t("在「{0}」允许「键位」处理键盘和鼠标输入。", permission.pane);
+        ? t("点「授权」，把引导小窗里的「键芒」拖到辅助功能列表，再打开它的开关。")
+        : t("在「{0}」允许「键芒」处理键盘和鼠标输入。", permission.pane);
     $("#permission").hidden = false;
     $("#permission-action").hidden = permission.granted;
     $("#permission-action").disabled = busy;
     $("#permission-details").hidden = permission.granted;
-    $("#permission-replace").textContent = t("在「系统设置 → 隐私与安全性 → {0}」选中旧「键位」，点 − 移除。", permission.pane);
-    $("#permission-summary").textContent = permission.dragAuthorization ? t("拖不进去，或列表里已有键位？") : t("设置里的开关已打开？");
+    $("#permission-replace").textContent = t("在「系统设置 → 隐私与安全性 → {0}」选中旧版 App，点 − 移除。", permission.pane);
+    $("#permission-summary").textContent = permission.dragAuthorization ? t("拖不进去，或列表里已有键芒？") : t("设置里的开关已打开？");
     $("#permission-add").textContent = permission.dragAuthorization
-      ? t("把小窗里的「键位」拖进列表并打开开关。也可以点 + 添加下面这份 App。")
+      ? t("把小窗里的「键芒」拖进列表并打开开关。也可以点 + 添加下面这份 App。")
       : t("点 + 添加下面这个版本并打开开关。");
-    $("#current-version").textContent = t("键位 {0}", remapping.version);
+    $("#current-version").textContent = t("键芒 {0}", remapping.version);
     $("#current-app-path").textContent = permission.appPath;
     $("#check-permission").hidden = permission.granted && !permission.listenerFailed;
     $("#check-permission").disabled = busy;

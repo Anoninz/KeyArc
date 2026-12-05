@@ -19,7 +19,7 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
         configuration.websiteDataStore = .nonPersistent()
         if let strings = try? String(contentsOf: asset.deletingLastPathComponent().appendingPathComponent("en.json"), encoding: .utf8) {
             configuration.userContentController.addUserScript(WKUserScript(
-                source: "window.keyRemapEnglish = \(strings)", injectionTime: .atDocumentStart, forMainFrameOnly: true
+                source: "window.keyArcEnglish = \(strings)", injectionTime: .atDocumentStart, forMainFrameOnly: true
             ))
         }
         webView = WKWebView(frame: .zero, configuration: configuration)
@@ -29,7 +29,7 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
             backing: .buffered, defer: false
         )
         super.init(window: window)
-        window.title = "键位"
+        window.title = "键芒"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.contentMinSize = NSSize(width: 450, height: 390)
@@ -62,7 +62,7 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
     required init?(coder: NSCoder) { fatalError() }
 
     func updateState(_ state: [String: Any]) {
-        window?.title = L("键位")
+        window?.title = L("键芒")
         guard let data = try? JSONSerialization.data(withJSONObject: state) else { return }
         let json = String(decoding: data, as: UTF8.self)
         webView.evaluateJavaScript("window.showAppState?.(\(json))")
