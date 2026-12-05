@@ -78,7 +78,12 @@ struct Shortcut: Hashable {
 
     func matches(_ held: Set<String>, allowExtra: Bool) -> Bool {
         modifiers.allSatisfy { required in held.contains { Modifiers.matches($0, required) } }
-            && (allowExtra || Modifiers.remaining(held, after: modifiers).isEmpty)
+            && (allowExtra || extraModifiers(in: held).isEmpty)
+    }
+
+    func extraModifiers(in held: Set<String>) -> Set<String> {
+        // macOS can set Fn for function and navigation keys without Fn being held.
+        Modifiers.remaining(held, after: modifiers).subtracting(["fn"])
     }
 }
 
@@ -135,7 +140,7 @@ final class KeyboardRemapper {
         guard releaseKeys, !pressed.isEmpty else { return }
         let held = Modifiers.held(in: CGEventSource.flagsState(.combinedSessionState))
         for rule in pressed.values {
-            let extra = Modifiers.remaining(held, after: rule.from.modifiers)
+            let extra = rule.from.extraModifiers(in: held)
             let release: CGEvent?
             switch rule.to {
             case .key(let target):
@@ -154,6 +159,16 @@ final class KeyboardRemapper {
         }
     }
 
+    private func matchingRule(_ candidates: [KeyRule], held: Set<String>) -> KeyRule? {
+        if held.contains("fn"), let existingMatch = candidates.first(where: {
+            ($0.allowExtra || $0.from.modifiers.contains("fn")) && $0.from.matches(held, allowExtra: $0.allowExtra)
+        }) {
+            // Preserve the order of rules that matched before ignoring implicit Fn.
+            return existingMatch
+        }
+        return candidates.first { $0.from.matches(held, allowExtra: $0.allowExtra) }
+    }
+
     // Keep the original mapping until key-up, even if the rules or held modifiers change.
     func transform(_ event: CGEvent, type: CGEventType, recording: Bool = false) -> Result {
         guard !SyntheticEvent.contains(event), type == .keyDown || type == .keyUp else {
@@ -166,13 +181,13 @@ final class KeyboardRemapper {
         let held = Modifiers.held(in: event.flags)
         let isDown = type == .keyDown
         if isDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-            pressed[key] = candidates?.first { $0.from.matches(held, allowExtra: $0.allowExtra) }
+            pressed[key] = candidates.flatMap { matchingRule($0, held: held) }
         }
 
         guard let rule = isDown ? pressed[key] : pressed.removeValue(forKey: key) else {
             return .keyboard(event)
         }
-        let extra = Modifiers.remaining(held, after: rule.from.modifiers)
+        let extra = rule.from.extraModifiers(in: held)
         switch rule.to {
         case .key(let target):
             event.setIntegerValueField(.keyboardEventKeycode, value: Int64(target.key))

@@ -54,6 +54,8 @@ private struct KeyArcTests {
             print("PASS MouseGestureRecognizer")
             try testRemapper()
             print("PASS KeyboardRemapper")
+            try testFunctionKeyModifiers()
+            print("PASS implicit Fn matching and output flags")
             try testNaturalScroll()
             print("PASS SystemNaturalScroll")
             try testRunningApps()
@@ -345,6 +347,65 @@ private struct KeyArcTests {
         let layout = KeyMap(characters: [(a, "q"), (q, "a")])
         try expect(layout.namesByANSIPosition["a"] == "q" && layout.code(for: "q") == CGKeyCode(a),
                    "Recording uses the active layout's unmodified name for a physical key")
+    }
+
+    private static func testFunctionKeyModifiers() throws {
+        let map = KeyMap()
+        let f11 = try Shortcut("f11", keyMap: map)
+        let fnF11 = try Shortcut("fn+f11", keyMap: map)
+        let escape = try Shortcut("escape", keyMap: map)
+        let fnEscape = try Shortcut("fn+escape", keyMap: map)
+        let left = try Shortcut("left", keyMap: map)
+        let remapper = KeyboardRemapper()
+
+        func event(for shortcut: Shortcut, type: CGEventType = .keyDown, flags: CGEventFlags = []) -> CGEvent {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: shortcut.key, keyDown: type == .keyDown)!
+            event.flags = flags
+            return event
+        }
+
+        let document = try RuleDocument(text: #"[{"from":"f11","media":"SOUND_DOWN","allowExtraModifiers":false}]"#, keyMap: map)
+        remapper.rules = document.compiled
+        for type in [CGEventType.keyDown, .keyUp] {
+            let input = event(for: f11, type: type, flags: .maskSecondaryFn)
+            guard case .media(let output) = remapper.transform(input, type: type) else {
+                throw TestFailure(message: "F11 with the system Fn flag must produce a volume event on both press and release")
+            }
+            try expect(!output.flags.contains(.maskSecondaryFn), "The media event must not inherit implicit Fn")
+        }
+        for modifier in [CGEventFlags.maskCommand, .maskShift] {
+            let input = event(for: f11, flags: [.maskSecondaryFn, modifier])
+            guard case .keyboard(let output) = remapper.transform(input, type: .keyDown) else {
+                throw TestFailure(message: "F11 with a real extra modifier must not trigger a strict media rule")
+            }
+            try expect(output === input && keyCode(output) == f11.key && output.flags.contains(modifier),
+                       "Rejected shortcuts preserve the original key and modifiers")
+        }
+
+        let explicitFn = KeyRule(from: fnF11, to: .key(escape), allowExtra: false)
+        remapper.rules[f11.key] = [explicitFn]
+        let noFn = event(for: f11)
+        _ = remapper.transform(noFn, type: .keyDown)
+        try expect(keyCode(noFn) == f11.key, "An explicit Fn shortcut does not match without Fn")
+        remapper.rules[f11.key] = document.compiled[f11.key].map { $0 + [explicitFn] }
+        let withFn = event(for: f11, flags: .maskSecondaryFn)
+        _ = remapper.transform(withFn, type: .keyDown)
+        try expect(keyCode(withFn) == escape.key && !withFn.flags.contains(.maskSecondaryFn),
+                   "An explicit Fn shortcut still matches ahead of the implicit-Fn fallback and consumes Fn")
+
+        remapper.rules[left.key] = [KeyRule(from: left, to: .key(escape), allowExtra: true)]
+        let navigation = event(for: left, flags: [.maskSecondaryFn, .maskShift])
+        _ = remapper.transform(navigation, type: .keyDown)
+        try expect(keyCode(navigation) == escape.key && navigation.flags == .maskShift,
+                   "An ordinary target receives only the real extra modifier from a navigation key")
+
+        remapper.rules[f11.key] = [KeyRule(from: f11, to: .key(fnEscape), allowExtra: false)]
+        for type in [CGEventType.keyDown, .keyUp] {
+            let input = event(for: f11, type: type, flags: .maskSecondaryFn)
+            _ = remapper.transform(input, type: type)
+            try expect(keyCode(input) == escape.key && input.flags.contains(.maskSecondaryFn),
+                       "A keyboard target can explicitly add Fn to both press and release")
+        }
     }
 
     private static func keyCode(_ event: CGEvent) -> CGKeyCode {

@@ -923,6 +923,7 @@
   let model;
   let appState;
   let index;
+  let allowExtraTouched = false;
   let editingRevision;
   let editingPath;
   let writingRule = false;
@@ -947,7 +948,7 @@
     return new Option(label, value);
   }
 
-  function modifierChip(label, name, values, symbol, modifiers) {
+  function modifierChip(label, name, values, symbol, modifiers, onChange) {
     const group = document.createElement("span");
     group.className = "modifier-chip";
     const toggle = document.createElement("button");
@@ -969,10 +970,14 @@
       toggle.setAttribute("aria-pressed", String(Boolean(value)));
     }
 
-    toggle.onclick = () => set(side.value ? "" : values[0]);
+    toggle.onclick = () => {
+      set(side.value ? "" : values[0]);
+      onChange?.();
+    };
     side.onchange = () => {
       set(side.value);
       if (!side.value) toggle.focus();
+      onChange?.();
     };
     set(values.filter((value) => modifiers.includes(value)).join("+"));
     group.append(toggle, side);
@@ -1106,7 +1111,7 @@
     return row;
   }
 
-  function keyPicker(container, shortcut, label) {
+  function keyPicker(container, shortcut, label, onChange) {
     const parts = shortcut ? shortcut.split("+") : [];
     const selected = parts.pop();
     const modifiers = parts.map((part) => modifierAliases[part] ?? part);
@@ -1146,8 +1151,14 @@
       key.value = value;
       selections.set(category.value, key.value);
     }
-    category.onchange = () => showKeys();
-    key.onchange = () => selections.set(category.value, key.value);
+    category.onchange = () => {
+      showKeys();
+      onChange?.();
+    };
+    key.onchange = () => {
+      selections.set(category.value, key.value);
+      onChange?.();
+    };
     showKeys(selected);
 
     const keySelectors = document.createElement("div");
@@ -1164,7 +1175,7 @@
       extraHint.hidden = !extras.length;
     }
     const pickers = modifierSets.map(([name, values, symbol]) => {
-      const picker = modifierChip(label, name, values, symbol, modifiers);
+      const picker = modifierChip(label, name, values, symbol, modifiers, onChange);
       modifierGrid.append(picker.group);
       return picker;
     });
@@ -1174,10 +1185,13 @@
       pickers.forEach((picker, group) => picker.set(modifierSets[group][1].filter((value) => held.includes(value)).join("+")));
       extras = held.filter((value) => value === "fn" || value === "capslock");
       showExtras();
+      onChange?.();
     });
     showExtras();
     container.replaceChildren(recorder, keySelectors, modifierGrid, extraHint);
-    return { key, value: () => [...pickers.map((picker) => picker.value()).filter(Boolean), ...extras, key.value].join("+") };
+    const selectedModifiers = () => [...pickers.map((picker) => picker.value()).filter(Boolean), ...extras];
+    return { key, hasModifiers: () => selectedModifiers().length > 0,
+      value: () => [...selectedModifiers(), key.value].join("+") };
   }
 
   function shortcutLabel(shortcut) {
@@ -1324,6 +1338,7 @@
 
   function editRule(position) {
     index = position;
+    allowExtraTouched = false;
     editingRevision = model.revision;
     editingPath = model.path;
     const rule = model.rules[position] ?? {};
@@ -1333,7 +1348,11 @@
     $("#delete-description").textContent = position === null ? ""
       : t("「{0}」将被删除。共用这份规则文件的 Mac 也会同步删除。", shortcutLabel(rule.from).join(" + "));
     showDeleteConfirmation(false);
-    sourcePicker = keyPicker($("#from"), rule.from, t("原按键"));
+    sourcePicker = keyPicker($("#from"), rule.from, t("原按键"), () => {
+      if (index === null && !allowExtraTouched) {
+        $("#allow-extra").checked = Boolean(sourcePicker.key.value) && !sourcePicker.hasModifiers();
+      }
+    });
     sourcePicker.key.required = true;
     targetPicker = outputPicker("", rule);
     $("#allow-extra").checked = rule.allowExtraModifiers ?? Boolean(rule.from && !rule.from.includes("+"));
@@ -1345,6 +1364,7 @@
 
   dialog.addEventListener("close", () => stopShortcutRecording?.());
   gestureDialog.addEventListener("close", () => stopShortcutRecording?.());
+  $("#allow-extra").onchange = () => { allowExtraTouched = true; };
   $("#add").onclick = () => editRule(null);
   $("#cancel").onclick = () => dialog.close();
   $("#delete-rule").onclick = () => {
