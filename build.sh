@@ -51,7 +51,7 @@ cp "$project/Info.plist" "$app/Contents/"
 /usr/bin/plutil -insert CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundleVersion -string "$build_number" "$app/Contents/Info.plist"
 cp "$project/Resources/rules-editor.html" "$project/Resources/example-rules.json" \
-   "$project/Resources/example-gestures.json" \
+   "$project/Resources/example-gestures.json" "$project/Resources/AppIcon.icns" \
    "$project/LICENSE" "$project/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/"
 
 xcrun --sdk macosx swiftc -swift-version 5 -O \

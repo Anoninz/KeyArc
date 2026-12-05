@@ -9,6 +9,8 @@
     <string>键位</string>
     <key>CFBundleExecutable</key>
     <string>KeyRemap</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>local.keyremap.KeyRemap</string>
     <key>CFBundleInfoDictionaryVersion</key>

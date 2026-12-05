@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <path id="squircle" d="M 298 100 L 726 100 C 804 100 842 134 866 158 C 890 182 924 220 924 298 L 924 726 C 924 804 890 842 866 866 C 842 890 804 924 726 924 L 298 924 C 220 924 182 890 158 866 C 134 842 100 804 100 726 L 100 298 C 100 220 134 182 158 158 C 182 134 220 100 298 100 Z"/>
+
+    <!-- Pure alabaster-white base -->
+    <linearGradient id="bgB" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#F6F8FB"/>
+      <stop offset="100%" stop-color="#E6ECF5"/>
+    </linearGradient>
+    <linearGradient id="rimB" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#B8C4D6"/>
+    </linearGradient>
+
+    <!-- Hero sculpted white Mac Keycap -->
+    <linearGradient id="heroSkirtB" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#EFF3F9"/>
+      <stop offset="100%" stop-color="#C8D3E3"/>
+    </linearGradient>
+    <linearGradient id="heroTopB" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EDF2F9"/>
+    </linearGradient>
+
+    <!-- Foreground sculpted mini white mouse -->
+    <linearGradient id="mouseSkirtB" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F1F5FB"/>
+      <stop offset="100%" stop-color="#C2CFE1"/>
+    </linearGradient>
+    <linearGradient id="mouseTopB" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E8EFF8"/>
+    </linearGradient>
+    <linearGradient id="rmbB" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#DBEAFE"/>
+      <stop offset="100%" stop-color="#93C5FD"/>
+    </linearGradient>
+
+    <!-- Bold L-shaped gesture trail sweeping across the keycap -->
+    <linearGradient id="gestureStrokeB" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+
+    <filter id="tileShadowB" x="-15%" y="-12%" width="130%" height="134%">
+      <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#0F172A" flood-opacity="0.16"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.08"/>
+    </filter>
+    <filter id="heroShadowB" x="-18%" y="-15%" width="136%" height="138%">
+      <feDropShadow dx="0" dy="22" stdDeviation="20" flood-color="#1E293B" flood-opacity="0.15"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#1E293B" flood-opacity="0.08"/>
+    </filter>
+    <filter id="mouseShadowB" x="-25%" y="-20%" width="150%" height="150%">
+      <feDropShadow dx="6" dy="16" stdDeviation="16" flood-color="#0F172A" flood-opacity="0.18"/>
+    </filter>
+    <filter id="trailGlowB" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#2563EB" flood-opacity="0.28"/>
+    </filter>
+    <clipPath id="mouseClipB">
+      <rect x="206" y="472" width="188" height="278" rx="94"/>
+    </clipPath>
+  </defs>
+
+  <!-- Main squircle -->
+  <g filter="url(#tileShadowB)">
+    <use href="#squircle" fill="url(#bgB)"/>
+    <use href="#squircle" fill="none" stroke="url(#rimB)" stroke-width="5"/>
+  </g>
+
+  <!-- HERO: Large Sculpted White Mac Keycap (Upper-right / Center-dominant) -->
+  <g filter="url(#heroShadowB)">
+    <rect x="304" y="218" width="504" height="504" rx="108" fill="url(#heroSkirtB)" stroke="#C4D0E0" stroke-width="3.5"/>
+    <rect x="344" y="246" width="424" height="420" rx="76" fill="url(#heroTopB)" stroke="#FFFFFF" stroke-width="3.5"/>
+    <rect x="350" y="252" width="412" height="408" rx="72" fill="none" stroke="#E2E8F0" stroke-width="2.5"/>
+
+    <!-- Subtle engraved Command legend in top-right corner of keycap (classic Apple keycap typography position) -->
+    <g fill="none" stroke="#94A3B8" stroke-width="9" stroke-linecap="round" stroke-linejoin="round" opacity="0.85">
+      <rect x="668" y="314" width="28" height="28" rx="2"/>
+      <path d="M 668 314 v -10 a 11 11 0 1 0 -11 11 h 10"/>
+      <path d="M 696 314 v -10 a 11 11 0 1 1 11 11 h -10"/>
+      <path d="M 668 342 v 10 a 11 11 0 1 1 -11 -11 h 10"/>
+      <path d="M 696 342 v 10 a 11 11 0 1 0 11 -11 h -10"/>
+    </g>
+
+    <!-- Tactile activation ring on the keycap face where gesture triggers -->
+    <circle cx="654" cy="526" r="56" fill="#DBEAFE" opacity="0.7"/>
+    <circle cx="654" cy="526" r="28" fill="#BFDBFE" opacity="0.85"/>
+
+    <!-- Bold L-shaped MacGesture swipe (↓ →) gliding across the keycap surface to trigger it! -->
+    <g filter="url(#trailGlowB)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 484 358 L 484 476 C 484 508 508 526 540 526 L 656 526" stroke="url(#gestureStrokeB)" stroke-width="34"/>
+      <path d="M 618 482 L 664 526 L 618 570" stroke="#1D4ED8" stroke-width="34"/>
+    </g>
+  </g>
+
+  <!-- FOREGROUND LOWER-LEFT: Sculpted White Mouse anchored on the keycap corner -->
+  <g filter="url(#mouseShadowB)">
+    <rect x="194" y="466" width="212" height="302" rx="106" fill="url(#mouseSkirtB)" stroke="#C2CFE0" stroke-width="3.5"/>
+    <rect x="206" y="472" width="188" height="278" rx="94" fill="url(#mouseTopB)" stroke="#FFFFFF" stroke-width="3"/>
+    <g clip-path="url(#mouseClipB)">
+      <!-- Highlighted Right-Click button -->
+      <rect x="300" y="472" width="94" height="130" fill="url(#rmbB)"/>
+      <path d="M 206 602 L 394 602" stroke="#CBD5E1" stroke-width="3"/>
+      <path d="M 300 472 L 300 602" stroke="#CBD5E1" stroke-width="3"/>
+    </g>
+    <rect x="206" y="472" width="188" height="278" rx="94" fill="none" stroke="#E2E8F0" stroke-width="2"/>
+    <!-- Scroll wheel -->
+    <rect x="288" y="512" width="24" height="54" rx="12" fill="#334155"/>
+    <rect x="294" y="520" width="12" height="12" rx="6" fill="#94A3B8" opacity="0.75"/>
+  </g>
+</svg>

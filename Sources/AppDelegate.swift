@@ -143,23 +143,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private static func makeMenuBarIcon() -> NSImage {
-        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+        // Matches Resources/MenuBarIcon.svg: hero keycap with ↓→ gesture + lower-left mouse.
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
             context.setStrokeColor(CGColor(gray: 0, alpha: 1))
-            context.setLineWidth(1.5)
+            context.setLineWidth(1.35)
             context.setLineCap(.round)
             context.setLineJoin(.round)
-            let keycap = CGRect(x: 1.75, y: 3, width: 14.5, height: 12)
-            context.addPath(CGPath(roundedRect: keycap, cornerWidth: 3.25, cornerHeight: 3.25, transform: nil))
+
+            // Hero keycap frame with clean knockout around the lower-left mouse.
+            context.move(to: CGPoint(x: 5.2, y: 5.7))
+            context.addLine(to: CGPoint(x: 5.2, y: 3.9))
+            context.addArc(tangent1End: CGPoint(x: 5.2, y: 1.85), tangent2End: CGPoint(x: 7.25, y: 1.85), radius: 2.05)
+            context.addLine(to: CGPoint(x: 14.35, y: 1.85))
+            context.addArc(tangent1End: CGPoint(x: 16.4, y: 1.85), tangent2End: CGPoint(x: 16.4, y: 3.9), radius: 2.05)
+            context.addLine(to: CGPoint(x: 16.4, y: 11.45))
+            context.addArc(tangent1End: CGPoint(x: 16.4, y: 13.5), tangent2End: CGPoint(x: 14.35, y: 13.5), radius: 2.05)
+            context.addLine(to: CGPoint(x: 9.55, y: 13.5))
             context.strokePath()
 
-            context.move(to: CGPoint(x: 5.25, y: 6.75))
-            context.addLine(to: CGPoint(x: 5.25, y: 8))
-            context.addQuadCurve(to: CGPoint(x: 7, y: 9.75), control: CGPoint(x: 5.25, y: 9.75))
-            context.addLine(to: CGPoint(x: 12.5, y: 9.75))
-            context.move(to: CGPoint(x: 10.25, y: 12))
-            context.addLine(to: CGPoint(x: 12.5, y: 9.75))
-            context.addLine(to: CGPoint(x: 10.25, y: 7.5))
+            // ↓→ gesture arrow inside the keycap.
+            context.move(to: CGPoint(x: 9.6, y: 4.8))
+            context.addLine(to: CGPoint(x: 9.6, y: 8.0))
+            context.addArc(tangent1End: CGPoint(x: 9.6, y: 9.4), tangent2End: CGPoint(x: 11.0, y: 9.4), radius: 1.4)
+            context.addLine(to: CGPoint(x: 13.8, y: 9.4))
+            context.move(to: CGPoint(x: 12.4, y: 7.9))
+            context.addLine(to: CGPoint(x: 14.0, y: 9.4))
+            context.addLine(to: CGPoint(x: 12.4, y: 10.9))
+            context.strokePath()
+
+            // Foreground mini mouse at lower-left.
+            let mouse = CGRect(x: 1.6, y: 7.8, width: 5.8, height: 8.4)
+            context.addPath(CGPath(roundedRect: mouse, cornerWidth: 2.9, cornerHeight: 2.9, transform: nil))
+            context.move(to: CGPoint(x: 4.5, y: 8.0))
+            context.addLine(to: CGPoint(x: 4.5, y: 10.8))
             context.strokePath()
             return true
         }
