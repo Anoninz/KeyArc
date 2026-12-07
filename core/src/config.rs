@@ -1,0 +1,268 @@
+//! Per-user configuration. The platform owns the path and serializes writers.
+
+use crate::{discovery::Endpoint, input, wire};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{self, Read, Write},
+    path::Path,
+};
+use uuid::Uuid;
+
+pub const DEFAULT_PORT: u16 = 47823;
+pub const EDGE_COOLDOWN_MS: u16 = 250;
+pub(crate) const MAX_JSON: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Controller,
+    Receiver,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Controller => "controller",
+            Self::Receiver => "receiver",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Modifier {
+    Control,
+    Option,
+    Command,
+    Shift,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hotkey {
+    pub mods: Vec<Modifier>,
+    pub hid: u16,
+}
+
+impl Hotkey {
+    fn validate(&self) -> io::Result<(BTreeSet<Modifier>, u16)> {
+        let modifiers: BTreeSet<_> = self.mods.iter().copied().collect();
+        if modifiers.is_empty()
+            || modifiers.len() != self.mods.len()
+            || (0xe0..=0xe7).contains(&self.hid)
+            || input::hid_to_windows(self.hid).is_none()
+        {
+            return Err(invalid("invalid hotkey"));
+        }
+        Ok((modifiers, self.hid))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hotkeys {
+    #[serde(rename = "return")]
+    pub emergency: Hotkey,
+    pub switch: BTreeMap<Uuid, Hotkey>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoverySettings {
+    pub mdns: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EdgeSettings {
+    pub enabled: bool,
+    pub side: Side,
+    pub resistance: bool,
+    pub dwell_ms: u16,
+    pub push_dp: u16,
+    pub corner_dp: u16,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Device {
+    pub alias: String,
+    pub manual_endpoints: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub enabled: bool,
+    pub device_name: String,
+    pub role: Role,
+    pub listen_port: u16,
+    pub discovery: DiscoverySettings,
+    pub devices: BTreeMap<Uuid, Device>,
+    pub hotkeys: Hotkeys,
+    pub edge: EdgeSettings,
+    pub preferred_receive_display_id: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            revision: 0,
+            enabled: false,
+            device_name: String::from("KeyArc"),
+            role: Role::Controller,
+            listen_port: DEFAULT_PORT,
+            discovery: DiscoverySettings { mdns: true },
+            devices: BTreeMap::new(),
+            hotkeys: Hotkeys {
+                emergency: Hotkey {
+                    mods: vec![Modifier::Control, Modifier::Option],
+                    hid: 0x45,
+                },
+                switch: BTreeMap::new(),
+            },
+            edge: EdgeSettings {
+                enabled: true,
+                side: Side::Right,
+                resistance: true,
+                dwell_ms: 120,
+                push_dp: 8,
+                corner_dp: 24,
+            },
+            preferred_receive_display_id: None,
+        }
+    }
+}
+
+impl Config {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.schema_version != 1
+            || !wire::valid_name(&self.device_name)
+            || self.listen_port == 0
+            || self.devices.len() > 32
+            || self.edge.dwell_ms > 1_000
+            || self.edge.push_dp > 256
+            || self.edge.corner_dp > 256
+            || self
+                .preferred_receive_display_id
+                .as_ref()
+                .is_some_and(|id| {
+                    id.is_empty() || id.len() > 256 || id.chars().any(char::is_control)
+                })
+        {
+            return Err(invalid("invalid configuration values"));
+        }
+        let mut aliases = BTreeSet::new();
+        for (id, device) in &self.devices {
+            let alias = device.alias.to_lowercase();
+            if id.is_nil()
+                || !wire::valid_name(&alias)
+                || alias.trim() != alias
+                || alias == "local"
+                || Uuid::parse_str(&alias).is_ok()
+                || !aliases.insert(alias)
+                || device.manual_endpoints.len() > 16
+            {
+                return Err(invalid(
+                    "invalid or duplicate device alias, id or endpoint count",
+                ));
+            }
+            for address in &device.manual_endpoints {
+                Endpoint::parse(address, self.listen_port)?;
+            }
+        }
+        let mut hotkeys = BTreeSet::from([self.hotkeys.emergency.validate()?]);
+        for (id, key) in &self.hotkeys.switch {
+            if !self.devices.contains_key(id) || !hotkeys.insert(key.validate()?) {
+                return Err(invalid("unknown device or conflicting hotkey"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn from_json(bytes: &[u8]) -> io::Result<Self> {
+        let config: Self = decode_json(bytes)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn load(path: &Path) -> io::Result<Self> {
+        Self::from_json(&read_limited(path)?)
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        self.validate()?;
+        write_json(path, self)
+    }
+}
+
+pub(crate) fn invalid(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+pub(crate) fn read_limited(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    // Open the file directly to avoid time-of-check races with atomic replacement.
+    File::open(path)?
+        .take(MAX_JSON as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_JSON {
+        return Err(invalid("document exceeds limit"));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    if bytes.len() > MAX_JSON {
+        return Err(invalid("document exceeds limit"));
+    }
+    serde_json::from_slice(bytes).map_err(invalid)
+}
+
+pub(crate) fn write_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(directory)?;
+    // NamedTempFile is exclusive and uses restrictive permissions on Unix.
+    let mut staging = tempfile::Builder::new()
+        .prefix(".keyarc-")
+        .tempfile_in(directory)?;
+    serde_json::to_writer_pretty(staging.as_file_mut(), data)?;
+    staging.write_all(b"\n")?;
+    staging.as_file().sync_all()?;
+    staging.persist(path).map_err(|err| err.error)?;
+    sync_directory(directory)
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> io::Result<()> {
+    Ok(())
+}

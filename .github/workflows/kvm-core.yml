@@ -1,0 +1,67 @@
+name: Validate KVM core
+
+on:
+  pull_request:
+    paths:
+      - 'Cargo.*'
+      - rust-toolchain.toml
+      - 'core/**'
+      - 'Sources/**'
+      - 'tests/**'
+      - build.sh
+      - scripts/macos-target.sh
+      - .github/workflows/kvm-core.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: xcode-27
+            target: aarch64-apple-darwin
+            library: libkeyarc_core.a
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            library: keyarc_core.lib
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Build static library and check licenses
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '27.0'
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --locked -p keyarc_core --release --target "$RUST_TARGET"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python core/license_notices.py > target/Rust-THIRD-PARTY-NOTICES.txt
+          else
+            python3 core/license_notices.py > target/Rust-THIRD-PARTY-NOTICES.txt
+          fi
+      - name: Validate macOS rule tests and Swift ABI
+        if: runner.os == 'macOS'
+        run: bash tests/run-tests.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: keyarc-core-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/${{ matrix.library }}
+            target/Rust-THIRD-PARTY-NOTICES.txt
+            core/include/keyarc_core.h
+          if-no-files-found: error

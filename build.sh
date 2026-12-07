@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
+project="$(cd "$(dirname "$0")" && pwd)"
+source "$project/scripts/macos-target.sh"
+
 signing_identity="-"
 if [[ $# -ne 0 ]]; then
     if [[ $# -ne 2 || "$1" != --signing-identity || -z "$2" ]]; then
@@ -34,13 +37,21 @@ if [[ "$signing_identity" != "-" ]]; then
     fi
 fi
 
-project="$(cd "$(dirname "$0")" && pwd)"
 read -r version build_number extra < "$project/VERSION"
 version_format='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 if [[ ! "$version" =~ $version_format || ! "$build_number" =~ ^[1-9][0-9]*$ || -n "$extra" ]]; then
     printf 'VERSION must contain a release version and build number, for example: 0.3.0 19\n' >&2
     exit 1
 fi
+if ! command -v cargo >/dev/null 2>&1; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+    printf 'Rust toolchain required (cargo was not found). Install Rust with rustup.\n' >&2
+    exit 1
+fi
+export CARGO_TARGET_DIR="$project/target"
+(cd "$project" && cargo build --locked -p keyarc_core --release --target "$rust_target")
 output="$project/build"
 mkdir -p "$output"
 stage="$(mktemp -d "$output/.stage.XXXXXXXX")"
@@ -54,11 +65,22 @@ cp "$project/Resources/rules-editor.html" "$project/Resources/en.json" "$project
    "$project/Resources/example-gestures.json" "$project/Resources/AppIcon.icns" \
    "$project/LICENSE" "$project/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/"
 cp -R "$project/Resources/en.lproj" "$project/Resources/zh-Hans.lproj" "$app/Contents/Resources/"
+python3 "$project/core/license_notices.py" > "$app/Contents/Resources/Rust-THIRD-PARTY-NOTICES.txt"
 
+# Keep the complete v1 C interface in the app before the platform router is wired.
+core_exports=()
+for name in abi_version create start stop try_push_input command poll platform_result destroy; do
+    core_exports+=(-Xlinker -u -Xlinker "_keyarc_core_$name")
+done
+# cargo rustc -- --print=native-static-libs reports iconv, System, c and m.
 xcrun --sdk macosx swiftc -swift-version 5 -O \
-    -target "$(uname -m)-apple-macos27.0" \
+    -target "$swift_target" \
     -module-cache-path "$stage/.module-cache" \
+    -import-objc-header "$project/core/include/keyarc_core.h" \
+    -L "$CARGO_TARGET_DIR/$rust_target/release" -lkeyarc_core -liconv -lc -lm \
+    -Xlinker -dead_strip "${core_exports[@]}" \
     "$project"/Sources/*.swift -o "$app/Contents/MacOS/KeyArc"
+/usr/bin/strip -x "$app/Contents/MacOS/KeyArc"
 /usr/bin/codesign --force --sign "$signing_identity" --timestamp=none "$app"
 /usr/bin/codesign --verify --strict "$app"
 

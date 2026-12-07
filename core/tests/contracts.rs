@@ -1,0 +1,525 @@
+use keyarc_core::{
+    config::{Config, DEFAULT_PORT, EDGE_COOLDOWN_MS},
+    discovery::{Candidate, Candidates, Endpoint},
+    ffi::*,
+    identity::{Fingerprint, Identity, Peer, TrustStore},
+    input::{
+        InputQueue, MacKeyboard, RELIABLE_LIMIT, ScanCode, WheelRemainder, hid_to_mac,
+        hid_to_windows, mac_to_hid, windows_to_hid,
+    },
+    wire::{self, Error, Frame, Hello, Input, KeyAction, Message, PairResult, Sequence},
+};
+use std::{
+    net::SocketAddr,
+    ptr, thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+#[test]
+fn golden_frame_and_bad_headers() {
+    let frame = Frame {
+        seq: 1,
+        epoch: 2,
+        message: Message::Input(Input::Move { dx: -8, dy: 120 }),
+    };
+    let golden = [
+        0, 0, 0, 24, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0xff, 0xff, 0xff, 0xf8, 0,
+        0, 0, 120,
+    ];
+    assert_eq!(frame.encode().unwrap(), golden);
+    assert_eq!(Frame::decode(&golden), Ok(frame));
+    for n in 0..golden.len() {
+        assert!(Frame::decode(&golden[..n]).is_err(), "prefix {n}");
+    }
+    for (index, value, error) in [
+        (0, 1, Error::Length),
+        (3, 15, Error::Length),
+        (4, 0xff, Error::MessageType),
+        (5, 1, Error::Reserved),
+        (7, 1, Error::Reserved),
+        (15, 0, Error::Sequence),
+        (19, 0, Error::Epoch),
+    ] {
+        let mut invalid = golden;
+        invalid[index] = value;
+        assert_eq!(Frame::decode(&invalid), Err(error));
+    }
+    let mut overlong = golden.to_vec();
+    overlong.push(0);
+    assert_eq!(Frame::decode(&overlong), Err(Error::Length));
+}
+
+fn hello() -> Hello {
+    Hello {
+        major: wire::MAJOR,
+        minor: 0,
+        device_id: Uuid::from_u128(0xf100_0000_0000_4000_8000_0000_0000_0001),
+        nonce: [1; 16],
+        caps: wire::REQUIRED | wire::CAN_CONTROL,
+        max_frame: 4096,
+        name: "桌面 Mac".into(),
+    }
+}
+
+#[test]
+fn all_wire_messages_round_trip() {
+    let id = Uuid::from_u128(0xf100_0000_0000_4000_8000_0000_0000_0001);
+    let messages = [
+        Message::Hello(hello()),
+        Message::PairRequest(id),
+        Message::PairResult {
+            id,
+            result: PairResult::Busy,
+        },
+        Message::ReadyState {
+            state: 1,
+            reason: 0,
+            screen_gen: 42,
+        },
+        Message::Ping(9),
+        Message::Pong(9),
+        Message::Suspend(2),
+        Message::EpochRequest(4),
+        Message::EpochGrant {
+            request_id: 4,
+            granted_epoch: 7,
+        },
+        Message::Enter {
+            edge: 0,
+            position: 400,
+            screen_gen: 3,
+        },
+        Message::EnterReady(0),
+        Message::Activate,
+        Message::ActiveAck,
+        Message::Leave(1),
+        Message::ReleaseAll(1),
+        Message::Released(0),
+        Message::EdgeReturn {
+            edge: 0,
+            position: 400,
+        },
+        Message::Input(Input::Key {
+            page: 7,
+            usage: 0xe0,
+            action: KeyAction::Repeat,
+        }),
+        Message::Input(Input::Button {
+            button: 5,
+            down: true,
+        }),
+        Message::Input(Input::Move {
+            dx: i32::MIN,
+            dy: i32::MAX,
+        }),
+        Message::Input(Input::Wheel { x: 20, y: -120 }),
+        Message::Error(4),
+    ];
+    for (i, message) in messages.into_iter().enumerate() {
+        let frame = Frame {
+            seq: i as u64 + 1,
+            epoch: u32::from(message.lease_scoped()),
+            message,
+        };
+        assert_eq!(Frame::decode(&frame.encode().unwrap()), Ok(frame));
+    }
+    let mut invalid = Frame {
+        seq: 1,
+        epoch: 1,
+        message: Message::EnterReady(0),
+    }
+    .encode()
+    .unwrap();
+    invalid[20] = 5;
+    assert_eq!(Frame::decode(&invalid), Err(Error::Value));
+}
+
+#[test]
+fn sequences_and_capabilities_are_negotiated() {
+    let mut seq = Sequence::default();
+    assert_eq!(seq.accept(2), Err(Error::Sequence));
+    seq.accept(1).unwrap();
+    assert_eq!(seq.accept(1), Err(Error::Sequence));
+    seq.accept(2).unwrap();
+    let frame = seq.next_frame(0, Message::Ping(1)).unwrap();
+    assert_eq!(Frame::decode(&frame).unwrap().seq, 3);
+    assert!(seq.next_frame(2, Message::Ping(1)).is_err());
+    assert_eq!(
+        Frame::decode(&seq.next_frame(0, Message::Ping(1)).unwrap())
+            .unwrap()
+            .seq,
+        4
+    );
+    let mut local = hello();
+    local.minor = 3;
+    local.caps |= wire::NON_DIALER_EPOCH | wire::CLIPBOARD_RESERVED | (1 << 47);
+    let mut other = hello();
+    other.minor = 2;
+    other.caps |= wire::NON_DIALER_EPOCH | wire::EDGE_REPORT | wire::CLIPBOARD_RESERVED | (1 << 47);
+    other.max_frame = 500;
+    let common = local.negotiate(&other).unwrap();
+    assert_eq!(common.minor, 2);
+    assert_eq!(common.shared, wire::REQUIRED | wire::NON_DIALER_EPOCH);
+    assert_eq!(common.max_frame, 500);
+    other.major = 2;
+    assert_eq!(local.negotiate(&other), Err(Error::Version));
+}
+
+#[test]
+fn physical_key_table_round_trips_and_distinguishes_extended_keys() {
+    for usage in (0x04..=0x31)
+        .chain(0x33..=0x45)
+        .chain(0x49..=0x64)
+        .chain(0xe0..=0xe7)
+    {
+        let mac =
+            hid_to_mac(usage, MacKeyboard::Iso).unwrap_or_else(|| panic!("mac usage {usage:#x}"));
+        let win = hid_to_windows(usage).unwrap_or_else(|| panic!("win usage {usage:#x}"));
+        assert_eq!(mac_to_hid(mac, MacKeyboard::Iso), Some(usage));
+        assert_eq!(windows_to_hid(win), Some(usage));
+    }
+    assert_eq!(mac_to_hid(0x0a, MacKeyboard::Ansi), None);
+    assert_eq!(mac_to_hid(0x0a, MacKeyboard::Iso), Some(0x64));
+    assert_eq!(
+        hid_to_windows(0x58),
+        Some(ScanCode {
+            make: 0x1c,
+            is_extended: true
+        })
+    );
+    assert_eq!(
+        hid_to_windows(0x28),
+        Some(ScanCode {
+            make: 0x1c,
+            is_extended: false
+        })
+    );
+    assert_eq!(
+        hid_to_windows(0xe4),
+        Some(ScanCode {
+            make: 0x1d,
+            is_extended: true
+        })
+    );
+    assert_eq!(
+        hid_to_windows(0xe0),
+        Some(ScanCode {
+            make: 0x1d,
+            is_extended: false
+        })
+    );
+    assert_eq!(hid_to_windows(0x48), None);
+    assert_eq!(hid_to_windows(0x46), None);
+}
+
+#[test]
+fn coalescing_keeps_relative_distance_and_click_order() {
+    let t = Instant::now();
+    let mut queue = InputQueue::default();
+    let down = Input::Button {
+        button: 1,
+        down: true,
+    };
+    let up = Input::Button {
+        button: 1,
+        down: false,
+    };
+    queue.push(t, Input::Move { dx: 2, dy: 3 }).unwrap();
+    queue.push(t, Input::Move { dx: 4, dy: -7 }).unwrap();
+    assert_eq!(queue.pop(t).unwrap(), None);
+    queue.push(t, down).unwrap();
+    queue.push(t, Input::Move { dx: -1, dy: 2 }).unwrap();
+    queue.push(t, up).unwrap();
+    assert_eq!(queue.pop(t).unwrap(), Some(Input::Move { dx: 6, dy: -4 }));
+    assert_eq!(queue.pop(t).unwrap(), Some(down));
+    assert_eq!(queue.pop(t).unwrap(), Some(Input::Move { dx: -1, dy: 2 }));
+    assert_eq!(queue.pop(t).unwrap(), Some(up));
+    queue.push(t, Input::Move { dx: 7, dy: 0 }).unwrap();
+    assert_eq!(queue.pop(t + Duration::from_millis(51)).unwrap(), None);
+    assert_eq!(queue.dropped_moves(), 1);
+    for _ in 0..RELIABLE_LIMIT {
+        queue.push(t, down).unwrap();
+    }
+    assert!(queue.push(t, up).is_err());
+    assert!(queue.pop(t + Duration::from_millis(101)).is_err());
+}
+
+#[test]
+fn scroll_fraction_is_signed_and_resets_at_epoch_boundaries() {
+    let mut residual = WheelRemainder::default();
+    assert_eq!(residual.from_lines(0.004, -0.004), (0, 0));
+    assert_eq!(residual.from_lines(0.008, -0.008), (1, -1));
+    residual.reset();
+    assert_eq!(residual.as_notches(60, -60), (0, 0));
+    assert_eq!(residual.as_notches(60, -60), (1, -1));
+}
+
+#[test]
+fn configuration_and_trust_are_validated_before_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("kvm.json");
+    let config = Config::default();
+    assert_eq!(config.listen_port, DEFAULT_PORT);
+    assert_eq!(
+        (
+            config.edge.dwell_ms,
+            config.edge.push_dp,
+            config.edge.corner_dp
+        ),
+        (120, 8, 24)
+    );
+    assert_eq!(std::hint::black_box(EDGE_COOLDOWN_MS), 250);
+    assert_eq!(config.hotkeys.emergency.hid, 69);
+    config.save(&config_path).unwrap();
+    assert_eq!(Config::load(&config_path).unwrap(), config);
+    let invalid = Config {
+        listen_port: 0,
+        ..config.clone()
+    };
+    assert!(invalid.save(&config_path).is_err());
+    assert_eq!(Config::load(&config_path).unwrap(), config);
+    std::fs::write(&config_path, br#"{"schemaVersion":99}"#).unwrap();
+    assert!(Config::load(&config_path).is_err());
+
+    let identity = Identity::generate().unwrap();
+    let rebuilt = Identity::from_der(
+        identity.certificate_der().to_vec(),
+        identity.pkcs8_der().to_vec(),
+    )
+    .unwrap();
+    assert_eq!(identity.id(), rebuilt.id());
+    assert_eq!(identity.fingerprint(), rebuilt.fingerprint());
+    assert_eq!(identity.fingerprint().short().len(), 12);
+    let trust = TrustStore::new(dir.path().join("trust.json"));
+    let peer = Peer::paired("Device".into(), identity.fingerprint(), false, true).unwrap();
+    trust.allow(identity.id(), peer.clone()).unwrap();
+    let different = Peer::paired("Device".into(), Fingerprint::of(b"wrong"), true, false).unwrap();
+    assert!(trust.allow(identity.id(), different).is_err());
+    assert_eq!(trust.load().unwrap()[&identity.id()], peer);
+    let bad = br#"{"schemaVersion":1,"peers":false}"#;
+    std::fs::write(trust.path(), bad).unwrap();
+    assert!(trust.load().is_err());
+    assert!(trust.allow(identity.id(), peer).is_err());
+    assert_eq!(std::fs::read(trust.path()).unwrap(), bad);
+    std::fs::remove_file(trust.path()).unwrap();
+    assert!(trust.load().unwrap().is_empty());
+}
+
+#[test]
+fn discovery_addresses_are_scoped_and_deduplicated() {
+    assert_eq!(
+        Endpoint::parse("127.0.0.1", DEFAULT_PORT)
+            .unwrap()
+            .to_string(),
+        "127.0.0.1:47823"
+    );
+    assert_eq!(
+        Endpoint::parse("MacBook.local:5000", DEFAULT_PORT)
+            .unwrap()
+            .to_string(),
+        "macbook.local:5000"
+    );
+    assert_eq!(
+        Endpoint::parse("[fe80::1%en0]:5000", DEFAULT_PORT)
+            .unwrap()
+            .to_string(),
+        "[fe80::1%en0]:5000"
+    );
+    assert_eq!(
+        Endpoint::parse("[fe80::1%7]:5000", DEFAULT_PORT)
+            .unwrap()
+            .to_string(),
+        "[fe80::1%7]:5000"
+    );
+    for invalid in [
+        "http://x.y",
+        "[::1",
+        "peer.local:0",
+        "peer..local",
+        "[fe80::1%]:1",
+    ] {
+        assert!(Endpoint::parse(invalid, DEFAULT_PORT).is_err(), "{invalid}");
+    }
+    let mut cache = Candidates::default();
+    let id = Uuid::from_u128(0xf100_0000_0000_4000_8000_0000_0000_0001);
+    let now = Instant::now();
+    let address: SocketAddr = "[fe80::1%3]:47823".parse().unwrap();
+    let second: SocketAddr = "[fe80::1%4]:47823".parse().unwrap();
+    let record = Candidate {
+        id,
+        name: "device".into(),
+        major: 1,
+        role: "receiver".into(),
+        addresses: vec![address],
+    };
+    cache.update("first".into(), record.clone(), now);
+    cache.update(
+        "second".into(),
+        Candidate {
+            addresses: vec![address, second],
+            ..record
+        },
+        now,
+    );
+    assert_eq!(cache.merged()[0].addresses, vec![address, second]);
+    cache.remove("first");
+    cache.remove("second");
+    assert!(cache.merged().is_empty());
+}
+
+#[test]
+fn ffi_layout_lifecycle_and_small_output_buffer() {
+    assert_eq!(
+        (
+            size_of::<KvmInput>(),
+            size_of::<KvmPlatformResult>(),
+            size_of::<KvmAction>()
+        ),
+        (24, 32, 48)
+    );
+    let mut handle = ptr::null_mut();
+    let mut record = KvmAction::default();
+    let mut required = 0;
+    let request = br#"{"cmd":"status"}"#;
+    // SAFETY: all pointers refer to valid, non-overlapping local storage. The
+    // handle is stopped before it is destroyed.
+    unsafe {
+        assert_eq!(keyarc_core_abi_version(), 1);
+        assert_eq!(keyarc_core_create(ptr::null(), 0, &mut handle), 0);
+        assert_eq!(keyarc_core_try_push_input(handle, &KvmInput::default()), 4);
+        assert_eq!(keyarc_core_start(handle), 0);
+        assert_eq!(keyarc_core_start(handle), 0);
+        assert_eq!(
+            keyarc_core_command(handle, 4, request.as_ptr(), request.len()),
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            let result = keyarc_core_poll(handle, &mut record, ptr::null_mut(), 0, &mut required);
+            if result != 1 {
+                break result;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(status, 5);
+        let mut bytes = vec![0u8; required];
+        assert_eq!(
+            keyarc_core_poll(
+                handle,
+                &mut record,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                &mut required
+            ),
+            0
+        );
+        assert_eq!((record.tag, record.request_id), (103, 4));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["mode"],
+            "local"
+        );
+        assert_eq!(keyarc_core_stop(handle), 0);
+        assert_eq!(keyarc_core_stop(handle), 0);
+        assert_eq!(keyarc_core_destroy(handle), 0);
+    }
+}
+
+#[test]
+fn ffi_hosted_options_use_real_config_and_trust_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config/fresh/kvm.json");
+    let trust_path = root.path().join("trust/fresh/trust.json");
+    let identity = Identity::generate().unwrap();
+    let peer = Identity::generate().unwrap();
+    let trust = TrustStore::new(trust_path.clone());
+    trust
+        .allow(
+            peer.id(),
+            Peer::paired("Other device".into(), peer.fingerprint(), false, true).unwrap(),
+        )
+        .unwrap();
+    assert!(!config_path.parent().unwrap().exists());
+
+    let mut config = Config::default();
+    config.discovery.mdns = false;
+    let options = serde_json::to_vec(&serde_json::json!({
+        "config": config,
+        "configPath": config_path,
+        "trustPath": trust_path,
+        "bindAddress": "127.0.0.1:0",
+        "certificateDer": identity.certificate_der(),
+        "privateKeyPkcs8": identity.pkcs8_der(),
+    }))
+    .unwrap();
+    let mut handle = ptr::null_mut();
+    // SAFETY: the options are live through create. Commands and polls use
+    // valid temporary buffers, and the handle is stopped before destruction.
+    unsafe {
+        assert_eq!(
+            keyarc_core_create(options.as_ptr(), options.len(), &mut handle),
+            0
+        );
+        assert_eq!(keyarc_core_start(handle), 0);
+        let request = |id, command: &[u8], expected_tag| {
+            let mut record = KvmAction::default();
+            let mut required = 0;
+            let mut buffer = [0; 4096];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            assert_eq!(
+                keyarc_core_command(handle, id, command.as_ptr(), command.len()),
+                0
+            );
+            loop {
+                let result = keyarc_core_poll(
+                    handle,
+                    &mut record,
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut required,
+                );
+                if result == 0 {
+                    break;
+                }
+                assert_eq!(result, 1);
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!((record.tag, record.request_id), (expected_tag, id));
+            serde_json::from_slice::<serde_json::Value>(&buffer[..required]).unwrap()
+        };
+
+        let devices = request(10, br#"{"cmd":"devices"}"#, 103);
+        assert_eq!(
+            devices["trusted"][peer.id().to_string()]["leafSha256"],
+            peer.fingerprint().to_string()
+        );
+        assert_eq!(request(11, br#"{"cmd":"enable"}"#, 102), "ok");
+        assert!(Config::load(&config_path).unwrap().enabled);
+        let forget =
+            serde_json::to_vec(&serde_json::json!({"cmd":"forget","peer":peer.id()})).unwrap();
+        assert_eq!(request(12, &forget, 102), "ok");
+        assert!(trust.load().unwrap().is_empty());
+        assert_eq!(keyarc_core_stop(handle), 0);
+        assert_eq!(keyarc_core_start(handle), 0);
+        assert_eq!(request(13, br#"{"cmd":"status"}"#, 103)["enabled"], true);
+        assert_eq!(keyarc_core_stop(handle), 0);
+        assert_eq!(keyarc_core_destroy(handle), 0);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["config", "config/fresh", "trust", "trust/fresh"] {
+            let mode = root
+                .path()
+                .join(suffix)
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{suffix}");
+        }
+    }
+}

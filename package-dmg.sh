@@ -2,9 +2,10 @@
 set -euo pipefail
 
 project="$(cd "$(dirname "$0")" && pwd)"
+source "$project/scripts/macos-target.sh"
 app="$("$project/build.sh" "$@")"
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
-output="$project/build/KeyArc-$version-macOS27-$(uname -m).dmg"
+output="$project/build/KeyArc-$version-macOS27-$macos_arch.dmg"
 if [[ -e "$output" ]]; then
     printf 'Disk image already exists at %s\n' "$output" >&2
     exit 1

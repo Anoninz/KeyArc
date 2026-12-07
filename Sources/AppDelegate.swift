@@ -43,8 +43,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var shortcutMenuItems: [NSMenuItem] = []
     private var excludedAppCache: [String: AppIdentity] = [:]
     private lazy var appIcon = Self.iconURL(NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath))
-    private lazy var notices = Bundle.main.url(forResource: "THIRD-PARTY-NOTICES", withExtension: "txt")
-        .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+    private lazy var notices = ["THIRD-PARTY-NOTICES", "Rust-THIRD-PARTY-NOTICES"]
+        .compactMap { name in
+            Bundle.main.url(forResource: name, withExtension: "txt")
+                .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        }
+        .joined(separator: "\n\n")
     private var editor: EditorWindow?
     private var runningApps = RunningApps()
     private var activationObserver: NSObjectProtocol?
