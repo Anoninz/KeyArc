@@ -1,4 +1,9 @@
-use crate::pipe::{Job, Principal, Server};
+use crate::{
+    editor::Editor,
+    login,
+    pipe::{Job, Principal, Server},
+    tray,
+};
 use keyarc_core::{
     config::{Config, Role},
     discovery::Endpoint,
@@ -52,6 +57,9 @@ const TICK: Duration = Duration::from_millis(5);
 static INTERACTIVE: AtomicBool = AtomicBool::new(true);
 static SESSION_AVAILABLE: AtomicBool = AtomicBool::new(true);
 static POWER_AVAILABLE: AtomicBool = AtomicBool::new(true);
+static TRAY_COMMAND: AtomicU32 = AtomicU32::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+const SHOW_TRAY_MENU: u32 = 300;
 static PAIR_REPLY: AtomicI32 = AtomicI32::new(0);
 static DISPLAY_EPOCH: AtomicU32 = AtomicU32::new(0);
 
@@ -605,7 +613,27 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message != 0 && message == TASKBAR_CREATED.load(Ordering::Acquire) {
+        tray::add(window);
+        return 0;
+    }
     match message {
+        tray::MESSAGE => {
+            if lparam as u32 == WM_RBUTTONUP {
+                TRAY_COMMAND.store(SHOW_TRAY_MENU, Ordering::Release);
+            }
+            if lparam as u32 == WM_LBUTTONDBLCLK {
+                TRAY_COMMAND.store(tray::SETTINGS, Ordering::Release);
+            }
+            0
+        }
+        WM_CLOSE => {
+            PAIR_REPLY.store(IDCANCEL, Ordering::Release);
+            unsafe {
+                ShowWindow(window, SW_HIDE);
+            }
+            0
+        }
         WM_WTSSESSION_CHANGE => {
             match wparam as u32 {
                 WTS_SESSION_LOCK
@@ -775,16 +803,20 @@ impl Window {
             {
                 return Err(io::Error::last_os_error());
             }
-            ShowWindow(window, SW_SHOWNOACTIVATE);
+            TASKBAR_CREATED.store(
+                RegisterWindowMessageW(windows_sys::w!("TaskbarCreated")),
+                Ordering::Release,
+            );
+            tray::add(window);
             Ok(guard)
         }
     }
 
-    fn pair_prompt(&self, prompt: PairPrompt) {
+    fn pair_prompt(&self, prompt: &PairPrompt) {
         PAIR_REPLY.store(0, Ordering::Release);
         let message = wide(&format!(
-            "Allow {} to pair?\r\nPeer fingerprint: {}\r\nThis PC: {}",
-            prompt.peer_name, prompt.peer_fingerprint, prompt.local_fingerprint
+            "Allow {} to pair?\r\nAddress: {}\r\nPeer fingerprint: {}\r\nThis PC: {}",
+            prompt.peer_name, prompt.address, prompt.peer_fingerprint, prompt.local_fingerprint
         ));
         unsafe {
             SetWindowTextW(self.label, message.as_ptr());
@@ -798,6 +830,7 @@ impl Window {
     fn close_prompt(&self) {
         PAIR_REPLY.store(0, Ordering::Release);
         unsafe {
+            ShowWindow(self.handle, SW_HIDE);
             ShowWindow(self.approve, SW_HIDE);
             ShowWindow(self.deny, SW_HIDE);
             SetWindowTextW(
@@ -827,6 +860,7 @@ impl Drop for Window {
             if !self.desktop_hook.is_null() {
                 UnhookWinEvent(self.desktop_hook);
             }
+            tray::remove(self.handle);
             WTSUnRegisterSessionNotification(self.handle);
             if IsWindow(self.handle) != 0 {
                 DestroyWindow(self.handle);
@@ -960,19 +994,7 @@ fn start_request(
                 }),
             );
         }
-        "doctor" => {
-            return response(
-                0,
-                json!({"checks": {
-                    "capture": "receiverOnly", "interactive": INTERACTIVE.load(Ordering::Acquire),
-                    "defaultDesktop": default_input_desktop(), "injectionReady": engine.snapshot().local_ready,
-                    "listener": engine.listening(), "discovery": !engine.snapshot().discovery_error,
-                    "tlsPins": if engine.snapshot().trust_error {"invalid"} else {"available"},
-                    "firewall": "unknown", "webView2": evergreen_version(),
-                    "loginItem": registry_text(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "KeyArc").is_some(),
-                }}),
-            );
-        }
+        "doctor" => return response(0, json!({"checks": diagnostic_checks(engine)})),
         "switch" if target != "local" => return response(7, json!({})),
         "switch" | "return" => Command::Return,
         "enable" => Command::SetEnabled(true),
@@ -1003,17 +1025,326 @@ fn start_request(
     None
 }
 
-pub fn run() -> io::Result<()> {
-    let principal = Principal::current()?;
-    let logon = logon_key()?;
-    let _instance = single_instance(&logon)?;
-    let control = Server::start(principal)?;
+struct SettingsUi {
+    editor: Option<Editor>,
+    page: String,
+    language: String,
+    serial: u64,
+    state_delivery: keyarc_windows::ui::StateDelivery,
+    pending: BTreeMap<u64, (keyarc_windows::ui::Request, Instant)>,
+    updates: crate::update_win::Updates,
+}
+
+impl SettingsUi {
+    fn new() -> Self {
+        Self {
+            editor: None,
+            page: "sharing".into(),
+            language: registry_text(HKEY_CURRENT_USER, r"Software\KeyArc", "Language")
+                .filter(|value| matches!(value.as_str(), "en" | "zh-Hans" | "system"))
+                .unwrap_or_else(|| "system".into()),
+            serial: 0,
+            state_delivery: keyarc_windows::ui::StateDelivery::default(),
+            pending: BTreeMap::new(),
+            updates: crate::update_win::Updates::default(),
+        }
+    }
+
+    fn open(&mut self, directory: &Path, window: HWND) {
+        if let Some(editor) = self.editor.as_ref().filter(|editor| editor.alive()) {
+            editor.focus();
+        } else {
+            match Editor::open(&directory.join("WebView2")) {
+                Ok(editor) => {
+                    self.editor = Some(editor);
+                    self.state_delivery = keyarc_windows::ui::StateDelivery::default();
+                }
+                Err(_) => show_runtime_help(window),
+            }
+        }
+    }
+
+    fn snapshot(&self, engine: &Engine) -> Value {
+        let core = engine.snapshot();
+        let config = engine.configuration();
+        let build = env!("KEYARC_BUILD");
+        let notices = concat!(
+            include_str!("../../THIRD-PARTY-NOTICES.txt"),
+            "\n",
+            include_str!(concat!(env!("OUT_DIR"), "/rust-notices.txt"))
+        );
+        json!({
+            "page": self.page,
+            "language": if self.language == "system" { system_language() } else { &self.language },
+            "languageSelection": self.language,
+            "capabilities": {"pages": ["sharing", "settings", "about"]},
+            "settings": {"launchAtLogin": login::status().1},
+            "updates": self.updates.status(),
+            "about": {"version": env!("KEYARC_VERSION"), "build": build, "notices": if self.page == "about" { notices } else { "" }},
+            "kvm": {
+                "configRevision": config.revision, "config": config, "localDevice": config.device_name,
+                "role": "receiver", "capabilities": ["pair", "receive", "return"],
+                "inputMode": core.input, "cursorOwner": "local",
+                "activeDeviceId": receiver_status(engine)["activeDeviceId"],
+                "phase": core.state, "reason": if INTERACTIVE.load(Ordering::Acquire) && default_input_desktop() { "" } else { "安全桌面或会话已暂停" },
+                "onlineDeviceId": core.peer_id,
+                "devices": {"trusted": engine.peers(), "discovered": engine.candidates()},
+                "pendingPair": engine.pending_pair(), "displays": [],
+                "topology": {"ready": core.local_ready, "generation": core.screen_generation},
+                "diagnostics": diagnostic_checks(engine),
+            }
+        })
+    }
+
+    fn state(&mut self, engine: &Engine) -> Value {
+        self.serial += 1;
+        let mut state = self.snapshot(engine);
+        state["serial"] = json!(self.serial);
+        state
+    }
+
+    fn post(&self, data: &Value) {
+        if let Some(editor) = &self.editor {
+            editor.post(data);
+        }
+    }
+
+    fn send_state(&mut self, engine: &Engine) {
+        if let Some(editor) = self.editor.as_ref().filter(|editor| editor.visible()) {
+            let state = self.snapshot(engine);
+            self.state_delivery
+                .push(editor.navigation(), state, &mut self.serial, |message| {
+                    editor.post(message)
+                });
+        }
+    }
+
+    fn action(
+        &mut self,
+        request: &keyarc_windows::ui::Request,
+        engine: &mut Engine,
+        id: u64,
+        directory: &Path,
+        window: HWND,
+        now: Instant,
+    ) -> Result<bool, &'static str> {
+        let target = |key: &str| {
+            request
+                .args
+                .get(key)
+                .and_then(Value::as_str)
+                .ok_or("请求参数无效")
+        };
+        match request.action.as_str() {
+            "state" | "kvm.state" | "kvm.doctor" => {}
+            "navigate" => {
+                self.page = match target("page")? {
+                    value @ ("sharing" | "settings" | "about") => value,
+                    _ => return Err("当前版本不支持此操作"),
+                }
+                .into();
+            }
+            "setLanguage" => {
+                let selected = match target("language")? {
+                    value @ ("en" | "zh-Hans" | "system") => value,
+                    _ => return Err("请求参数无效"),
+                };
+                login::write_language(selected).map_err(|_| "无法保存设备共享设置")?;
+                self.language = selected.into();
+            }
+            "setLoginEnabled" => {
+                login::set(request.args["enabled"].as_bool().ok_or("请求参数无效")?)
+                    .map_err(|_| "无法设置登录时打开")?
+            }
+            "kvm.switch" if target("target")? != "local" => return Err("当前平台或权限不可用"),
+            "kvm.enable" | "kvm.disable" | "kvm.return" | "kvm.switch" | "kvm.pair" => {
+                let command = keyarc_windows::ipc::Request {
+                    v: 1,
+                    id: request.id.clone(),
+                    cmd: request.action[4..].to_owned(),
+                    args: keyarc_windows::ipc::Args {
+                        target: request
+                            .args
+                            .get("target")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                    },
+                };
+                command.validate().map_err(|_| "请求参数无效")?;
+                let config = engine.configuration().clone();
+                if let Some(value) = start_request(engine, &config, &command, id, now) {
+                    if value["ok"] != true {
+                        return Err("设备共享操作失败");
+                    }
+                } else {
+                    return Ok(true);
+                }
+            }
+            "kvm.allow" | "kvm.deny" => {
+                let id_arg = target("pairId")?.parse().map_err(|_| "请求参数无效")?;
+                if !engine
+                    .pending_pair()
+                    .is_some_and(|prompt| prompt.id == id_arg)
+                    || !INTERACTIVE.load(Ordering::Acquire)
+                    || !default_input_desktop()
+                {
+                    return Err("配对请求已结束");
+                }
+                engine.command(
+                    id,
+                    Command::Approve {
+                        id: id_arg,
+                        allow: request.action == "kvm.allow",
+                    },
+                    now,
+                );
+                return Ok(true);
+            }
+            "kvm.forget" => {
+                let target = target("target")?.parse().map_err(|_| "请求参数无效")?;
+                engine.command(id, Command::Forget(target), now);
+                return Ok(true);
+            }
+            "kvm.saveSettings" => {
+                let revision = request.args["revision"].as_u64().ok_or("请求参数无效")?;
+                let patch = serde_json::from_value(request.args["patch"].clone())
+                    .map_err(|_| "请求参数无效")?;
+                engine.command(id, Command::SaveSettings { revision, patch }, now);
+                return Ok(true);
+            }
+            "openRepository" => tray::open(
+                window,
+                std::ffi::OsStr::new("https://github.com/Anoninz/KeyArc"),
+            ),
+            "openLatestRelease" => tray::open(
+                window,
+                std::ffi::OsStr::new("https://github.com/Anoninz/KeyArc/releases/latest"),
+            ),
+            "checkForUpdates" => self.updates.check(directory),
+            "openUpdatePackage" => self.updates.install(window).map_err(|_| "无法准备更新")?,
+            _ => return Err("当前版本不支持此操作"),
+        }
+        Ok(false)
+    }
+
+    fn pump(
+        &mut self,
+        engine: &mut Engine,
+        sequence: &mut u64,
+        directory: &Path,
+        window: HWND,
+        now: Instant,
+    ) {
+        if self.editor.as_ref().is_some_and(Editor::failed) {
+            self.editor = None;
+            show_runtime_help(window);
+        }
+        if self.editor.as_ref().is_some_and(|editor| !editor.alive()) {
+            self.editor = None;
+        }
+        for _ in 0..16 {
+            let Some(request) = self.editor.as_ref().and_then(Editor::pop) else {
+                break;
+            };
+            if self.pending.len() >= 16 {
+                self.post(&request.reply(Err("设备忙碌，请稍后重试")));
+                continue;
+            }
+            *sequence = sequence.wrapping_add(1);
+            let id = *sequence;
+            match self.action(&request, engine, id, directory, window, now) {
+                Ok(true) => {
+                    let seconds = if request.action == "kvm.pair" { 64 } else { 4 };
+                    self.pending
+                        .insert(id, (request, now + Duration::from_secs(seconds)));
+                }
+                Ok(false) => {
+                    let state = self.state(engine);
+                    self.post(&request.reply(Ok(state)));
+                }
+                Err(error) => self.post(&request.reply(Err(error))),
+            }
+        }
+        let expired: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, (_, deadline))| now >= *deadline)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            if let Some((request, _)) = self.pending.remove(&id) {
+                engine.command(0, Command::Cancel(id), now);
+                self.post(&request.reply(Err("请求已超时")));
+            }
+        }
+    }
+
+    fn complete(&mut self, id: u64, result: keyarc_core::session::Outcome, engine: &Engine) {
+        if let Some((request, _)) = self.pending.remove(&id) {
+            use keyarc_core::session::Outcome::*;
+            let response = match result {
+                Ok => {
+                    let state = self.state(engine);
+                    request.reply(std::result::Result::Ok(state))
+                }
+                PinChanged => request.reply(Err(
+                    "设备指纹已变化。确认设备身份后，先忘记旧信任再重新配对。",
+                )),
+                Invalid => request.reply(Err("设置冲突或配对请求已结束")),
+                Unauthorized => request.reply(Err("设备未授权或配对被拒绝")),
+                Busy => request.reply(Err("设备离线、忙碌或设置已变化")),
+                TimedOut | Cancelled => request.reply(Err("请求已超时")),
+                _ => request.reply(Err("设备共享操作失败")),
+            };
+            self.post(&response);
+        }
+    }
+}
+
+fn system_language() -> &'static str {
+    if unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff == 4 {
+        "zh-Hans"
+    } else {
+        "en"
+    }
+}
+
+fn show_runtime_help(_: HWND) {
+    // The native help prompt must not block the connection and release loop.
+    let _ = thread::Builder::new().name("KeyArc WebView2 help".into()).spawn(|| {
+        let body = wide("Install the Microsoft Edge WebView2 Evergreen Runtime to open Settings. Sharing and pairing are still available.\r\n安装 Microsoft Edge WebView2 Evergreen Runtime 后即可打开设置。设备共享和配对仍可使用。");
+        if unsafe { MessageBoxW(ptr::null_mut(), body.as_ptr(), windows_sys::w!("KeyArc · WebView2"),
+                               MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2) } == IDOK {
+            tray::open(ptr::null_mut(), std::ffi::OsStr::new("https://developer.microsoft.com/microsoft-edge/webview2/"));
+        }
+    });
+}
+
+fn diagnostic_checks(engine: &Engine) -> Value {
+    json!({
+        "capture": "receiverOnly", "interactive": INTERACTIVE.load(Ordering::Acquire),
+        "defaultDesktop": default_input_desktop(), "injectionReady": engine.snapshot().local_ready,
+        "listener": engine.listening(), "discovery": !engine.snapshot().discovery_error,
+        "tlsPins": if engine.snapshot().trust_error {"invalid"} else {"available"},
+        "firewall": "unknown", "webView2": evergreen_version(), "loginItem": login::status().0,
+        "updateRecoveryError": crate::update_win::startup_recovery_error(),
+    })
+}
+
+pub fn run(updated: Option<&Path>) -> io::Result<()> {
     let directory = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .ok_or_else(|| io::Error::other("LOCALAPPDATA is unavailable"))?
         .join("KeyArc")
         .join("KVM");
     fs::create_dir_all(&directory)?;
+    if updated.is_none() && crate::update_win::recover_at_startup(&directory) {
+        return Ok(());
+    }
+    let principal = Principal::current()?;
+    let logon = logon_key()?;
+    let _instance = single_instance(&logon)?;
+    let control = Server::start(principal)?;
     let config_path = directory.join("kvm.json");
     let mut config = match Config::load(&config_path) {
         Ok(config) => config,
@@ -1047,6 +1378,9 @@ pub fn run() -> io::Result<()> {
         .name("KeyArc SendInput".into())
         .spawn(move || injector_thread(logon, preferred, edge_settings, work, results))?;
     let mut dialog = None;
+    let mut ui = SettingsUi::new();
+    let mut view_at = Instant::now();
+    let mut updated = updated;
     let mut serial = 0u64;
     let mut pending = BTreeMap::<u64, Job>::new();
     let mut recent = BTreeMap::<String, (Request, Value, Instant)>::new();
@@ -1057,6 +1391,34 @@ pub fn run() -> io::Result<()> {
         if shutdown.is_none() && !window.pump() {
             engine.shut_down(now);
             shutdown = Some(now + Duration::from_millis(750));
+        }
+        if shutdown.is_none() {
+            let action = TRAY_COMMAND.swap(0, Ordering::AcqRel);
+            match action {
+                SHOW_TRAY_MENU => tray::show_menu(
+                    engine.snapshot().enabled,
+                    matches!(
+                        engine.snapshot().input,
+                        keyarc_core::session::InputMode::Receiving { .. }
+                    ),
+                    &TRAY_COMMAND,
+                ),
+                tray::SETTINGS => ui.open(&directory, window.handle),
+                tray::TOGGLE => {
+                    engine.command(0, Command::SetEnabled(!engine.snapshot().enabled), now);
+                }
+                tray::RETURN => {
+                    engine.emergency_return(now);
+                }
+                tray::COPY => {
+                    tray::copy(window.handle, &diagnostic_checks(&engine).to_string());
+                }
+                tray::EXIT => unsafe {
+                    PostQuitMessage(0);
+                },
+                _ => {}
+            }
+            ui.pump(&mut engine, &mut serial, &directory, window.handle, now);
         }
         let current = INTERACTIVE.load(Ordering::Acquire);
         if shutdown.is_none() && current != interactive {
@@ -1074,7 +1436,12 @@ pub fn run() -> io::Result<()> {
         loop {
             match events.try_recv() {
                 Ok(InjectionEvent::Ready { ready, generation }) => {
-                    engine.platform_changed(ready, false, generation, now)
+                    engine.platform_changed(ready, false, generation, now);
+                    if let Some(folder) = updated.take()
+                        && let Err(error) = crate::update_win::healthy(folder)
+                    {
+                        crate::update_win::record_recovery_error(&error);
+                    }
                 }
                 Ok(InjectionEvent::EdgeReturn(ticket, edge, position)) => {
                     let state = engine.snapshot();
@@ -1138,6 +1505,7 @@ pub fn run() -> io::Result<()> {
                     continue;
                 }
                 serial = serial.wrapping_add(1);
+                let config = engine.configuration().clone();
                 if let Some(response) =
                     start_request(&mut engine, &config, &job.request, serial, now)
                 {
@@ -1159,13 +1527,23 @@ pub fn run() -> io::Result<()> {
                     if prompt.incoming && dialog.is_none() && shutdown.is_none() =>
                 {
                     dialog = Some(prompt.id);
-                    window.pair_prompt(prompt);
+                    if !ui
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.visible() && editor.ready())
+                    {
+                        window.pair_prompt(&prompt);
+                    } else {
+                        ui.page = "sharing".into();
+                        ui.send_state(&engine);
+                    }
                 }
                 Event::PairClosed(id) if dialog == Some(id) => {
                     dialog = None;
                     window.close_prompt();
                 }
                 Event::Complete { request, outcome } => {
+                    ui.complete(request, outcome, &engine);
                     if let Some(job) = pending.remove(&request) {
                         let data = if matches!(
                             job.request.cmd.as_str(),
@@ -1195,6 +1573,11 @@ pub fn run() -> io::Result<()> {
                 }
                 _ => {}
             }
+        }
+        if now >= view_at {
+            view_at = now + Duration::from_millis(250);
+            ui.updates.tick();
+            ui.send_state(&engine);
         }
         if let Some(deadline) = shutdown
             && (!engine.snapshot().release_pending || now >= deadline)

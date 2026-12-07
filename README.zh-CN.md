@@ -29,6 +29,23 @@
 
 之后，键芒每天检查新版并下载匹配的 DMG。可从更新提示、菜单栏或「设置 → 关于」打开安装包，把新版拖到 Applications，点「替换」后重新打开。「关于」也提供手动检查更新和发布页入口。
 
+## 设备共享
+
+在 Mac 的「设置 → 设备共享」启用共享。在 Windows 解压便携版 ZIP，运行 **KeyArc.exe**，从系统托盘打开设置。Mac 可从附近设备列表或输入游戏机 IP 和端口发起配对，对照双方短指纹后允许。默认端口为 47823。首版用于控制 Windows 桌面和启动器，进游戏后可切回 Windows 本地外设。
+
+可以从配置的屏幕边缘、设备快捷键或脚本切换。Mac 默认紧急拉回热键为 **Control + Option + F12**。Windows 设置使用系统 [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)，缺少运行时时仍可用托盘和原生配对提示。可按需启用普通用户权限的登录自启。
+
+```sh
+/Applications/KeyArc.app/Contents/MacOS/KeyArc kvm switch windows-pc --json
+/Applications/KeyArc.app/Contents/MacOS/KeyArc kvm return --json
+```
+
+```powershell
+.\KeyArc.exe --cli kvm status --json
+```
+
+双端 CLI 支持 status、devices、pair、enable、disable、return、switch 和 doctor。可把键鼠、显示器输入源和音频设备的切换写进同一个脚本。如果先切换显示器输入源，用 status 确认 topologyReady 为 true 后再执行 switch。屏幕重配期间，switch 返回退出码 7，脚本可等屏幕就绪后重试。
+
 ## 设计与权限
 
 键芒由单个 App 进程运行，按需使用 macOS 的输入授权，无需「输入监控」权限、常驻助手或驱动。要把 Caps Lock 改成 Control，请在「系统设置 → 键盘 → 键盘快捷键 → 修饰键」里为对应键盘设置。由于 App 接管 Caps Lock 可能需要额外监控或更底层的输入机制，让系统直接处理更符合最小权限原则。
@@ -50,3 +67,5 @@ bash package-dmg.sh --signing-identity 'KeyArc Local'
 GitHub Actions 的 `release-signing` 环境继续复用既有配置名 `KEYREMAP_SIGNING_P12`（Base64 编码的 PKCS#12）、`KEYREMAP_SIGNING_PASSWORD`（PKCS#12 密码）与 `KEYREMAP_SIGNING_SHA1`（证书指纹）。
 
 键芒按 MIT 许可发布。[项目许可](LICENSE)与[第三方许可](THIRD-PARTY-NOTICES.txt)中包含 Hammerspoon 2 致谢。
+
+Windows 正式版使用 x64 MSVC 和静态 WebView2 SDK Loader。发布流水线先打包并验证两平台，再统一发布。GitHub 仓库变量 `KEYARC_WINDOWS_UPDATE_PUBKEY` 保存 32 字节 Ed25519 公钥的十六进制文本，`release-update-signing` 环境密钥 `KEYARC_WINDOWS_UPDATE_SIGNING_KEY` 保存匹配私钥 PEM 的 Base64。私钥不入库。未配置公钥的开发构建无法验证正式更新。

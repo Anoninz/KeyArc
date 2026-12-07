@@ -72,6 +72,7 @@ final class KVMController {
     private var inactive = Set<String>()
     private var stopping = false
     private var nextStatus: UInt64 = 0
+    private var nextView: UInt64 = 0
     private var nextReadiness: UInt64 = 0
     private var retryRestore: UInt64 = 0
     private var snapshot: [String: Any] = [:]
@@ -85,6 +86,146 @@ final class KVMController {
     private var pending: [UInt64: Pending] = [:]
     private var replies: [String: (request: KVMIPC.Request, value: [String: Any], until: UInt64)] = [:]
     private let onEnabled: (Bool) -> Void
+
+    static let editorActions: Set<String> = [
+        "kvm.state", "kvm.enable", "kvm.disable", "kvm.pair", "kvm.allow", "kvm.deny",
+        "kvm.forget", "kvm.switch", "kvm.return", "kvm.saveSettings", "kvm.saveLayout", "kvm.doctor",
+    ]
+
+    var onViewState: ([String: Any]) -> Void = { _ in }
+    var showPairInEditor: () -> Bool = { false }
+    private var editorConfig: [String: Any] = [:]
+    private var editorPair: [String: Any]?
+    private var lastViewData: Data?
+    private var editorRequests: [UInt64: (String?) -> Void] = [:]
+    private var configRequests: [UInt64: (String?) -> Void] = [:]
+
+    func editorRequest(_ body: [String: Any], reply: @escaping (String?) -> Void) {
+        guard let action = body["action"] as? String, Self.editorActions.contains(action) else {
+            reply("无法识别此操作。")
+            return
+        }
+        let callback: (String?) -> Void = { error in DispatchQueue.main.async { reply(error) } }
+        queue.async { [self] in
+            guard handle != nil else {
+                callback(action == "kvm.state" || action == "kvm.doctor" ? nil : "设备共享不可用")
+                return
+            }
+            let command = String(action.dropFirst(4))
+            switch command {
+            case "state", "doctor":
+                publishKVM()
+                callback(nil)
+            case "enable", "disable", "pair", "switch", "return":
+                let target = (body["target"] as? String).map { ["target": $0] } ?? [:]
+                let request = KVMIPC.Request(v: 1, id: UUID().uuidString, cmd: command, args: target)
+                guard request.valid else { callback("请求参数无效"); return }
+                let connection = KVMIPC.Connection(deadline: KVMIPC.now() + (command == "pair" ? 65_000 : 2_000))
+                self.command(request, connection: connection) { response in
+                    self.publishKVM()
+                    callback(Self.editorError(response))
+                }
+            case "allow", "deny":
+                guard let rawID = body["pairId"] as? String, let id = UUID(uuidString: rawID),
+                      let current = editorPair?["id"] as? String, UUID(uuidString: current) == id,
+                      editorPair?["incoming"] as? Bool == true else {
+                    callback("配对请求已结束")
+                    return
+                }
+                submitEditor(["cmd": "approve", "id": id.uuidString, "allow": command == "allow"], callback)
+            case "forget":
+                guard let target = body["target"] as? String, let id = UUID(uuidString: target) else {
+                    callback("请求参数无效")
+                    return
+                }
+                submitEditor(["cmd": "forget", "peer": id.uuidString], callback)
+            case "saveSettings":
+                guard let revision = body["revision"] as? UInt64, let patch = body["patch"] as? [String: Any] else {
+                    callback("请求参数无效")
+                    return
+                }
+                invalidate()
+                revoke()
+                submitEditor(["cmd": "save_settings", "revision": revision, "patch": patch], callback)
+            default:
+                callback("当前版本不支持此操作")
+            }
+        }
+    }
+
+    private static func editorError(_ response: [String: Any]) -> String? {
+        let code = KVMIPC.exitCode(response)
+        if code == 0 { return nil }
+        let error = response["error"] as? [String: Any]
+        if error?["code"] as? String == "PIN_CHANGED" { return "设备指纹已变化。确认设备身份后，先忘记旧信任再重新配对。" }
+        return [2: "请求参数无效", 3: "设备共享不可用", 4: "设备未授权或配对被拒绝",
+                5: "设备离线、忙碌或设置已变化", 6: "请求已超时", 7: "当前平台或权限不可用"][code]
+            ?? "无法保存设备共享设置"
+    }
+
+    private func submitEditor(_ request: [String: Any], _ callback: @escaping (String?) -> Void) {
+        guard editorRequests.count < 16, let id = send(request) else { callback("设备共享不可用"); return }
+        editorRequests[id] = callback
+        queue.asyncAfter(deadline: .now() + .seconds(4)) { [weak self] in
+            self?.editorRequests.removeValue(forKey: id)?("请求已超时")
+        }
+    }
+
+    private func diagnostics() -> [String: Any] {
+        ["ipcAvailable": true, "kvmAvailable": handle != nil,
+         "eventTap": router.isRunning, "inputMonitoring": CGPreflightListenEventAccess(),
+         "accessibility": CGPreflightPostEventAccess(), "secureInput": IsSecureEventInputEnabled(),
+         "emergencyHotkey": emergencyCode.load(ordering: .acquiring) == 0,
+         "emergencyHotkeyOSStatus": emergencyCode.load(ordering: .acquiring),
+         "interactive": inactive.isEmpty, "listener": snapshot["listening"] ?? NSNull(),
+         "network": path.currentPath.status == .satisfied,
+         "nativeCaptureWindow": nativeFallback.map { $0 ? "always" : "disabled" } ?? "onFailure",
+         "tlsPins": snapshot["trustError"] as? Bool == true ? "invalid" : "available",
+         "cursorOwner": cursor.owner.rawValue, "warpFailed": cursor.warpFailed,
+         "discovery": snapshot["discoveryError"] as? Bool != true, "firewall": "unknown"]
+    }
+
+    private func publishKVM() {
+        var config = editorConfig
+        if !config.isEmpty { config["enabled"] = enabled }
+        let state: [String: Any] = [
+            "role": "controller", "capabilities": ["capture", "pair", "return"], "available": handle != nil,
+            "configRevision": config["revision"] ?? 0, "config": config, "localDevice": config["deviceName"] ?? "KeyArc",
+            "inputMode": status()["mode"] ?? "local", "cursorOwner": cursor.owner.rawValue,
+            "activeDeviceId": status()["activeDeviceId"] ?? NSNull(), "phase": snapshot["state"] ?? "offline",
+            "reason": lastError as Any? ?? NSNull(), "devices": devices, "onlineDeviceId": snapshot["peerId"] ?? NSNull(),
+            "pendingPair": editorPair as Any? ?? NSNull(), "diagnostics": diagnostics(),
+            "displays": topology.displays.map { ["id": $0.id, "rect": [$0.rect.minX, $0.rect.minY, $0.rect.width, $0.rect.height]] },
+            "topology": ["ready": topologyReady, "generation": displayGeneration.load(ordering: .acquiring)],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]), data != lastViewData else { return }
+        lastViewData = data
+        let notify = onViewState
+        DispatchQueue.main.async { notify(state) }
+    }
+
+    private func adoptConfig(_ value: [String: Any]) {
+        guard let config = value["config"] as? [String: Any] else { return }
+        editorPair = value["pendingPair"] as? [String: Any]
+        guard config["revision"] as? UInt64 != editorConfig["revision"] as? UInt64,
+              let json = try? JSONSerialization.data(withJSONObject: config),
+              let next = try? JSONDecoder().decode(Settings.self, from: json) else { publishKVM(); return }
+        editorConfig = config
+        let old = settings.hotkeys.emergency
+        settings = next
+        if old.flags != next.hotkeys.emergency.flags || old.hid != next.hotkeys.emergency.hid {
+            invalidate()
+            emergencyCode.store(-1, ordering: .releasing)
+            let key = next.hotkeys.emergency
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.emergencyCode.store(self.hotkey.register(key), ordering: .releasing)
+                self.queue.async { self.publishKVM() }
+            }
+        }
+        rebuildTopology()
+        publishKVM()
+    }
 
     init(router: InputRouter, onEnabled: @escaping (Bool) -> Void) {
         self.router = router
@@ -378,17 +519,7 @@ final class KVMController {
         func finish(_ code: Int = 0, _ data: [String: Any] = [:]) { reply(request.response(code, data: data)) }
         if request.cmd == "status" { finish(0, status()); return }
         if request.cmd == "doctor" {
-            finish(0, ["checks": [
-                "ipcAvailable": true, "kvmAvailable": handle != nil,
-                "eventTap": router.isRunning, "inputMonitoring": CGPreflightListenEventAccess(),
-                "accessibility": CGPreflightPostEventAccess(), "secureInput": IsSecureEventInputEnabled(),
-                "emergencyHotkey": emergencyCode.load(ordering: .acquiring) == 0,
-                "emergencyHotkeyOSStatus": emergencyCode.load(ordering: .acquiring),
-                "interactive": inactive.isEmpty, "listener": snapshot["listening"] ?? NSNull(),
-                "network": path.currentPath.status == .satisfied, "nativeCaptureWindow": nativeFallback.map { $0 ? "always" : "disabled" } ?? "onFailure",
-                "tlsPins": snapshot["trustError"] as? Bool == true ? "invalid" : "available",
-                "cursorOwner": cursor.owner.rawValue, "warpFailed": cursor.warpFailed,
-                "discovery": snapshot["discoveryError"] as? Bool != true, "firewall": "unknown"]])
+            finish(0, ["checks": diagnostics()])
             return
         }
         guard handle != nil, !stopping else { finish(3); return }
@@ -490,6 +621,7 @@ final class KVMController {
             if now >= devicesAt {
                 devicesAt = now + 500
                 _ = send(["cmd": "devices"])
+                _ = send(["cmd": "settings"])
             }
             for (id, entry) in pending where now >= entry.deadline || !entry.connection.active {
                 _ = send(["cmd": "cancel", "request": id])
@@ -524,10 +656,16 @@ final class KVMController {
                 if !restored { lastError = "cursorRestore" }
             case 1, 4, 5: acknowledge(action, false)
             case 100 where !stopping:
-                if let prompt = try? JSONDecoder().decode(Prompt.self, from: Data(pollBuffer.prefix(required))),
-                   prompt.incoming { ask(prompt) }
+                let json = Data(pollBuffer.prefix(required))
+                if let prompt = try? JSONDecoder().decode(Prompt.self, from: json), prompt.incoming {
+                    editorPair = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any]
+                    ask(prompt)
+                    publishKVM()
+                }
             case 101:
                 if let id = try? JSONDecoder().decode(UUID.self, from: Data(pollBuffer.prefix(required))) {
+                    editorPair = nil
+                    publishKVM()
                     DispatchQueue.main.async { [weak self] in self?.closePrompt(id) }
                 }
             case 102 where !stopping:
@@ -536,9 +674,16 @@ final class KVMController {
                 }
             case 103 where !stopping:
                 if let state = try? JSONSerialization.jsonObject(with: Data(pollBuffer.prefix(required))) as? [String: Any] {
-                    if state["mode"] != nil { updateSnapshot(state) }
-                    else if state["trusted"] != nil {
+                    if state["mode"] != nil {
+                        updateSnapshot(state)
+                        if now >= nextView { nextView = now + 100; publishKVM() }
+                    }
+                    else if state["config"] != nil {
+                        adoptConfig(state)
+                        configRequests.removeValue(forKey: action.request_id)?(nil)
+                    } else if state["trusted"] != nil {
                         devices = state
+                        publishKVM()
                         if pending[action.request_id] != nil {
                             var data = state
                             data["aliases"] = settings.devices.mapValues(\.alias)
@@ -553,6 +698,20 @@ final class KVMController {
     }
 
     private func completed(_ id: UInt64, result: String) {
+        if let callback = editorRequests.removeValue(forKey: id) {
+            if result == "ok" {
+                _ = send(["cmd": "devices"])
+                guard let refresh = send(["cmd": "settings"]) else { callback("设备共享不可用"); return }
+                configRequests[refresh] = callback
+                queue.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
+                    self?.configRequests.removeValue(forKey: refresh)?("请求已超时")
+                }
+            } else {
+                callback(result == "invalid" ? "设置冲突或配对请求已结束" :
+                    (result == "busy" ? "设置已变化，请刷新后重试" : "无法保存设备共享设置"))
+            }
+            return
+        }
         if id == switchRequestID {
             switchRequestID = 0
             if result != "ok", capture == nil { requestedSwitch = nil }
@@ -700,7 +859,7 @@ final class KVMController {
 
     private func ask(_ prompt: Prompt) {
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.showPairInEditor() else { return }
             let alert = NSAlert()
             alert.messageText = "允许 \(prompt.peerName) 配对？"
             alert.informativeText = "对方指纹：\(prompt.peerFingerprint)\n本机指纹：\(prompt.localFingerprint)"

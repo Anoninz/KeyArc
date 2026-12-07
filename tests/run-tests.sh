@@ -5,6 +5,7 @@ project="$(cd "$(dirname "$0")/.." && pwd)"
 source "$project/scripts/macos-target.sh"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/keyarc-tests.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
+node "$project/tests/bridge-tests.js"
 
 if ! command -v cargo >/dev/null 2>&1; then
     export PATH="$HOME/.cargo/bin:$PATH"

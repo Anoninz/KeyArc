@@ -1,9 +1,17 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod editor;
+#[cfg(windows)]
+mod login;
+#[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
 mod platform;
+#[cfg(windows)]
+mod tray;
+#[cfg(windows)]
+mod update_win;
 
 #[cfg(windows)]
 fn main() {
@@ -16,7 +24,33 @@ fn main() {
         };
         std::process::exit(pipe::cli(subcommands));
     }
-    if let Err(error) = platform::run() {
+    use std::path::Path;
+    if let [mode, directory, handle] = args.as_slice()
+        && matches!(mode.as_str(), "--update-apply" | "--update-recover")
+    {
+        let result = handle
+            .parse()
+            .map_err(std::io::Error::other)
+            .and_then(|handle| {
+                if mode == "--update-apply" {
+                    update_win::apply(Path::new(directory), handle)
+                } else {
+                    update_win::recover(Path::new(directory), handle)
+                }
+            });
+        if let Err(error) = result {
+            platform::show_error(&error.to_string());
+        }
+        return;
+    }
+    let updated = if let [mode, directory] = args.as_slice()
+        && mode == "--updated"
+    {
+        Some(Path::new(directory))
+    } else {
+        None
+    };
+    if let Err(error) = platform::run(updated) {
         platform::show_error(&error.to_string());
     }
 }

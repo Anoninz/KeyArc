@@ -41,6 +41,7 @@ jobs:
           toolchain: 1.100.1
           targets: ${{ matrix.target }}
           components: rustfmt, clippy
+      - run: node tests/bridge-tests.js
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --locked
@@ -61,11 +62,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
           cargo build --locked --release -p keyarc_windows --target ${{ matrix.target }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = Get-Item "target/${{ matrix.target }}/release/KeyArc.exe" -ErrorAction Stop
           Write-Output "KeyArc.exe: $($exe.Length) bytes"
           if ($exe.Length -ge 20000000) { throw 'KeyArc.exe exceeded the 20 MB budget' }
+          $version = ((Get-Content VERSION -Raw).Trim() -split '\s+')[0]
+          python scripts/windows-release.py package $exe.FullName $version target/windows-verified
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: runner.os == 'Windows'
         with:

@@ -1,0 +1,187 @@
+use crate::platform::wide;
+use std::{
+    mem::size_of,
+    ptr,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    thread,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    System::{
+        DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+    },
+    UI::{Shell::*, WindowsAndMessaging::*},
+};
+
+pub const MESSAGE: u32 = WM_APP + 3;
+pub const SETTINGS: u32 = 301;
+pub const TOGGLE: u32 = 302;
+pub const RETURN: u32 = 303;
+pub const COPY: u32 = 304;
+pub const EXIT: u32 = 305;
+
+fn icon(window: HWND) -> NOTIFYICONDATAW {
+    let label = wide("KeyArc");
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_TIP | NIF_ICON,
+        uCallbackMessage: MESSAGE,
+        hIcon: unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) },
+        ..Default::default()
+    };
+    data.szTip[..label.len()].copy_from_slice(&label);
+    data
+}
+
+pub fn add(window: HWND) {
+    unsafe {
+        Shell_NotifyIconW(NIM_ADD, &icon(window));
+    }
+}
+
+pub fn remove(window: HWND) {
+    unsafe {
+        Shell_NotifyIconW(NIM_DELETE, &icon(window));
+    }
+}
+
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn show_menu(enabled: bool, receiving: bool, output: &'static AtomicU32) {
+    if MENU_OPEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let started = thread::Builder::new()
+        .name("KeyArc tray menu".into())
+        .spawn(move || {
+            unsafe {
+                // A separate owner lets the popup track without stalling Engine::tick.
+                let owner = CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    windows_sys::w!("STATIC"),
+                    windows_sys::w!("KeyArc"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                if !owner.is_null() {
+                    let selected = menu(owner, enabled, receiving);
+                    DestroyWindow(owner);
+                    if selected != 0 {
+                        output.store(selected, Ordering::Release);
+                    }
+                }
+            }
+            MENU_OPEN.store(false, Ordering::Release);
+        });
+    if started.is_err() {
+        MENU_OPEN.store(false, Ordering::Release);
+    }
+}
+
+fn menu(window: HWND, enabled: bool, receiving: bool) -> u32 {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return 0;
+        }
+        for (id, title, available) in [
+            (
+                TOGGLE,
+                if enabled {
+                    "Pause sharing"
+                } else {
+                    "Enable sharing"
+                },
+                true,
+            ),
+            (SETTINGS, "Settings…", true),
+            (
+                RETURN,
+                if receiving {
+                    "Return control"
+                } else {
+                    "Status: local"
+                },
+                receiving,
+            ),
+            (COPY, "Copy diagnostics", true),
+            (EXIT, "Quit", true),
+        ] {
+            AppendMenuW(
+                menu,
+                MF_STRING | if available { MF_ENABLED } else { MF_GRAYED },
+                id as usize,
+                wide(title).as_ptr(),
+            );
+        }
+        let mut point = POINT::default();
+        let id = if GetCursorPos(&mut point) != 0 {
+            SetForegroundWindow(window);
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                0,
+                window,
+                ptr::null(),
+            ) as u32
+        } else {
+            0
+        };
+        DestroyMenu(menu);
+        PostMessageW(window, WM_NULL, 0, 0);
+        id
+    }
+}
+
+pub fn copy(window: HWND, content: &str) -> bool {
+    let text = wide(content);
+    unsafe {
+        if OpenClipboard(window) == 0 {
+            return false;
+        }
+        let data = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
+        let mut success = false;
+        if !data.is_null() {
+            let target = GlobalLock(data);
+            if !target.is_null() {
+                ptr::copy_nonoverlapping(text.as_ptr(), target.cast(), text.len());
+                GlobalUnlock(data);
+                if EmptyClipboard() != 0 {
+                    success = !SetClipboardData(13, data).is_null(); // CF_UNICODETEXT
+                }
+            }
+            if !success {
+                GlobalFree(data);
+            }
+        }
+        CloseClipboard();
+        success
+    }
+}
+
+pub fn open(window: HWND, target: &std::ffi::OsStr) {
+    use std::os::windows::ffi::OsStrExt;
+    let value: Vec<u16> = target.encode_wide().chain([0]).collect();
+    unsafe {
+        ShellExecuteW(
+            window,
+            windows_sys::w!("open"),
+            value.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}

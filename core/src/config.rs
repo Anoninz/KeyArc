@@ -94,7 +94,7 @@ pub struct EdgeSettings {
     pub corner_dp: u16,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Device {
     pub alias: String,
@@ -115,6 +115,21 @@ pub struct Config {
     pub hotkeys: Hotkeys,
     pub edge: EdgeSettings,
     pub preferred_receive_display_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsPatch {
+    pub edge: Option<EdgeSettings>,
+    pub hotkeys: Option<Hotkeys>,
+    pub alias: Option<DeviceAlias>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAlias {
+    pub id: Uuid,
+    pub value: String,
 }
 
 impl Default for Config {
@@ -170,11 +185,12 @@ impl Config {
         for (id, device) in &self.devices {
             let alias = device.alias.to_lowercase();
             if id.is_nil()
-                || !wire::valid_name(&alias)
-                || alias.trim() != alias
-                || alias == "local"
-                || Uuid::parse_str(&alias).is_ok()
-                || !aliases.insert(alias)
+                || (!alias.is_empty()
+                    && (!wire::valid_name(&alias)
+                        || alias.trim() != alias
+                        || alias == "local"
+                        || Uuid::parse_str(&alias).is_ok()
+                        || !aliases.insert(alias)))
                 || device.manual_endpoints.len() > 16
             {
                 return Err(invalid(

@@ -6,7 +6,7 @@ import ServiceManagement
 import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private enum EditorPage: String { case rules, mouse, settings, about }
+    private enum EditorPage: String { case rules, mouse, settings, about, sharing }
     private enum ConfigurationKind: String { case rules, gestures }
 
     private enum RemappingState: String {
@@ -31,6 +31,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.refreshListeners(retry: true)
     }
     private var sharingEnabled = false
+    private var sharingState: [String: Any] = [:]
+    private let sharingMenu = NSMenu()
+    private let sharingMenuItem = NSMenuItem()
     private var inputObservers: [(NotificationCenter, NSObjectProtocol)] = []
     private enum MouseFeature: String {
         case scroll = "reverseMouseScroll"
@@ -156,7 +159,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             inputObservers.append((center, token))
         }
+        kvm.onViewState = { [weak self] state in
+            guard let self else { return }
+            let previousPair = (self.sharingState["pendingPair"] as? [String: Any])?["id"] as? String
+            self.sharingState = state
+            if let prompt = state["pendingPair"] as? [String: Any], prompt["incoming"] as? Bool == true,
+               prompt["id"] as? String != previousPair,
+               self.editor?.window?.isVisible == true, self.editorPage != .sharing {
+                self.setEditorPage(.sharing)
+            }
+            if self.editorPage == .sharing { self.editor?.updateState(self.editorState()) }
+        }
+        kvm.showPairInEditor = { [weak self] in self?.editor?.window?.isVisible == true }
         kvm.start()
+        sharingMenuItem.submenu = sharingMenu
 
         let menu = NSMenu()
         menu.delegate = self
@@ -164,7 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reverseScrollItem.representedObject = MouseFeature.scroll.rawValue
         mouseGesturesItem.representedObject = MouseFeature.gestures.rawValue
         for item in [reverseScrollItem, mouseGesturesItem, .separator(),
-                     keyboardItem, .separator(), loginItem, settingsItem, updateItem, quitItem] {
+                     keyboardItem, .separator(), sharingMenuItem, loginItem, settingsItem, updateItem, quitItem] {
             menu.addItem(item)
         }
 
@@ -289,6 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        updateSharingMenu()
         refreshListeners()
         publishState()
     }
@@ -404,8 +421,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let path = rules.url?.path { preferences.set(path, forKey: "rulesFilePath") }
     }
 
+    private func updateSharingMenu() {
+        sharingMenu.removeAllItems()
+        sharingMenuItem.title = L("设备共享")
+        let open = NSMenuItem(title: L("设备共享设置…"), action: #selector(openSharingSettings), keyEquivalent: "")
+        open.target = self
+        sharingMenu.addItem(open)
+        let toggle = NSMenuItem(title: L(sharingEnabled ? "暂停设备共享" : "启用设备共享"),
+                                action: #selector(runSharingMenuAction(_:)), keyEquivalent: "")
+        toggle.target = self
+        toggle.representedObject = ["action": sharingEnabled ? "kvm.disable" : "kvm.enable"]
+        sharingMenu.addItem(toggle)
+        if sharingState["activeDeviceId"] is String {
+            let item = NSMenuItem(title: L("拉回本机"), action: #selector(runSharingMenuAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = ["action": "kvm.return"]
+            sharingMenu.addItem(item)
+        }
+        if let id = sharingState["onlineDeviceId"] as? String,
+           let devices = sharingState["devices"] as? [String: Any],
+           let peers = devices["trusted"] as? [String: [String: Any]],
+           let name = peers[id]?["displayName"] as? String {
+            let item = NSMenuItem(title: L("切换到 {0}").replacingOccurrences(of: "{0}", with: name), action: #selector(runSharingMenuAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = ["action": "kvm.switch", "target": id]
+            sharingMenu.addItem(item)
+        }
+    }
+
+    @objc private func openSharingSettings() { showEditor(on: .sharing) }
+
+    @objc private func runSharingMenuAction(_ sender: NSMenuItem) {
+        guard let request = sender.representedObject as? [String: Any] else { return }
+        kvm.editorRequest(request) { [weak self] error in
+            if let error { self?.showAlert(error) }
+        }
+    }
+
     private func handleEditorRequest(_ body: [String: Any], reply: @escaping EditorWindow.Reply) {
         let action = body["action"] as? String ?? ""
+        if KVMController.editorActions.contains(action) {
+            kvm.editorRequest(body) { [weak self] error in
+                if let error { reply(nil, L(error)) }
+                else { reply(self?.editorState(), nil) }
+            }
+            return
+        }
         switch action {
         case "setShortcutRecording":
             guard let enabled = body["enabled"] as? Bool else {
@@ -953,6 +1014,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         gestureData["excludedAppItems"] = excluded.map(excludedApp)
         let language = AppText.selection
         return ["serial": stateSerial, "page": editorPage.rawValue, "language": language.resolved().rawValue,
+                "capabilities": ["pages": ["rules", "mouse", "sharing", "settings", "about"]], "kvm": sharingState,
                 "languageSelection": language.rawValue,
                 "about": ["icon": appIcon, "version": appVersion, "notices": notices,
                           "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""],

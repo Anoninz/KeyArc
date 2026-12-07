@@ -178,6 +178,11 @@ enum Request {
     Disable,
     Status,
     Devices,
+    Settings,
+    SaveSettings {
+        revision: u64,
+        patch: crate::config::SettingsPatch,
+    },
     Suspend,
     Resume,
     NetworkChanged,
@@ -198,6 +203,7 @@ impl Request {
             },
             Self::Approve { id, allow } => Command::Approve { id, allow },
             Self::Forget { peer } => Command::Forget(peer),
+            Self::SaveSettings { revision, patch } => Command::SaveSettings { revision, patch },
             Self::Switch {
                 target,
                 edge,
@@ -214,7 +220,7 @@ impl Request {
             Self::Suspend => Command::Suspend,
             Self::Resume => Command::Resume,
             Self::NetworkChanged => Command::NetworkChanged,
-            Self::Status | Self::Devices => {
+            Self::Status | Self::Devices | Self::Settings => {
                 return Err(config::invalid("snapshot is not a session command"));
             }
         })
@@ -560,7 +566,7 @@ fn execute(
     now: Instant,
 ) {
     match request {
-        Request::Status | Request::Devices => {
+        Request::Status | Request::Devices | Request::Settings => {
             let action = KvmAction {
                 request_id: id,
                 tag: 103,
@@ -568,6 +574,13 @@ fn execute(
             };
             let envelope = if matches!(request, Request::Status) {
                 Envelope::json(action, &engine.snapshot())
+            } else if matches!(request, Request::Settings) {
+                Envelope::json(
+                    action,
+                    &serde_json::json!({
+                        "config": engine.configuration(), "pendingPair": engine.pending_pair()
+                    }),
+                )
             } else {
                 Envelope::json(
                     action,

@@ -29,6 +29,23 @@ For the first upgrade to KeyArc 0.3.0, quit the previous app and install the new
 
 After that, KeyArc checks for newer releases daily and downloads the matching DMG. Open the downloaded installer from the update prompt, the menu bar, or **Settings → About**. Drag the newer KeyArc to Applications, choose **Replace**, and reopen it. **About** also has a manual update check and a releases link.
 
+## Device sharing
+
+On your Mac, open **Settings → Device Sharing** and enable sharing. On the Windows PC, extract the portable release ZIP, run **KeyArc.exe**, and open Settings from the tray. Pair from the nearby list or enter the PC's IP and port, then compare the short fingerprints before allowing the request. The default port is 47823. The first release controls the Windows desktop and launchers. Use the PC's local controls after entering a game.
+
+Move to the configured screen edge, use a device shortcut, or switch from a script. The default emergency shortcut on Mac is **Control + Option + F12**. Windows Settings uses the system [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The native tray and pairing prompt work when the Runtime is missing. Sign-in startup is optional and runs with the current user's permissions.
+
+```sh
+/Applications/KeyArc.app/Contents/MacOS/KeyArc kvm switch windows-pc --json
+/Applications/KeyArc.app/Contents/MacOS/KeyArc kvm return --json
+```
+
+```powershell
+.\KeyArc.exe --cli kvm status --json
+```
+
+The two CLI entry points support status, devices, pair, enable, disable, return, switch and doctor. Wait for a successful exit before changing a monitor or audio input. During a Mac display reconfiguration, switch exits with code 7 and status reports topologyReady as false.
+
 ## Design and permissions
 
 KeyArc runs in one app process. It uses macOS input authorization for the enabled features, with no Input Monitoring permission, background helper, or driver. Use **System Settings → Keyboard → Keyboard Shortcuts → Modifier Keys** to map Caps Lock to Control. The system handles that modifier directly for each keyboard, while app-side interception can require additional monitoring or lower-level input handling.
@@ -50,3 +67,5 @@ The [release workflow](.github/workflows/package-dmg.yml) reads the release vers
 The GitHub Actions `release-signing` environment keeps the existing configuration names `KEYREMAP_SIGNING_P12` (Base64-encoded PKCS#12), `KEYREMAP_SIGNING_PASSWORD` (the PKCS#12 password), and `KEYREMAP_SIGNING_SHA1` (certificate fingerprint).
 
 KeyArc is MIT-licensed. See the [license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.txt) for the Hammerspoon 2 acknowledgment.
+
+Windows release builds use x64 MSVC with the static WebView2 SDK loader. The release workflow packages both platforms before publishing. Configure the repository variable `KEYARC_WINDOWS_UPDATE_PUBKEY` with the raw 32-byte Ed25519 public key in hex and the `release-update-signing` environment secret `KEYARC_WINDOWS_UPDATE_SIGNING_KEY` with the matching private PEM encoded in Base64. Keep private signing material outside the repository. Local builds without a key cannot verify release updates.

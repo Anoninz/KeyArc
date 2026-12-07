@@ -1,4 +1,4 @@
-name: Release DMG
+name: Release KeyArc
 
 on:
   push:
@@ -129,6 +129,12 @@ jobs:
           mounted=true
           app="$mountpoint/KeyArc.app"
           /usr/bin/codesign --verify --strict "$app"
+          python3 - "$app" <<'PY2'
+          from pathlib import Path
+          import sys
+          app = Path(sys.argv[1])
+          assert sum(p.stat().st_size for p in app.rglob("*") if p.is_file() and not p.is_symlink()) < 20_000_000
+          PY2
           expected="identifier \"local.keyarc.KeyArc\" and certificate leaf = H\"$SIGNER\""
           requirement="$(/usr/bin/codesign -d -r- "$app" 2>&1 | sed -n 's/^designated => //p')"
           if [[ "$requirement" != "$expected" ]]; then
@@ -139,21 +145,72 @@ jobs:
       - name: Upload verified package
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: KeyArc-${{ needs.version.outputs.release }}
+          name: KeyArc-macOS-${{ needs.version.outputs.release }}
           path: ${{ steps.package.outputs.path }}
           if-no-files-found: error
 
+  package-windows:
+    needs: version
+    if: needs.version.outputs.release != ''
+    runs-on: windows-latest
+    env:
+      KEYARC_WINDOWS_UPDATE_PUBKEY: ${{ vars.KEYARC_WINDOWS_UPDATE_PUBKEY }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-pc-windows-msvc
+      - name: Build the portable client and check its manifest and imports
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.release }}
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:KEYARC_WINDOWS_UPDATE_PUBKEY -notmatch '^[a-fA-F0-9]{64}$') {
+            throw "Configure the production Windows update public key"
+          }
+          New-Item -Force -ItemType Directory out | Out-Null
+          python core/license_notices.py > out/rust-notices.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:KEYARC_RUST_NOTICES = (Resolve-Path out/rust-notices.txt).Path
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --locked --release -p keyarc_windows --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/windows-release.py package target/x86_64-pc-windows-msvc/release/KeyArc.exe $env:RELEASE_VERSION out/windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: KeyArc-Windows-${{ needs.version.outputs.release }}
+          path: out/windows/
+          if-no-files-found: error
+
   publish:
-    needs: [version, package]
+    needs: [version, package, package-windows]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    environment: release-update-signing
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          name: KeyArc-${{ needs.version.outputs.release }}
-      - name: Publish GitHub Release
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: KeyArc-macOS-${{ needs.version.outputs.release }}
+          path: dist/macos
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: KeyArc-Windows-${{ needs.version.outputs.release }}
+          path: dist/windows
+      - name: Sign the Windows update manifest
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.release }}
+          KEYARC_WINDOWS_UPDATE_SIGNING_KEY: ${{ secrets.KEYARC_WINDOWS_UPDATE_SIGNING_KEY }}
+        run: python3 scripts/windows-release.py sign dist/windows "$RELEASE_VERSION"
+      - name: Publish one verified GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.version.outputs.release }}
@@ -161,10 +218,24 @@ jobs:
         run: |
           set -euo pipefail
           current_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
-          if [[ "$current_tag" != "$PREVIOUS_TAG" ]]; then
-            printf '%s\n' 'The latest release changed during packaging. Re-run the workflow to compare versions again.' >&2
+          if [[ "$current_tag" != "$PREVIOUS_TAG" || "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            printf '%s\n' 'The target commit or latest release changed. Re-run packaging.' >&2
             exit 1
           fi
-          gh release create "v$RELEASE_VERSION" "KeyArc-$RELEASE_VERSION-macOS27-arm64.dmg" \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "键芒 KeyArc $RELEASE_VERSION" --generate-notes --latest
+          tag="v$RELEASE_VERSION"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            printf '%s\n' 'The requested release tag already exists.' >&2
+            exit 1
+          fi
+          prefix="KeyArc-$RELEASE_VERSION"
+          assets=("dist/macos/$prefix-macOS27-arm64.dmg"
+                  "dist/windows/$prefix-windows-x64.zip"
+                  "dist/windows/$prefix-windows-x64.zip.json"
+                  "dist/windows/$prefix-windows-x64.zip.sig")
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          gh release create "$tag" "${assets[@]}" --draft --target "$GITHUB_SHA" \
+            --title "键芒 KeyArc $RELEASE_VERSION" --generate-notes
+          test "$(gh release view "$tag" --json targetCommitish --jq '.targetCommitish')" = "$GITHUB_SHA"
+          gh release download "$tag" --dir dist/recheck
+          for asset in "${assets[@]}"; do cmp "$asset" "dist/recheck/${asset##*/}"; done
+          gh release edit "$tag" --draft=false --latest

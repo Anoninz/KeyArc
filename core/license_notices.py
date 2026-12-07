@@ -12,6 +12,13 @@ ALLOWED = {
     "Apache-2.0", "BSD-3-Clause", "ISC", "LLVM-exception", "MIT",
     "Unicode-3.0", "Unlicense",
 }
+# These exact packages omit the repository MIT text from their crates.io archives.
+# Verified at their .cargo_vcs_info.json commits edc2caf88617 and dffa41a8a46d.
+UPSTREAM_NOTICES = {
+    ("webview2-com", "0.39.1"): "webview2-rs-MIT.txt",
+    ("webview2-com-sys", "0.39.1"): "webview2-rs-MIT.txt",
+    ("webview2-com-macros", "0.8.1"): "webview2-rs-MIT.txt",
+}
 NOTICE_FILE = re.compile(r"^(licen[cs]e|copying|notice|copyright|unlicense)", re.I)
 
 
@@ -56,6 +63,8 @@ def main():
                 if root_name == "asn1-rs" and related["repository"] == crate["repository"]:
                     files = packaged_notices(related)
                     break
+        if not files and (name, version) in UPSTREAM_NOTICES:
+            files = [ROOT / "core" / "licenses" / UPSTREAM_NOTICES[(name, version)]]
         if not files:
             sys.exit(f"No license text in locked crate {label}")
         for path in files:

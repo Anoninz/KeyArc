@@ -17,6 +17,11 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
 
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
+        if let bridge = try? String(contentsOf: asset.deletingLastPathComponent().appendingPathComponent("bridge.js"), encoding: .utf8) {
+            configuration.userContentController.addUserScript(WKUserScript(
+                source: bridge, injectionTime: .atDocumentStart, forMainFrameOnly: true
+            ))
+        }
         if let strings = try? String(contentsOf: asset.deletingLastPathComponent().appendingPathComponent("en.json"), encoding: .utf8) {
             configuration.userContentController.addUserScript(WKUserScript(
                 source: "window.keyArcEnglish = \(strings)", injectionTime: .atDocumentStart, forMainFrameOnly: true
@@ -77,7 +82,8 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
         _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        decisionHandler(navigationAction.request.url?.standardizedFileURL == asset.standardizedFileURL ? .allow : .cancel)
+        decisionHandler(navigationAction.targetFrame?.isMainFrame == true &&
+                        navigationAction.request.url?.standardizedFileURL == asset.standardizedFileURL ? .allow : .cancel)
     }
 
     func userContentController(
@@ -87,7 +93,9 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
     ) {
         guard message.frameInfo.isMainFrame,
               message.frameInfo.request.url?.standardizedFileURL == asset.standardizedFileURL,
-              let body = message.body as? [String: Any] else {
+              let body = message.body as? [String: Any],
+              let size = try? JSONSerialization.data(withJSONObject: body).count,
+              size <= 256 * 1024 else {
             replyHandler(nil, L("无法读取规则窗口的请求。"))
             return
         }

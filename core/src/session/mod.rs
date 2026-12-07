@@ -177,6 +177,10 @@ pub enum Command {
     Return,
     Cancel(u64),
     SetEnabled(bool),
+    SaveSettings {
+        revision: u64,
+        patch: crate::config::SettingsPatch,
+    },
     NetworkChanged,
     Suspend,
     Resume,
@@ -494,6 +498,14 @@ impl Engine {
                 .and_then(|conn| conn.heartbeat.rtt)
                 .map(|rtt| rtt.as_millis() as u64),
         }
+    }
+
+    pub fn configuration(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn pending_pair(&self) -> Option<&PairPrompt> {
+        self.pending_pair.as_ref().map(|pending| &pending.prompt)
     }
 
     pub fn candidates(&self) -> Vec<Candidate> {
@@ -1501,6 +1513,7 @@ impl Engine {
                 Outcome::Ok
             }
             Command::SetEnabled(value) => self.set_enabled(value, now),
+            Command::SaveSettings { revision, patch } => self.apply_settings(revision, patch, now),
             Command::Suspend => {
                 self.suspended = true;
                 self.disconnect(Reason::Sleep, now);
@@ -1521,6 +1534,59 @@ impl Engine {
             }
         };
         self.complete(request, outcome);
+    }
+
+    fn apply_settings(
+        &mut self,
+        revision: u64,
+        patch: crate::config::SettingsPatch,
+        now: Instant,
+    ) -> Outcome {
+        if self.config.revision != revision {
+            return Outcome::Busy;
+        }
+        let mut next = self.config.clone();
+        if let Some(edge) = patch.edge {
+            next.edge = edge;
+        }
+        if let Some(alias) = patch.alias {
+            if !self.pins.contains_key(&alias.id) {
+                return Outcome::Unauthorized;
+            }
+            next.devices.entry(alias.id).or_default().alias = alias.value;
+        }
+        if let Some(hotkeys) = patch.hotkeys {
+            for target in hotkeys.switch.keys() {
+                if target == "local" {
+                    continue;
+                }
+                let Ok(peer) = target.parse::<Uuid>() else {
+                    return Outcome::Invalid;
+                };
+                if !next.devices.contains_key(&peer) && !self.pins.contains_key(&peer) {
+                    return Outcome::Unauthorized;
+                }
+                next.devices.entry(peer).or_default();
+            }
+            next.hotkeys = hotkeys;
+        }
+        if next == self.config {
+            return Outcome::Ok;
+        }
+        next.revision = next.revision.saturating_add(1);
+        if next.validate().is_err() {
+            return Outcome::Invalid;
+        }
+        if self
+            .config_path
+            .as_ref()
+            .is_some_and(|path| next.save(path).is_err())
+        {
+            return Outcome::Storage;
+        }
+        self.config = next;
+        self.end_lease(Reason::User, now, true);
+        Outcome::Ok
     }
 
     fn set_enabled(&mut self, value: bool, now: Instant) -> Outcome {

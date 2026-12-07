@@ -470,3 +470,58 @@ fn abandoned_pair_closes_prompt_before_late_approval() {
     assert_eq!(right.complete(21), Some(Outcome::Invalid));
     assert!(!left.trust.exists() && !right.trust.exists());
 }
+
+#[test]
+fn editor_settings_are_revisioned_and_invalid_hotkeys_do_not_replace_config() {
+    let (mut left, right) = pair_and_ready();
+    let revision = left.engine.configuration().revision;
+    let peer = right.id.to_string();
+    let edit: crate::config::SettingsPatch = serde_json::from_value(serde_json::json!({
+        "alias": {"id": peer, "value": "windows-game"},
+        "edge": {"enabled": true, "side": "left", "resistance": false, "dwellMs": 120, "pushDp": 8, "cornerDp": 24}
+    })).unwrap();
+    left.engine.command(
+        301,
+        Command::SaveSettings {
+            revision,
+            patch: edit.clone(),
+        },
+        Instant::now(),
+    );
+    left.pump();
+    assert_eq!(left.complete(301), Some(Outcome::Ok));
+    assert_eq!(
+        left.engine.configuration().devices[&right.id].alias,
+        "windows-game"
+    );
+
+    left.engine.command(
+        302,
+        Command::SaveSettings {
+            revision,
+            patch: edit,
+        },
+        Instant::now(),
+    );
+    let revision = left.engine.configuration().revision;
+    let before = left.engine.configuration().clone();
+    let conflict = serde_json::from_value(serde_json::json!({
+        "hotkeys": {
+            "return": {"mods": ["control", "option"], "hid": 69},
+            "switch": {peer: {"mods": ["control", "option"], "hid": 69}},
+        }
+    }))
+    .unwrap();
+    left.engine.command(
+        303,
+        Command::SaveSettings {
+            revision,
+            patch: conflict,
+        },
+        Instant::now(),
+    );
+    left.pump();
+    assert_eq!(left.complete(302), Some(Outcome::Busy));
+    assert_eq!(left.complete(303), Some(Outcome::Invalid));
+    assert_eq!(left.engine.configuration(), &before);
+}

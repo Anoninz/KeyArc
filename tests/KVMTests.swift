@@ -14,6 +14,7 @@ enum KVMTests {
         try hotkeys()
         try ipcStartup(URL(fileURLWithPath: CommandLine.arguments[1]))
         try ipc(URL(fileURLWithPath: CommandLine.arguments[1]))
+        try editorActions()
     }
 
     struct Failure: Error { let message: String }
@@ -195,6 +196,28 @@ enum KVMTests {
                   "Doctor explains that the rejected endpoint is unsafe")
         withExtendedLifetime(owner) {}
         print("PASS IPC fallback, genuine duplicate exclusion and stale socket recovery")
+    }
+
+    static func editorActions() throws {
+        let router = InputRouter(testing: true)
+        let controller = KVMController(router: router) { _ in }
+        let actions = KVMController.editorActions
+        try check(actions.contains("kvm.allow") && actions.contains("kvm.saveSettings") &&
+                  !actions.contains("kvm.connect") && !actions.contains("kvm.execute"), "Editor accepts only public UI actions")
+        var replies: [String: String] = [:]
+        for command in ["kvm.state", "kvm.doctor", "kvm.enable", "kvm.allow", "kvm.execute"] {
+            controller.editorRequest(["action": command, "pairId": UUID().uuidString]) {
+                replies[command] = $0 ?? ""
+            }
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while replies.count < 5 && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
+        try check(replies["kvm.state"] == "" && replies["kvm.doctor"] == "" &&
+                  replies["kvm.enable"] == "设备共享不可用" && replies["kvm.allow"] == "设备共享不可用" &&
+                  replies["kvm.execute"] != "", "Editor UI states and mutations fail closed without a running core")
+        print("PASS KVM editor action whitelist and unavailable-state replies")
     }
 
     static func ipc(_ scratch: URL) throws {
