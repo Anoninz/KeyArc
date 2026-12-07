@@ -56,7 +56,8 @@ enum {
 
 /* Prepare receiver: a/b/c are edge, normalized position, screen generation
  * (read c as uint32_t). Inject/release: c is the input tag, a/b/flags are
- * the corresponding input fields. Tags >= 100 carry UTF-8 JSON. */
+ * the corresponding input fields. Restore capture: a is normalized return
+ * position, or -1 for the saved entry point. Tags >= 100 carry UTF-8 JSON. */
 typedef struct {
     uint64_t generation;
     uint64_t action_id;

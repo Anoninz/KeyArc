@@ -91,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hasRequestedListener: Bool { (rules.hasRules && wantsRemapping) || wantsMouseScrollReversal || wantsMouseGestures }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if kvm.claimInstance() == .duplicate { NSApp.terminate(nil); return }
         AppPreferences.migrateLegacyDefaults(into: preferences)
         let launchEvent = NSAppleEventManager.shared().currentAppleEvent
         let launchedAtLogin = launchEvent?.eventID == kAEOpenApplication
@@ -131,17 +132,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.refreshListeners(checkNaturalScroll: false)
         }
 
-        for (name, active, sleeping) in [
-            (NSWorkspace.willSleepNotification, false, true),
-            (NSWorkspace.didWakeNotification, true, false),
-            (NSWorkspace.screensDidSleepNotification, false, false),
-            (NSWorkspace.screensDidWakeNotification, true, false),
-            (NSWorkspace.sessionDidResignActiveNotification, false, false),
-            (NSWorkspace.sessionDidBecomeActiveNotification, true, false),
+        for (name, active, source) in [
+            (NSWorkspace.willSleepNotification, false, "sleep"),
+            (NSWorkspace.didWakeNotification, true, "sleep"),
+            (NSWorkspace.screensDidSleepNotification, false, "screenSleep"),
+            (NSWorkspace.screensDidWakeNotification, true, "screenSleep"),
+            (NSWorkspace.sessionDidResignActiveNotification, false, "inactiveSession"),
+            (NSWorkspace.sessionDidBecomeActiveNotification, true, "inactiveSession"),
         ] {
             let center = workspace.notificationCenter
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.kvm.setSessionActive(active, sleeping: sleeping)
+                guard let self else { return }
+                self.kvm.setSessionActive(active, source: source)
+                if active { self.refreshListeners(retry: true) }
             }
             inputObservers.append((center, token))
         }
@@ -268,6 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // The router schedules media releases on the main queue. Let those
         // releases finish before AppKit terminates the event loop.
+        kvm.emergencyReturn()
         inputRouter.stop(canPost: permissionGranted)
         DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
@@ -296,7 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
-        kvm.displaysChanged()
+        kvm.screenParametersChanged()
     }
 
     @objc private func layoutChanged(_ notification: Notification) {

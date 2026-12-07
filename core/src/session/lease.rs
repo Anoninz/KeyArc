@@ -43,7 +43,7 @@ pub(super) struct Lease {
     pub(super) generation: u64,
     pub(super) epoch: u32,
     edge: u8,
-    request: u64,
+    pub(super) request: u64,
     phase: Phase,
     deadline: Instant,
     pressed: Pressed,
@@ -198,6 +198,7 @@ impl Engine {
         connection.max_epoch = epoch;
         let conn = connection.id;
         let generation = self.id();
+        self.remote_release = None;
         self.lease = Some(Lease {
             peer: target,
             conn,
@@ -281,6 +282,7 @@ impl Engine {
                 // Status 1 is a paused remote, not permission for a fresh lease.
                 if status == 0 {
                     connection.awaiting_release = None;
+                    self.remote_release = Some(true);
                 } else if let Some(ready) = &mut connection.ready {
                     ready.available = false;
                 }
@@ -321,12 +323,12 @@ impl Engine {
                 // after the platform has acknowledged each key/button up.
                 Ok(())
             }
-            Message::EdgeReturn { edge, .. } if self.config.role == Role::Controller => {
+            Message::EdgeReturn { edge, position } if self.config.role == Role::Controller => {
                 let lease = self.lease.as_ref().ok_or(Failure::Protocol)?;
                 if lease.phase != Phase::Remote || (lease.edge != 4 && lease.edge != edge) {
                     return Err(Failure::Protocol);
                 }
-                self.end_lease(Reason::User, now, false);
+                self.end_lease_at(Reason::User, now, false, Some(position));
                 connection.awaiting_release = Some((epoch, now + LEASE_TIMEOUT));
                 connection.send(epoch, Message::ReleaseAll(Reason::User as u8))
             }
@@ -590,7 +592,9 @@ impl Engine {
             if self
                 .emit(Event::Platform {
                     ticket: next,
-                    action: PlatformAction::RestoreCapture,
+                    action: PlatformAction::RestoreCapture {
+                        position: self.restore_position,
+                    },
                 })
                 .is_ok()
             {
@@ -745,6 +749,10 @@ impl Engine {
     }
 
     pub(super) fn end_lease(&mut self, reason: Reason, now: Instant, notify: bool) {
+        self.end_lease_at(reason, now, notify, None);
+    }
+
+    fn end_lease_at(&mut self, reason: Reason, now: Instant, notify: bool, position: Option<u16>) {
         let Some(mut lease) = self.lease.take() else {
             return;
         };
@@ -758,14 +766,18 @@ impl Engine {
         };
         self.complete(lease.request, outcome);
         if lease.controller() {
+            self.remote_release = Some(false);
             if lease.captures() {
                 let ticket = self.ticket(lease.generation, lease.epoch);
                 self.restoring = Some(ticket);
+                self.restore_position = position;
                 self.restore_retry = Some(now + LEASE_TIMEOUT);
                 if self
                     .emit(Event::Platform {
                         ticket,
-                        action: PlatformAction::RestoreCapture,
+                        action: PlatformAction::RestoreCapture {
+                            position: self.restore_position,
+                        },
                     })
                     .is_err()
                 {
@@ -775,10 +787,12 @@ impl Engine {
             lease.pressed.clear();
             if notify && let Some(link) = self.links.iter_mut().find(|link| link.id == lease.conn) {
                 link.awaiting_release = Some((lease.epoch, now + LEASE_TIMEOUT));
-                if link
-                    .send(lease.epoch, Message::Leave(reason as u8))
-                    .is_err()
-                {
+                let release = if reason == Reason::User {
+                    Message::ReleaseAll(reason as u8)
+                } else {
+                    Message::Leave(reason as u8)
+                };
+                if link.send(lease.epoch, release).is_err() {
                     link.transport.cancel();
                 }
             }

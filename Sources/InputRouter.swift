@@ -1,4 +1,5 @@
 import Carbon
+import Synchronization
 import CoreGraphics
 import Foundation
 
@@ -76,6 +77,108 @@ final class InputRouter {
         (0..<256).map { keyarc_core_mac_hid(UInt16($0), UInt8(layout)) }
     }
 
+    struct Hotkey: Decodable {
+        let mods: [String]
+        let hid: UInt16
+
+        var flags: CGEventFlags {
+            mods.reduce(into: []) { result, mod in
+                switch mod {
+                case "control": result.insert(.maskControl)
+                case "option": result.insert(.maskAlternate)
+                case "command": result.insert(.maskCommand)
+                case "shift": result.insert(.maskShift)
+                default: break
+                }
+            }
+        }
+        var macKey: Int? { InputRouter.hidTable[0].firstIndex(of: hid) }
+    }
+
+    struct Switching {
+        var emergency: Hotkey?
+        var shortcuts: [(String, Hotkey)] = []
+        var edge = KVMEdgePressure.Settings()
+        var topology = KVMTopology(displays: [], side: .right, corners: 24)
+        var edgePeer: String?
+        var generation: UInt32 = 0
+    }
+
+    struct SwitchIntent {
+        let target: String
+        let seam: KVMTopology.Seam?
+        let position: UInt16
+        let displayGeneration: UInt32
+    }
+
+    private let captureAllowed = Atomic(false)
+    private let targetShortcutsEnabled = Atomic(false)
+    private var switching = Switching()
+    private var switchKeys = Presses()
+    private var emergencyKeys = Presses()
+    private var pressure = KVMEdgePressure()
+    private var intent: SwitchIntent?
+    private var didRequestSwitch: (SwitchIntent) -> Void = { _ in }
+
+    func setSwitching(_ value: Switching, onSwitch: @escaping (SwitchIntent) -> Void) {
+        targetShortcutsEnabled.store(!value.shortcuts.isEmpty, ordering: .releasing)
+        onOwnerAsync {
+            if self.switching.generation != value.generation { self.pressure = KVMEdgePressure() }
+            self.switching = value
+            self.didRequestSwitch = onSwitch
+        }
+    }
+
+    func invalidateCapture() {
+        captureAllowed.store(false, ordering: .releasing)
+    }
+
+    private func requestSwitch(_ target: String, seam: KVMTopology.Seam? = nil, position: UInt16 = 0) {
+        if target == "local" { invalidateCapture() }
+        let request = SwitchIntent(target: target, seam: seam, position: position,
+                                   displayGeneration: switching.generation)
+        if testing { didRequestSwitch(request) }
+        else {
+            intent = request
+            tap.signalWork()
+        }
+    }
+
+    private func reservedRoute(_ event: CGEvent, type: CGEventType, edge: Edge?) -> Bool? {
+        guard (type == .keyDown || type == .keyUp), let edge else { return nil }
+        let key = edge.index
+        if emergencyKeys[key] {
+            if edge.state == 0 { emergencyKeys[key] = false }
+            return true
+        }
+        if switchKeys[key] {
+            if edge.state == 0 { switchKeys[key] = false }
+            return false
+        }
+        guard edge.state == 1 else { return nil }
+        let kind = Int(event.getIntegerValueField(.keyboardEventKeyboardType))
+        let layout = (0..<256).contains(kind) ? Self.keyboardLayouts[kind] : 0
+        let hid = Self.hidTable[layout][key]
+        let flags = event.flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift])
+        if let emergency = switching.emergency, emergency.hid == hid && emergency.flags == flags {
+            emergencyKeys[key] = true
+            if mode.lease != nil {
+                // The system may not see modifier downs swallowed by remote capture.
+                // Drop the lease on this thread before passing the trigger to Carbon.
+                returnLocal()
+                revoke()
+            }
+            return true
+        }
+        if targetShortcutsEnabled.load(ordering: .acquiring),
+           let (target, _) = switching.shortcuts.first(where: { $0.1.hid == hid && $0.1.flags == flags }) {
+            switchKeys[key] = true
+            requestSwitch(target)
+            return false
+        }
+        return nil
+    }
+
     private let keyboard = KeyboardRemapper()
     private let scroll = MouseScrollReverser()
     private let gestures = MouseGestureController()
@@ -120,10 +223,28 @@ final class InputRouter {
     }
 
     var isRunning: Bool { !testing && tap.isRunning }
+    var healthy: Bool { testing || tap.healthy }
     var scrollAvailable: Bool { scroll.available }
 
     private func onOwner<T>(_ work: @escaping () -> T) -> T {
         testing ? work() : tap.sync(work)
+    }
+
+    private func onOwnerAsync(_ work: @escaping () -> Void) {
+        if testing { work() } else { tap.perform(work) }
+    }
+
+    func prepareAsync(_ lease: Lease, ifCurrent: @escaping () -> Bool, result: @escaping (Bool) -> Void) {
+        onOwnerAsync { result(ifCurrent() && self.prepare(lease)) }
+    }
+
+    func activateAsync(_ lease: Lease, peer: UUID, result: @escaping (Bool) -> Void) {
+        onOwnerAsync { result(self.activate(lease, peer: peer)) }
+    }
+
+    func restoreAsync() {
+        invalidateCapture()
+        onOwnerAsync { self.returnLocal() }
     }
 
     func attach(send: @escaping (KeyArcKvmInput) -> Bool, revoked: @escaping () -> Void) {
@@ -181,6 +302,7 @@ final class InputRouter {
             self.quarantine.include(self.physical)
             self.wheelX = 0
             self.wheelY = 0
+            self.captureAllowed.store(true, ordering: .releasing)
             self.mode = .pending(lease)
             if !self.testing { self.flush() }
             return true
@@ -190,6 +312,7 @@ final class InputRouter {
     @discardableResult
     func activate(_ lease: Lease, peer: UUID) -> Bool {
         onOwner {
+            guard self.captureAllowed.load(ordering: .acquiring) else { return false }
             guard self.mode == .pending(lease) else {
                 return self.mode == .remote(peer: peer, lease: lease)
             }
@@ -201,8 +324,10 @@ final class InputRouter {
     func returnLocal(lease: Lease? = nil) {
         onOwner {
             guard let current = self.mode.lease, lease == nil || lease == current else { return }
+            self.invalidateCapture()
             self.quarantine.include(self.physical)
             self.mode = .local
+            self.pressure.switched(at: DispatchTime.now().uptimeNanoseconds / 1_000_000)
             self.wheelX = 0
             self.wheelY = 0
         }
@@ -227,11 +352,16 @@ final class InputRouter {
         if SyntheticEvent.contains(event) { return event }
         lastFlags = event.flags
         let edge = physicalEdge(event, type: type)
+        if mode.lease != nil && !captureAllowed.load(ordering: .acquiring) { returnLocal() }
+        if let edge, edge.state != 2 { physical[edge.index] = edge.state == 1 }
+        if let pass = reservedRoute(event, type: type, edge: edge) {
+            if let edge, edge.state == 0 { quarantine[edge.index] = false }
+            return pass ? event : nil
+        }
         if let button = draggedButton(event, type: type), quarantine[Self.mouseOffset + button] {
             return nil
         }
         if let edge {
-            if edge.state != 2 { physical[edge.index] = edge.state == 1 }
             if quarantine[edge.index] {
                 if edge.state == 0 { quarantine[edge.index] = false }
                 return nil
@@ -250,6 +380,16 @@ final class InputRouter {
                 return nil
             }
         case .local: break
+        }
+
+        if type == .mouseMoved || draggedButton(event, type: type) != nil, let peer = switching.edgePeer {
+            let delta = CGPoint(x: event.getDoubleValueField(.mouseEventDeltaX),
+                                y: event.getDoubleValueField(.mouseEventDeltaY))
+            let dragging = (0..<5).contains { physical[Self.mouseOffset + $0] }
+            if let seam = pressure.move(point: event.location, delta: delta, dragging: dragging,
+                    at: event.timestamp / 1_000_000, topology: switching.topology, settings: switching.edge) {
+                requestSwitch(peer, seam: seam, position: seam.encode(event.location))
+            }
         }
 
         var result: CGEvent? = event
@@ -374,8 +514,13 @@ final class InputRouter {
     }
 
     private func revoke() {
-        revoked = true
-        if !testing { tap.signalWork() }
+        invalidateCapture()
+        intent = nil
+        if testing { didRevoke() }
+        else {
+            revoked = true
+            tap.signalWork()
+        }
     }
 
     private func resync() {
@@ -437,6 +582,10 @@ final class InputRouter {
     }
 
     private func flush() {
+        if let intent {
+            self.intent = nil
+            didRequestSwitch(intent)
+        }
         if revoked {
             revoked = false
             didRevoke()

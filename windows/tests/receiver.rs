@@ -391,3 +391,80 @@ fn tls_to_windows_driver_releases_on_disconnect() {
     );
     assert!(journal.load().unwrap().is_empty());
 }
+
+#[test]
+fn physical_return_edge_uses_cursor_feedback_and_latches_until_retracted() {
+    use keyarc_windows::injector::{EdgeSample, ReturnEdge};
+    let mut edge = ReturnEdge::new(0);
+    let mut config = keyarc_core::config::Config::default().edge;
+    let rect = Rect {
+        x: -800,
+        y: -400,
+        width: 800,
+        height: 500,
+    };
+    let mut sample = EdgeSample {
+        monitor: rect,
+        before: (-799, -200),
+        after: (-800, -200),
+        delta: (-4, 0),
+        dragging: false,
+        now: 0,
+    };
+    assert_eq!(edge.sample(EdgeSample { ..sample }, &config), None);
+    sample.now = 119;
+    assert_eq!(edge.sample(EdgeSample { ..sample }, &config), None);
+    sample.now = 120;
+    let normalized = (200 * 65_535 + 499 / 2) / 499;
+    assert_eq!(
+        edge.sample(EdgeSample { ..sample }, &config),
+        Some(normalized as u16)
+    );
+    assert_eq!(edge.sample(EdgeSample { ..sample }, &config), None);
+    config.resistance = false;
+    sample.after.0 = -790;
+    assert_eq!(edge.sample(EdgeSample { ..sample }, &config), None);
+    sample.after.0 = -800;
+    sample.dragging = true;
+    assert_eq!(edge.sample(EdgeSample { ..sample }, &config), None);
+    sample.dragging = false;
+    sample.after.1 = -390;
+    assert_eq!(edge.sample(EdgeSample { ..sample }, &config), None);
+    sample.after.1 = -200;
+    assert_eq!(edge.sample(sample, &config), Some(normalized as u16));
+}
+
+#[test]
+fn return_edge_keeps_pressure_while_crossing_onto_adjacent_display() {
+    use keyarc_windows::injector::{EdgeSample, ReturnEdge};
+    let mut edge = ReturnEdge::new(1);
+    let config = keyarc_core::config::Config::default().edge;
+    let monitor = Rect {
+        x: -800,
+        y: -400,
+        width: 800,
+        height: 500,
+    };
+    let sample = |before, after, dx, now| EdgeSample {
+        monitor,
+        before: (before, -200),
+        after: (after, -200),
+        delta: (dx, 0),
+        dragging: false,
+        now,
+    };
+    assert_eq!(edge.sample(sample(-6, -2, 4, 0), &config), None);
+    assert_eq!(edge.sample(sample(-2, 2, 4, 60), &config), None);
+    assert_eq!(
+        edge.sample(sample(2, 6, 4, 120), &config),
+        Some(((200 * 65_535 + 499 / 2) / 499) as u16)
+    );
+    assert_eq!(edge.sample(sample(6, 9, 3, 125), &config), None);
+
+    let mut edge = ReturnEdge::new(1);
+    let mut config = config;
+    config.resistance = false;
+    assert_eq!(edge.sample(sample(10, 8, -2, 0), &config), None);
+    assert_eq!(edge.sample(sample(8, 8, 0, 10), &config), None);
+    assert!(edge.sample(sample(-5, 1, 6, 20), &config).is_some());
+}

@@ -79,7 +79,9 @@ pub enum PlatformAction {
         screen_gen: u32,
     },
     AcquireCapture,
-    RestoreCapture,
+    RestoreCapture {
+        position: Option<u16>,
+    },
     Inject(Input),
     Release(Input),
 }
@@ -98,6 +100,7 @@ pub enum Outcome {
     Invalid,
     Offline,
     Unauthorized,
+    PinChanged,
     TimedOut,
     Storage,
     Platform,
@@ -144,6 +147,7 @@ pub struct Snapshot {
     pub local_ready: bool,
     pub screen_generation: u32,
     pub release_pending: bool,
+    pub remote_release: &'static str,
     pub enabled: bool,
     pub trust_error: bool,
     pub discovery_error: bool,
@@ -171,6 +175,7 @@ pub enum Command {
         position: u16,
     },
     Return,
+    Cancel(u64),
     SetEnabled(bool),
     NetworkChanged,
     Suspend,
@@ -239,13 +244,6 @@ struct PairPending {
     prompt: PairPrompt,
     pin: Fingerprint,
     deadline: Instant,
-}
-
-struct CachedApproval {
-    id: Uuid,
-    peer: Uuid,
-    pin: Fingerprint,
-    until: Instant,
 }
 
 struct PairRetry {
@@ -358,7 +356,6 @@ pub struct Engine {
     rate_limit: BTreeMap<std::net::IpAddr, (Instant, u8)>,
     pair_cooldown: BTreeMap<std::net::IpAddr, Instant>,
     pending_pair: Option<PairPending>,
-    approvals: VecDeque<CachedApproval>,
     resolving: Option<Resolving>,
     pair_retry: Option<PairRetry>,
     reconnect: Option<Reconnect>,
@@ -368,6 +365,8 @@ pub struct Engine {
     lease: Option<Lease>,
     debt: Option<Debt>,
     restoring: Option<Ticket>,
+    restore_position: Option<u16>,
+    remote_release: Option<bool>,
     restore_retry: Option<Instant>,
     return_waiters: Vec<(u64, Instant)>,
     local_ready: bool,
@@ -409,7 +408,6 @@ impl Engine {
             rate_limit: BTreeMap::new(),
             pair_cooldown: BTreeMap::new(),
             pending_pair: None,
-            approvals: VecDeque::with_capacity(4),
             resolving: None,
             pair_retry: None,
             reconnect: None,
@@ -419,6 +417,8 @@ impl Engine {
             lease: None,
             debt: None,
             restoring: None,
+            restore_position: None,
+            remote_release: None,
             restore_retry: None,
             return_waiters: Vec::new(),
             local_ready: false,
@@ -481,6 +481,11 @@ impl Engine {
             local_ready: self.local_ready,
             screen_generation: self.screen_gen,
             release_pending: self.debt.is_some() || self.restoring.is_some(),
+            remote_release: match self.remote_release {
+                None => "n/a",
+                Some(true) => "confirmed",
+                Some(false) => "pending",
+            },
             trust_error: self.trust_error,
             discovery_error: self.discovery_error,
             enabled: self.config.enabled,
@@ -510,7 +515,7 @@ impl Engine {
     fn event_queue(&mut self, event: &Event) -> &mut VecDeque<Event> {
         match event {
             Event::Platform {
-                action: PlatformAction::RestoreCapture | PlatformAction::Release(_),
+                action: PlatformAction::RestoreCapture { .. } | PlatformAction::Release(_),
                 ..
             } => &mut self.safety_events,
             _ => &mut self.events,
@@ -766,6 +771,7 @@ impl Engine {
         match self.connection(address, open, Some(intent), now) {
             Ok(()) => Outcome::Ok,
             Err(Failure::Auth) => Outcome::Unauthorized,
+            Err(Failure::PinChanged) => Outcome::PinChanged,
             Err(_) => Outcome::Transport,
         }
     }
@@ -807,7 +813,7 @@ impl Engine {
             Intent::Pair { request, .. } => self.complete(request, outcome),
             Intent::Trust { peer } => {
                 if let Some(target) = self.reconnect.as_mut().filter(|target| target.peer == peer) {
-                    if outcome == Outcome::Unauthorized {
+                    if matches!(outcome, Outcome::Unauthorized | Outcome::PinChanged) {
                         self.blocked = true;
                         target.blocked = true;
                     } else {
@@ -917,7 +923,6 @@ impl Engine {
             }
         }
         self.tick_lease(now);
-        self.approvals.retain(|approval| now < approval.until);
     }
 
     fn tick_connection(
@@ -1068,6 +1073,20 @@ impl Engine {
         connection.deadline = now + HELLO_TIMEOUT;
         match auth.channel {
             Channel::Pair => {
+                if !self.refresh_pins() {
+                    return Err(Failure::Auth);
+                }
+                if self
+                    .pins
+                    .get(&auth.id)
+                    .is_some_and(|peer| peer.leaf_sha256 != auth.pin)
+                {
+                    if let Some(Intent::Pair { request, .. }) = connection.intent {
+                        connection.pair_replied = true;
+                        self.complete(request, Outcome::PinChanged);
+                    }
+                    return Err(Failure::Auth);
+                }
                 if let Some(Intent::Pair { id, .. }) = connection.intent {
                     let prompt = self.prompt(connection, id, false)?;
                     self.emit(Event::PairPrompt(prompt))?;
@@ -1127,16 +1146,14 @@ impl Engine {
                     return Err(Failure::Protocol);
                 }
                 let auth = connection.auth.as_ref().ok_or(Failure::Auth)?;
-                if self.approvals.iter().any(|entry| {
-                    entry.id == id
-                        && entry.peer == auth.id
-                        && entry.pin == auth.pin
-                        && now < entry.until
-                }) && self.refresh_pins()
-                    && self
-                        .pins
-                        .get(&auth.id)
-                        .is_some_and(|peer| peer.leaf_sha256 == auth.pin)
+                if self.refresh_pins()
+                    && self.pins.get(&auth.id).is_some_and(|peer| {
+                        peer.leaf_sha256 == auth.pin
+                            && match self.config.role {
+                                Role::Controller => peer.outbound_control,
+                                Role::Receiver => peer.inbound_control,
+                            }
+                    })
                 {
                     connection.pair_replied = true;
                     connection.closing_since = Some(now);
@@ -1248,7 +1265,7 @@ impl Engine {
         if result.is_ok() && self.refresh_pins() {
             Outcome::Ok
         } else if result.is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied) {
-            Outcome::Unauthorized
+            Outcome::PinChanged
         } else {
             Outcome::Storage
         }
@@ -1281,25 +1298,14 @@ impl Engine {
         } else {
             PairResult::Storage
         };
-        if result == PairResult::Allowed {
-            if self.approvals.len() >= 4 {
-                self.approvals.pop_front();
-            }
-            self.approvals.push_back(CachedApproval {
-                id,
-                peer: pending.prompt.peer_id,
-                pin: pending.pin,
-                until: now + PAIR_TIMEOUT,
-            });
-            if self.config.role == Role::Controller {
-                // TCP source port is ephemeral. Prefer discovered/configured
-                // endpoints, using the protocol default only as an address hint.
-                self.set_reconnect(pending.prompt.peer_id, None, now);
-                if let Some(target) = &mut self.reconnect {
-                    let mut address = pending.prompt.address;
-                    address.set_port(crate::config::DEFAULT_PORT);
-                    target.explicit = Some(Endpoint::Ip(address));
-                }
+        if result == PairResult::Allowed && self.config.role == Role::Controller {
+            // TCP source port is ephemeral. Prefer discovered/configured
+            // endpoints, using the protocol default only as an address hint.
+            self.set_reconnect(pending.prompt.peer_id, None, now);
+            if let Some(target) = &mut self.reconnect {
+                let mut address = pending.prompt.address;
+                address.set_port(crate::config::DEFAULT_PORT);
+                target.explicit = Some(Endpoint::Ip(address));
             }
         }
         let _ = self.emit(Event::PairClosed(id));
@@ -1362,6 +1368,7 @@ impl Engine {
             }
             let outcome = match reason {
                 Failure::Auth | Failure::Protocol => Outcome::Unauthorized,
+                Failure::PinChanged => Outcome::PinChanged,
                 Failure::Timeout => Outcome::TimedOut,
                 Failure::Stopped => Outcome::Cancelled,
                 _ => Outcome::Transport,
@@ -1423,7 +1430,6 @@ impl Engine {
             Command::Forget(peer) => match self.trust.revoke(peer) {
                 Ok(_) => {
                     self.refresh_pins();
-                    self.approvals.retain(|approval| approval.peer != peer);
                     if self
                         .reconnect
                         .as_ref()
@@ -1454,6 +1460,37 @@ impl Engine {
                     return;
                 }
                 outcome
+            }
+            Command::Cancel(id) => {
+                if self.lease.as_ref().is_some_and(|lease| lease.request == id)
+                    && !matches!(self.snapshot().input, InputMode::Remote { .. })
+                {
+                    self.end_lease(Reason::Timeout, now, true);
+                }
+                let matches_request = |intent: &Intent| matches!(intent, Intent::Pair { request, .. } if *request == id);
+                if let Some(resolving) = self
+                    .resolving
+                    .as_mut()
+                    .filter(|r| matches_request(&r.intent))
+                {
+                    resolving.cancelled = true;
+                }
+                if let Some(retry) = self
+                    .pair_retry
+                    .take_if(|retry| matches_request(&retry.intent))
+                    && let Intent::Pair { id, .. } = retry.intent
+                {
+                    let _ = self.emit(Event::PairClosed(id));
+                }
+                if let Some(index) = self
+                    .links
+                    .iter()
+                    .position(|link| link.intent.as_ref().is_some_and(matches_request))
+                {
+                    let link = self.links.swap_remove(index);
+                    self.connection_closed(link, now, Failure::Stopped);
+                }
+                Outcome::Ok
             }
             Command::Return => {
                 self.end_lease(Reason::User, now, true);

@@ -1,18 +1,22 @@
+use crate::pipe::{Job, Principal, Server};
 use keyarc_core::{
     config::{Config, Role},
+    discovery::Endpoint,
     identity::{Identity, TrustStore},
     input::hid_to_windows,
     session::{Command, Engine, Event, PairPrompt, PlatformAction, PlatformResult, Ticket},
 };
 use keyarc_windows::injector::{Backend, Geometry, Injector, Journal, Packet, Press, Rect};
+use keyarc_windows::ipc::{Request, outcome_exit};
+use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     path::Path,
     ptr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
         mpsc::{self, RecvTimeoutError, TryRecvError, sync_channel},
     },
     thread,
@@ -28,25 +32,64 @@ use windows_sys::Win32::{
         LibraryLoader::GetModuleHandleW,
         Registry::*,
         RemoteDesktop::{
-            NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
-            WTSUnRegisterSessionNotification,
+            NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSActive,
+            WTSConnectState, WTSFreeMemory, WTSQuerySessionInformationW,
+            WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
         },
         StationsAndDesktops::*,
         Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken},
     },
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
 };
 use windows_sys::core::BOOL;
 
 const EXTRA_INFO: usize = 0x4B41_4B56;
 const TICK: Duration = Duration::from_millis(5);
 static INTERACTIVE: AtomicBool = AtomicBool::new(true);
+static SESSION_AVAILABLE: AtomicBool = AtomicBool::new(true);
+static POWER_AVAILABLE: AtomicBool = AtomicBool::new(true);
+static PAIR_REPLY: AtomicI32 = AtomicI32::new(0);
+static DISPLAY_EPOCH: AtomicU32 = AtomicU32::new(0);
 
-fn wide(text: &str) -> Vec<u16> {
+fn session_active() -> bool {
+    unsafe {
+        let mut value = ptr::null_mut();
+        let mut size = 0;
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSConnectState,
+            &mut value,
+            &mut size,
+        ) == 0
+        {
+            return false;
+        }
+        let active = !value.is_null()
+            && size as usize == size_of::<i32>()
+            && value.cast::<i32>().read_unaligned() == WTSActive;
+        WTSFreeMemory(value.cast());
+        active
+    }
+}
+
+fn publish_interactive() {
+    INTERACTIVE.store(
+        SESSION_AVAILABLE.load(Ordering::Acquire) && POWER_AVAILABLE.load(Ordering::Acquire),
+        Ordering::Release,
+    );
+    DISPLAY_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-struct Handle(HANDLE);
+pub(crate) struct Handle(pub HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
         unsafe {
@@ -367,6 +410,11 @@ impl Backend for Win32Backend {
         }
     }
 
+    fn cursor(&self) -> Option<(i32, i32)> {
+        let mut point = POINT::default();
+        (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
+    }
+
     fn already_down(&self, press: Press) -> bool {
         let key = match press {
             Press::Key(usage) => {
@@ -452,11 +500,13 @@ impl Backend for Win32Backend {
 enum InjectionEvent {
     Ready { ready: bool, generation: u32 },
     Result(PlatformResult),
+    EdgeReturn(Ticket, u8, u16),
 }
 
 fn injector_thread(
     logon: String,
     preferred: Option<String>,
+    edge_settings: keyarc_core::config::EdgeSettings,
     jobs: mpsc::Receiver<(Ticket, PlatformAction)>,
     results: mpsc::SyncSender<InjectionEvent>,
 ) -> io::Result<()> {
@@ -470,18 +520,32 @@ fn injector_thread(
     let mut last_report = None;
     let mut next_sample = Instant::now();
     let mut retry_at = next_sample;
+    let started = next_sample;
+    let mut display_epoch = DISPLAY_EPOCH.load(Ordering::Acquire);
     loop {
         let now = Instant::now();
+        let epoch = DISPLAY_EPOCH.load(Ordering::Acquire);
+        if epoch != display_epoch {
+            display_epoch = epoch;
+            next_sample = now;
+            recovering = true;
+            generation = generation.wrapping_add(1);
+            let _ = results.try_send(InjectionEvent::Ready {
+                ready: false,
+                generation,
+            });
+        }
         if now >= next_sample {
             next_sample = now + Duration::from_millis(50);
             let geometry = injector.ready_geometry();
+            if previous_geometry != geometry {
+                recovering = true;
+                generation = generation.wrapping_add(1);
+                previous_geometry = geometry;
+            }
             if recovering && geometry.is_some() && now >= retry_at {
                 recovering = !injector.clear_all();
                 retry_at = now + Duration::from_millis(250);
-            }
-            if previous_geometry != geometry {
-                generation = generation.wrapping_add(1);
-                previous_geometry = geometry;
             }
             let state = (geometry.is_some() && !recovering, generation);
             if last_report != Some(state)
@@ -497,7 +561,18 @@ fn injector_thread(
         }
         match jobs.recv_timeout(TICK) {
             Ok((ticket, action)) => {
-                let ok = injector.apply(action, generation);
+                let (ok, edge) = if DISPLAY_EPOCH.load(Ordering::Acquire) != display_epoch
+                    || (recovering && !matches!(action, PlatformAction::Release(_)))
+                {
+                    (false, None)
+                } else {
+                    injector.apply_with_edge(
+                        action,
+                        generation,
+                        now.duration_since(started).as_millis() as u64,
+                        &edge_settings,
+                    )
+                };
                 if !ok
                     && matches!(
                         action,
@@ -511,6 +586,9 @@ fn injector_thread(
                     .is_err()
                 {
                     break;
+                }
+                if let Some((edge, position)) = edge {
+                    let _ = results.try_send(InjectionEvent::EdgeReturn(ticket, edge, position));
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -533,22 +611,35 @@ unsafe extern "system" fn window_proc(
                 WTS_SESSION_LOCK
                 | WTS_CONSOLE_DISCONNECT
                 | WTS_REMOTE_DISCONNECT
-                | WTS_SESSION_LOGOFF => INTERACTIVE.store(false, Ordering::Release),
-                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => {
-                    INTERACTIVE.store(true, Ordering::Release)
-                }
-                _ => {}
+                | WTS_SESSION_LOGOFF => SESSION_AVAILABLE.store(false, Ordering::Release),
+                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
+                | WTS_SESSION_LOGON => SESSION_AVAILABLE.store(true, Ordering::Release),
+                _ => return 0,
             }
+            publish_interactive();
             0
         }
         WM_POWERBROADCAST => {
             if wparam == PBT_APMSUSPEND as usize {
-                INTERACTIVE.store(false, Ordering::Release);
+                POWER_AVAILABLE.store(false, Ordering::Release);
+                publish_interactive();
             }
-            if wparam == PBT_APMRESUMEAUTOMATIC as usize {
-                INTERACTIVE.store(true, Ordering::Release);
+            if matches!(wparam as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+                POWER_AVAILABLE.store(true, Ordering::Release);
+                publish_interactive();
             }
             1
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            DISPLAY_EPOCH.fetch_add(1, Ordering::AcqRel);
+            0
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xffff) as i32;
+            if matches!(id, IDOK | IDCANCEL) {
+                PAIR_REPLY.store(id, Ordering::Release);
+            }
+            0
         }
         WM_QUERYENDSESSION => 1,
         WM_ENDSESSION if wparam != 0 => {
@@ -567,7 +658,25 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-struct Window(HWND);
+unsafe extern "system" fn desktop_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    DISPLAY_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+struct Window {
+    handle: HWND,
+    desktop_hook: HWINEVENTHOOK,
+    label: HWND,
+    approve: HWND,
+    deny: HWND,
+}
 impl Window {
     fn create() -> io::Result<Self> {
         unsafe {
@@ -589,8 +698,8 @@ impl Window {
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                420,
-                100,
+                440,
+                190,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 instance,
@@ -599,29 +708,102 @@ impl Window {
             if window.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let guard = Self(window);
+            let mut guard = Self {
+                handle: window,
+                desktop_hook: ptr::null_mut(),
+                label: ptr::null_mut(),
+                approve: ptr::null_mut(),
+                deny: ptr::null_mut(),
+            };
             if WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) == 0 {
                 return Err(io::Error::last_os_error());
             }
-            let label = CreateWindowExW(
+            guard.desktop_hook = SetWinEventHook(
+                EVENT_SYSTEM_DESKTOPSWITCH,
+                EVENT_SYSTEM_DESKTOPSWITCH,
+                ptr::null_mut(),
+                Some(desktop_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            guard.label = CreateWindowExW(
                 0,
                 windows_sys::w!("STATIC"),
-                windows_sys::w!("Ready for a pairing request. Close this window to stop sharing."),
+                windows_sys::w!("KeyArc receiver · Waiting for a pairing request"),
                 WS_CHILD | WS_VISIBLE,
                 14,
                 12,
                 385,
-                40,
+                75,
                 window,
                 ptr::null_mut(),
                 instance,
-                ptr::null(),
+                ptr::null_mut(),
             );
-            if label.is_null() {
+            guard.approve = CreateWindowExW(
+                0,
+                windows_sys::w!("BUTTON"),
+                windows_sys::w!("Allow"),
+                WS_CHILD | WS_TABSTOP,
+                14,
+                97,
+                90,
+                28,
+                window,
+                IDOK as usize as _,
+                instance,
+                ptr::null_mut(),
+            );
+            guard.deny = CreateWindowExW(
+                0,
+                windows_sys::w!("BUTTON"),
+                windows_sys::w!("Deny"),
+                WS_CHILD | WS_TABSTOP,
+                115,
+                97,
+                90,
+                28,
+                window,
+                IDCANCEL as usize as _,
+                instance,
+                ptr::null_mut(),
+            );
+            if [guard.label, guard.approve, guard.deny]
+                .iter()
+                .any(|handle| handle.is_null())
+            {
                 return Err(io::Error::last_os_error());
             }
             ShowWindow(window, SW_SHOWNOACTIVATE);
             Ok(guard)
+        }
+    }
+
+    fn pair_prompt(&self, prompt: PairPrompt) {
+        PAIR_REPLY.store(0, Ordering::Release);
+        let message = wide(&format!(
+            "Allow {} to pair?\r\nPeer fingerprint: {}\r\nThis PC: {}",
+            prompt.peer_name, prompt.peer_fingerprint, prompt.local_fingerprint
+        ));
+        unsafe {
+            SetWindowTextW(self.label, message.as_ptr());
+            ShowWindow(self.approve, SW_SHOW);
+            ShowWindow(self.deny, SW_SHOW);
+            ShowWindow(self.handle, SW_RESTORE);
+            FlashWindow(self.handle, 1);
+        }
+    }
+
+    fn close_prompt(&self) {
+        PAIR_REPLY.store(0, Ordering::Release);
+        unsafe {
+            ShowWindow(self.approve, SW_HIDE);
+            ShowWindow(self.deny, SW_HIDE);
+            SetWindowTextW(
+                self.label,
+                windows_sys::w!("KeyArc receiver · Waiting for a pairing request"),
+            );
         }
     }
 
@@ -642,9 +824,12 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         unsafe {
-            WTSUnRegisterSessionNotification(self.0);
-            if IsWindow(self.0) != 0 {
-                DestroyWindow(self.0);
+            if !self.desktop_hook.is_null() {
+                UnhookWinEvent(self.desktop_hook);
+            }
+            WTSUnRegisterSessionNotification(self.handle);
+            if IsWindow(self.handle) != 0 {
+                DestroyWindow(self.handle);
             }
         }
     }
@@ -662,26 +847,167 @@ pub fn show_error(error: &str) {
     }
 }
 
-fn ask_pair(prompt: PairPrompt) -> bool {
-    let text = wide(&format!(
-        "Allow {} to control this desktop?\n\nPeer: {}\nThis PC: {}",
-        prompt.peer_name, prompt.peer_fingerprint, prompt.local_fingerprint
-    ));
-    INTERACTIVE.load(Ordering::Acquire)
-        && default_input_desktop()
-        && unsafe {
-            MessageBoxW(
-                ptr::null_mut(),
-                text.as_ptr(),
-                windows_sys::w!("KeyArc pairing"),
-                MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
-            ) == IDOK
+fn receiver_status(engine: &Engine) -> Value {
+    let state = engine.snapshot();
+    let mut status = serde_json::to_value(&state).unwrap_or_else(|_| json!({}));
+    status["role"] = json!("receiver");
+    status["owner"] = json!("local");
+    status["displayGeneration"] = json!(state.screen_generation);
+    status["topologyReady"] = json!(state.local_ready);
+    status["activeDeviceId"] = match state.input {
+        keyarc_core::session::InputMode::Receiving { peer, .. } => json!(peer),
+        _ => Value::Null,
+    };
+    status
+}
+
+fn peer_target(
+    engine: &Engine,
+    config: &Config,
+    target: &str,
+) -> Result<(Option<String>, Option<String>), u8> {
+    let peers = engine.peers();
+    let candidates = engine.candidates();
+    let alias = config
+        .devices
+        .iter()
+        .find(|(_, device)| device.alias == target)
+        .map(|(id, _)| *id);
+    let matches: BTreeSet<_> = peers
+        .iter()
+        .filter(|(id, peer)| id.to_string() == target || peer.display_name == target)
+        .map(|(id, _)| *id)
+        .chain(
+            candidates
+                .iter()
+                .filter(|candidate| candidate.id.to_string() == target || candidate.name == target)
+                .map(|candidate| candidate.id),
+        )
+        .collect();
+    if alias.is_none() && matches.len() > 1 {
+        return Err(2);
+    }
+    let id = alias.or_else(|| matches.first().copied());
+    let endpoint = id
+        .and_then(|id| config.devices.get(&id))
+        .and_then(|device| device.manual_endpoints.first())
+        .cloned()
+        .or_else(|| {
+            id.and_then(|id| candidates.iter().find(|candidate| candidate.id == id))
+                .and_then(|candidate| candidate.addresses.first())
+                .map(ToString::to_string)
+        })
+        .or_else(|| id.is_none().then(|| target.to_owned()));
+    Ok((id.map(|id| id.to_string()), endpoint))
+}
+
+fn registry_text(root: HKEY, path: &str, key: &str) -> Option<String> {
+    let mut buffer = [0u16; 4096];
+    let mut count = size_of_val(&buffer) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            wide(path).as_ptr(),
+            wide(key).as_ptr(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut count,
+        )
+    };
+    (status == ERROR_SUCCESS).then(|| {
+        let len = buffer
+            .iter()
+            .position(|ch| *ch == 0)
+            .unwrap_or(buffer.len());
+        String::from_utf16_lossy(&buffer[..len])
+    })
+}
+
+fn evergreen_version() -> Option<String> {
+    const CLIENT: &str = r"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+    [
+        (
+            HKEY_LOCAL_MACHINE,
+            format!(r"SOFTWARE\WOW6432Node\{CLIENT}"),
+        ),
+        (HKEY_CURRENT_USER, format!(r"Software\{CLIENT}")),
+    ]
+    .iter()
+    .find_map(|(root, path)| {
+        registry_text(*root, path, "pv")
+            .filter(|version| !version.is_empty() && version != "0.0.0.0")
+    })
+}
+
+fn start_request(
+    engine: &mut Engine,
+    config: &Config,
+    request: &Request,
+    sequence: u64,
+    now: Instant,
+) -> Option<Value> {
+    let target = request.args.target.as_deref().unwrap_or("");
+    let response = |code, data| Some(request.response(code, data));
+    let action = match request.cmd.as_str() {
+        "status" => return response(0, receiver_status(engine)),
+        "devices" => {
+            return response(
+                0,
+                json!({
+                    "trusted": engine.peers(), "discovered": engine.candidates(),
+                    "aliases": config.devices, "onlineDeviceId": engine.snapshot().peer_id,
+                }),
+            );
         }
+        "doctor" => {
+            return response(
+                0,
+                json!({"checks": {
+                    "capture": "receiverOnly", "interactive": INTERACTIVE.load(Ordering::Acquire),
+                    "defaultDesktop": default_input_desktop(), "injectionReady": engine.snapshot().local_ready,
+                    "listener": engine.listening(), "discovery": !engine.snapshot().discovery_error,
+                    "tlsPins": if engine.snapshot().trust_error {"invalid"} else {"available"},
+                    "firewall": "unknown", "webView2": evergreen_version(),
+                    "loginItem": registry_text(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "KeyArc").is_some(),
+                }}),
+            );
+        }
+        "switch" if target != "local" => return response(7, json!({})),
+        "switch" | "return" => Command::Return,
+        "enable" => Command::SetEnabled(true),
+        "disable" => Command::SetEnabled(false),
+        "pair" => {
+            if !engine.snapshot().enabled || !INTERACTIVE.load(Ordering::Acquire) {
+                return response(7, json!({}));
+            }
+            match peer_target(engine, config, target) {
+                Ok((id, Some(endpoint))) => match Endpoint::parse(&endpoint, config.listen_port) {
+                    Ok(endpoint) => Command::Pair {
+                        endpoint,
+                        expected: id.and_then(|id| id.parse().ok()),
+                    },
+                    Err(_) => return response(2, json!({})),
+                },
+                Ok((id, None)) => {
+                    let trusted = id
+                        .is_some_and(|id| engine.peers().keys().any(|peer| peer.to_string() == id));
+                    return response(if trusted { 0 } else { 5 }, json!({}));
+                }
+                Err(code) => return response(code, json!({})),
+            }
+        }
+        _ => return response(2, json!({})),
+    };
+    engine.command(sequence, action, now);
+    None
 }
 
 pub fn run() -> io::Result<()> {
+    let principal = Principal::current()?;
     let logon = logon_key()?;
     let _instance = single_instance(&logon)?;
+    let control = Server::start(principal)?;
     let directory = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .ok_or_else(|| io::Error::other("LOCALAPPDATA is unavailable"))?
@@ -701,21 +1027,29 @@ pub fn run() -> io::Result<()> {
     }
     let identity = load_identity(&directory)?;
     let preferred = config.preferred_receive_display_id.clone();
+    let edge_settings = config.edge.clone();
     let mut engine = Engine::new(
-        config,
+        config.clone(),
         identity,
         TrustStore::new(directory.join("trust.json")),
         Some(config_path),
         None,
     )?;
+    SESSION_AVAILABLE.store(session_active(), Ordering::Release);
+    publish_interactive();
+    if !INTERACTIVE.load(Ordering::Acquire) {
+        engine.command(0, Command::Suspend, Instant::now());
+    }
     let window = Window::create()?;
     let (jobs, work) = sync_channel(32);
     let (results, events) = sync_channel(64);
     let injector = thread::Builder::new()
         .name("KeyArc SendInput".into())
-        .spawn(move || injector_thread(logon, preferred, work, results))?;
-    let (approval, responses) = mpsc::channel();
-    let mut dialog = false;
+        .spawn(move || injector_thread(logon, preferred, edge_settings, work, results))?;
+    let mut dialog = None;
+    let mut serial = 0u64;
+    let mut pending = BTreeMap::<u64, Job>::new();
+    let mut recent = BTreeMap::<String, (Request, Value, Instant)>::new();
     let mut shutdown = None;
     let mut interactive = INTERACTIVE.load(Ordering::Acquire);
     loop {
@@ -742,6 +1076,14 @@ pub fn run() -> io::Result<()> {
                 Ok(InjectionEvent::Ready { ready, generation }) => {
                     engine.platform_changed(ready, false, generation, now)
                 }
+                Ok(InjectionEvent::EdgeReturn(ticket, edge, position)) => {
+                    let state = engine.snapshot();
+                    if state.generation == ticket.generation
+                        && matches!(state.input, keyarc_core::session::InputMode::Receiving { epoch, .. } if epoch == ticket.epoch)
+                    {
+                        engine.edge_return(edge, position, now);
+                    }
+                }
                 Ok(InjectionEvent::Result(result)) => engine.platform_result(result, now),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -753,9 +1095,57 @@ pub fn run() -> io::Result<()> {
                 }
             }
         }
-        if let Ok((id, allow)) = responses.try_recv() {
-            dialog = false;
-            engine.command(0, Command::Approve { id, allow }, now);
+        let decision = PAIR_REPLY.swap(0, Ordering::AcqRel);
+        if decision != 0
+            && let Some(id) = dialog.take()
+        {
+            window.close_prompt();
+            engine.command(
+                0,
+                Command::Approve {
+                    id,
+                    allow: decision == IDOK
+                        && INTERACTIVE.load(Ordering::Acquire)
+                        && default_input_desktop(),
+                },
+                now,
+            );
+        }
+        recent.retain(|_, (_, _, expiry)| now < *expiry);
+        let cancelled: Vec<_> = pending
+            .iter()
+            .filter(|(_, job)| now >= job.deadline || !job.live.load(Ordering::Acquire))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in cancelled {
+            if let Some(job) = pending.remove(&id) {
+                engine.command(0, Command::Cancel(id), now);
+                let _ = job.reply.try_send(job.request.response(6, json!({})));
+            }
+        }
+        if shutdown.is_none() {
+            while let Ok(job) = control.requests.try_recv() {
+                if now >= job.deadline || !job.live.load(Ordering::Acquire) {
+                    continue;
+                }
+                if let Some((request, reply, _)) = recent.get(&job.request.id) {
+                    let response = if request == &job.request {
+                        reply.clone()
+                    } else {
+                        job.request.response(2, json!({}))
+                    };
+                    let _ = job.reply.try_send(response);
+                    continue;
+                }
+                serial = serial.wrapping_add(1);
+                if let Some(response) =
+                    start_request(&mut engine, &config, &job.request, serial, now)
+                {
+                    let _ = job.reply.try_send(response);
+                } else {
+                    pending.insert(serial, job);
+                }
+            }
         }
         engine.tick(now);
         while let Some(event) = engine.pop_event() {
@@ -765,15 +1155,43 @@ pub fn run() -> io::Result<()> {
                         engine.platform_result(PlatformResult { ticket, ok: false }, now);
                     }
                 }
-                Event::PairPrompt(prompt) if prompt.incoming && !dialog && shutdown.is_none() => {
-                    let approval = approval.clone();
-                    dialog = thread::Builder::new()
-                        .name("KeyArc pairing".into())
-                        .spawn(move || {
-                            let id = prompt.id;
-                            let _ = approval.send((id, ask_pair(prompt)));
-                        })
-                        .is_ok();
+                Event::PairPrompt(prompt)
+                    if prompt.incoming && dialog.is_none() && shutdown.is_none() =>
+                {
+                    dialog = Some(prompt.id);
+                    window.pair_prompt(prompt);
+                }
+                Event::PairClosed(id) if dialog == Some(id) => {
+                    dialog = None;
+                    window.close_prompt();
+                }
+                Event::Complete { request, outcome } => {
+                    if let Some(job) = pending.remove(&request) {
+                        let data = if matches!(
+                            job.request.cmd.as_str(),
+                            "return" | "switch" | "disable"
+                        ) {
+                            let pending = engine.snapshot().release_pending;
+                            json!({"localInputRestored": true, "remoteRelease": if pending {"pending"} else {"n/a"}})
+                        } else {
+                            json!({})
+                        };
+                        let pin_changed = outcome == keyarc_core::session::Outcome::PinChanged;
+                        let mut value = job.request.response(outcome_exit(outcome), data);
+                        if pin_changed {
+                            value["error"]["code"] = json!("PIN_CHANGED");
+                            value["error"]["message"] = json!(
+                                "The device certificate no longer matches its saved fingerprint"
+                            );
+                        }
+                        if recent.len() < 64 {
+                            recent.insert(
+                                job.request.id.clone(),
+                                (job.request, value.clone(), now + Duration::from_secs(5)),
+                            );
+                        }
+                        let _ = job.reply.try_send(value);
+                    }
                 }
                 _ => {}
             }

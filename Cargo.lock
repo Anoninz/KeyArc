@@ -262,6 +262,7 @@ name = "keyarc_windows"
 version = "0.1.0"
 dependencies = [
  "keyarc_core",
+ "serde",
  "serde_json",
  "tempfile",
  "windows-sys 0.61.2",

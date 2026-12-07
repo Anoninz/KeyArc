@@ -214,13 +214,29 @@ fn allows_then_switches_releases_on_disconnect_and_reconnects_ready_only() {
     };
     left.engine
         .accept_input(generation, epoch, down, Instant::now());
-    pump_until(&mut left, &mut right, |_, right| right.injected.len() == 2);
+    let option_down = Input::Key {
+        page: wire::HID_KEYBOARD,
+        usage: 0xe2,
+        action: wire::KeyAction::Down,
+    };
+    let option_up = Input::Key {
+        page: wire::HID_KEYBOARD,
+        usage: 0xe2,
+        action: wire::KeyAction::Up,
+    };
+    left.engine
+        .accept_input(generation, epoch, option_down, Instant::now());
+    pump_until(&mut left, &mut right, |_, right| {
+        right.injected == [down, down, option_down]
+    });
     left.engine.command(6, Command::Return, Instant::now());
     pump_until(&mut left, &mut right, |left, right| {
         left.complete(6) == Some(Outcome::Ok)
             && left.engine.snapshot().input == InputMode::Local
-            && right.released == [up, up]
+            && left.engine.snapshot().remote_release == "confirmed"
+            && right.released.len() == 3
     });
+    assert!(right.released[1..].contains(&up) && right.released[1..].contains(&option_up));
     assert_eq!(left.engine.snapshot().state, SessionState::Ready);
     assert_eq!(right.engine.snapshot().state, SessionState::Ready);
 }
@@ -296,6 +312,18 @@ fn pinned_tls_rejects_changed_certificate_and_never_uses_pairing_fallback() {
             .iter()
             .all(|event| !matches!(event, Event::PairPrompt(_)))
     );
+    left.engine.command(
+        9,
+        Command::Pair {
+            endpoint: right.endpoint(),
+            expected: Some(right.id),
+        },
+        Instant::now(),
+    );
+    pump_until(&mut left, &mut right, |left, _| {
+        left.complete(9) == Some(Outcome::PinChanged)
+    });
+    assert!(right.pair_id().is_none());
     assert_eq!(
         TrustStore::new(left.trust.clone()).load().unwrap()[&right.id].leaf_sha256,
         Fingerprint::of(b"wrong")
@@ -346,13 +374,19 @@ fn lost_pair_result_is_recovered_once_with_the_same_approved_identity() {
     let id = begin_pair(&mut left, &mut right);
     // Close the old transport before the approved response can be delivered.
     // The responder has not yet polled that failure, so it records the
-    // approval and keeps the short-lived result for the reconnect.
+    // pin for the reconnect.
     let link = &right.engine.links[0].transport;
     link.cancel();
-    assert!(matches!(
-        link.events.recv_timeout(Duration::from_secs(2)).unwrap(),
-        TransportEvent::Closed(_)
-    ));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let event = link
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if matches!(event, TransportEvent::Closed(_)) {
+            break;
+        }
+    }
     right
         .engine
         .command(2, Command::Approve { id, allow: true }, Instant::now());
@@ -368,4 +402,71 @@ fn lost_pair_result_is_recovered_once_with_the_same_approved_identity() {
         .count();
     assert_eq!(prompts, 1);
     assert_eq!(left.engine.peers()[&right.id].leaf_sha256, right.pin);
+}
+
+#[test]
+fn edge_return_carries_position_to_exact_controller_lease_and_releases() {
+    let mut left = TestMachine::new(Role::Controller);
+    let mut right = TestMachine::new(Role::Receiver);
+    let id = begin_pair(&mut left, &mut right);
+    right
+        .engine
+        .command(40, Command::Approve { id, allow: true }, Instant::now());
+    pump_until(&mut left, &mut right, |left, _| {
+        left.engine.snapshot().peer_ready
+    });
+    left.engine.command(
+        41,
+        Command::Switch {
+            target: right.id,
+            edge: 0,
+            position: 22,
+        },
+        Instant::now(),
+    );
+    pump_until(&mut left, &mut right, |left, _| {
+        left.complete(41) == Some(Outcome::Ok)
+    });
+    let original = left.engine.snapshot();
+    assert_eq!(
+        right.engine.edge_return(1, 29_981, Instant::now()),
+        Outcome::Invalid
+    );
+    assert_eq!(
+        right.engine.edge_return(0, 29_981, Instant::now()),
+        Outcome::Ok
+    );
+    pump_until(&mut left, &mut right, |left, right| {
+        left.engine.snapshot().input == InputMode::Local
+            && right.engine.snapshot().input == InputMode::Local
+            && left.engine.snapshot().remote_release == "confirmed"
+    });
+    assert!(
+        left.events
+            .iter()
+            .any(|event| matches!(event, Event::Platform {
+        ticket, action: PlatformAction::RestoreCapture { position: Some(29_981) },
+    } if ticket.generation == original.generation))
+    );
+}
+
+#[test]
+fn abandoned_pair_closes_prompt_before_late_approval() {
+    let mut left = TestMachine::new(Role::Controller);
+    let mut right = TestMachine::new(Role::Receiver);
+    let id = begin_pair(&mut left, &mut right);
+    left.engine.command(20, Command::Cancel(1), Instant::now());
+    pump_until(&mut left, &mut right, |left, right| {
+        left.complete(1) == Some(Outcome::Cancelled)
+            && right
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::PairClosed(closed) if *closed == id))
+    });
+    right
+        .engine
+        .command(21, Command::Approve { id, allow: true }, Instant::now());
+    right.pump();
+    assert_eq!(right.complete(21), Some(Outcome::Invalid));
+    assert!(!left.trust.exists() && !right.trust.exists());
 }

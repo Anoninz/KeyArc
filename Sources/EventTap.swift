@@ -11,6 +11,7 @@ final class EventTap {
         let ready = DispatchSemaphore(value: 0)
         let exited = DispatchSemaphore(value: 0)
         var loop: CFRunLoop!
+        let pulse = Atomic<UInt64>(0)
     }
 
     private let state = LoopState()
@@ -42,8 +43,13 @@ final class EventTap {
         let thread = Thread { [state] in
             state.loop = CFRunLoopGetCurrent()
             CFRunLoopAddSource(state.loop, source, .defaultMode)
+            let watchdog = CFRunLoopTimerCreateWithHandler(nil, CFAbsoluteTimeGetCurrent(), 0.025, 0, 0) { [state] _ in
+                state.pulse.store(DispatchTime.now().uptimeNanoseconds, ordering: .releasing)
+            }
+            CFRunLoopAddTimer(state.loop, watchdog, .defaultMode)
             state.ready.signal()
             CFRunLoopRun()
+            CFRunLoopRemoveTimer(state.loop, watchdog, .defaultMode)
             CFRunLoopRemoveSource(state.loop, source, .defaultMode)
             state.exited.signal()
         }
@@ -63,6 +69,15 @@ final class EventTap {
     }
 
     var isRunning: Bool { running.load(ordering: .acquiring) }
+
+    var healthy: Bool {
+        isRunning && DispatchTime.now().uptimeNanoseconds &- state.pulse.load(ordering: .acquiring) < 120_000_000
+    }
+
+    func perform(_ work: @escaping () -> Void) {
+        CFRunLoopPerformBlock(state.loop, CFRunLoopMode.defaultMode.rawValue, work)
+        CFRunLoopWakeUp(state.loop)
+    }
 
     // Called only from the host/control paths, never from an event callback.
     func sync<T>(_ work: @escaping () -> T) -> T {

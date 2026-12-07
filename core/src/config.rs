@@ -65,7 +65,7 @@ impl Hotkey {
 pub struct Hotkeys {
     #[serde(rename = "return")]
     pub emergency: Hotkey,
-    pub switch: BTreeMap<Uuid, Hotkey>,
+    pub switch: BTreeMap<String, Hotkey>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -187,7 +187,10 @@ impl Config {
         }
         let mut hotkeys = BTreeSet::from([self.hotkeys.emergency.validate()?]);
         for (id, key) in &self.hotkeys.switch {
-            if !self.devices.contains_key(id) || !hotkeys.insert(key.validate()?) {
+            if (id != "local"
+                && !Uuid::parse_str(id).is_ok_and(|id| self.devices.contains_key(&id)))
+                || !hotkeys.insert(key.validate()?)
+            {
                 return Err(invalid("unknown device or conflicting hotkey"));
             }
         }

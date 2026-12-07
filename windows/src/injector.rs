@@ -102,6 +102,9 @@ pub trait Backend {
     fn desktop_available(&self) -> bool;
     fn geometry(&self) -> Option<Geometry>;
     fn already_down(&self, press: Press) -> bool;
+    fn cursor(&self) -> Option<(i32, i32)> {
+        None
+    }
     fn send(&mut self, packet: Packet) -> bool;
 }
 
@@ -115,6 +118,7 @@ pub struct Injector<B, J> {
     journal: J,
     held: BTreeSet<Press>,
     debt: BTreeSet<Press>,
+    return_edge: Option<ReturnEdge>,
 }
 
 impl<B: Backend, J: Journal> Injector<B, J> {
@@ -125,6 +129,7 @@ impl<B: Backend, J: Journal> Injector<B, J> {
             journal,
             held: BTreeSet::new(),
             debt,
+            return_edge: None,
         })
     }
 
@@ -138,6 +143,7 @@ impl<B: Backend, J: Journal> Injector<B, J> {
     /// The portable receiver performs this only at startup, after an input
     /// failure, or when its interactive desktop becomes unavailable.
     pub fn clear_all(&mut self) -> bool {
+        self.return_edge = None;
         if self.debt.is_empty() {
             return true;
         }
@@ -158,22 +164,74 @@ impl<B: Backend, J: Journal> Injector<B, J> {
                 position,
                 screen_gen,
             } => {
-                screen_gen == screen_generation
+                self.return_edge = None;
+                let ready = screen_gen == screen_generation
                     && self.debt.is_empty()
                     && self.ready_geometry().is_some_and(|geometry| {
                         edge == 4
                             || geometry
                                 .entry(edge, position)
                                 .is_some_and(|packet| self.send(packet))
-                    })
+                    });
+                if ready {
+                    self.return_edge = Some(ReturnEdge::new(if edge == 4 { 0 } else { edge }));
+                }
+                ready
             }
             PlatformAction::Inject(input) => self.inject(input),
             PlatformAction::Release(input) => match press_edge(input) {
                 Some((press, KeyAction::Up)) => self.release(press),
                 _ => false,
             },
-            PlatformAction::AcquireCapture | PlatformAction::RestoreCapture => false,
+            PlatformAction::AcquireCapture | PlatformAction::RestoreCapture { .. } => false,
         }
+    }
+
+    pub fn apply_with_edge(
+        &mut self,
+        action: PlatformAction,
+        generation: u32,
+        elapsed_ms: u64,
+        settings: &keyarc_core::config::EdgeSettings,
+    ) -> (bool, Option<(u8, u16)>) {
+        let PlatformAction::Inject(Input::Move { dx, dy }) = action else {
+            return (self.apply(action, generation), None);
+        };
+        let before = self
+            .return_edge
+            .as_ref()
+            .and_then(|_| self.backend.cursor());
+        let ok = self.apply(action, generation);
+        let edge = if ok && settings.enabled {
+            let geometry = self.ready_geometry();
+            let after = self.backend.cursor();
+            let dragging = self
+                .held
+                .iter()
+                .any(|press| matches!(press, Press::Button(_)));
+            before
+                .zip(after)
+                .zip(geometry)
+                .and_then(|((before, after), geometry)| {
+                    let state = self.return_edge.as_mut()?;
+                    state
+                        .sample(
+                            EdgeSample {
+                                monitor: geometry.monitor,
+                                before,
+                                after,
+                                delta: (dx, dy),
+                                dragging,
+                                now: elapsed_ms,
+                            },
+                            settings,
+                        )
+                        .map(|position| (state.edge, position))
+                })
+        } else {
+            None
+        };
+        (ok, edge)
     }
 
     fn inject(&mut self, input: Input) -> bool {
@@ -259,5 +317,81 @@ fn press_edge(input: Input) -> Option<(Press, KeyAction)> {
             if down { KeyAction::Down } else { KeyAction::Up },
         )),
         _ => None,
+    }
+}
+
+pub struct ReturnEdge {
+    edge: u8,
+    locked: bool,
+    pressure: Option<(u64, u64, u64)>,
+}
+
+pub struct EdgeSample {
+    pub monitor: Rect,
+    pub before: (i32, i32),
+    pub after: (i32, i32),
+    pub delta: (i32, i32),
+    pub dragging: bool,
+    pub now: u64,
+}
+
+impl ReturnEdge {
+    pub fn new(edge: u8) -> Self {
+        Self {
+            edge,
+            locked: false,
+            pressure: None,
+        }
+    }
+
+    pub fn sample(
+        &mut self,
+        input: EdgeSample,
+        settings: &keyarc_core::config::EdgeSettings,
+    ) -> Option<u16> {
+        let m = input.monitor;
+        let relative = |point: (i32, i32)| {
+            (
+                i64::from(point.0) - i64::from(m.x),
+                i64::from(point.1) - i64::from(m.y),
+            )
+        };
+        let (x, y) = relative(input.after);
+        let (old_x, old_y) = relative(input.before);
+        let (dx, dy) = (i64::from(input.delta.0), i64::from(input.delta.1));
+        let (w, h) = (i64::from(m.width) - 1, i64::from(m.height) - 1);
+        let (distance, old_distance, along, length, push) = match self.edge {
+            0 => (x, old_x, y, h, -dx),
+            1 => (w - x, w - old_x, y, h, dx),
+            2 => (y, old_y, x, w, -dy),
+            3 => (h - y, h - old_y, x, w, dy),
+            _ => return None,
+        };
+        let corner = i64::from(settings.corner_dp);
+        // A neighboring display can carry the pointer past this edge while
+        // the same outward gesture is still in progress.
+        if distance > 2 || along < corner || along > length - corner {
+            self.locked = false;
+            self.pressure = None;
+            return None;
+        }
+        if self.locked || push <= 0 || input.dragging || length <= 0 || distance > old_distance {
+            self.pressure = None;
+            return None;
+        }
+        let (first, total) = self
+            .pressure
+            .filter(|(_, last, _)| input.now.saturating_sub(*last) <= 300)
+            .map_or((input.now, 0), |(first, _, total)| (first, total));
+        let total = total.saturating_add(push as u64);
+        self.pressure = Some((first, input.now, total));
+        if settings.resistance
+            && (input.now.saturating_sub(first) < u64::from(settings.dwell_ms)
+                || total < u64::from(settings.push_dp))
+        {
+            return None;
+        }
+        self.locked = true;
+        Some(((along * 65_535 + length / 2) / length) as u16)
     }
 }

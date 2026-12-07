@@ -1,0 +1,253 @@
+import CoreGraphics
+import Darwin
+import Foundation
+
+@main
+enum KVMTests {
+    static func main() throws {
+        if CommandLine.arguments.dropFirst().first == "cli" {
+            let directory = URL(fileURLWithPath: CommandLine.arguments[2])
+            exit(KVMIPC.cli(Array(CommandLine.arguments.dropFirst(3)), directory: directory))
+        }
+        try topology()
+        try cursor()
+        try hotkeys()
+        try ipcStartup(URL(fileURLWithPath: CommandLine.arguments[1]))
+        try ipc(URL(fileURLWithPath: CommandLine.arguments[1]))
+    }
+
+    struct Failure: Error { let message: String }
+
+    static func check(_ test: @autoclosure () -> Bool, _ message: String) throws {
+        guard test() else { throw Failure(message: message) }
+    }
+
+    static func topology() throws {
+        let left = KVMTopology.Display(id: 1, rect: CGRect(x: -800, y: -100, width: 800, height: 600))
+        let right = KVMTopology.Display(id: 2, rect: CGRect(x: 0, y: 0, width: 800, height: 300))
+        let mirror = KVMTopology.Display(id: 3, rect: right.rect)
+        let topology = KVMTopology(displays: [left, right, mirror], side: .right, corners: 24)
+        try check(topology.displays.count == 2, "Equal mirrored rectangles must collapse")
+        let testPoint = CGPoint(x: -1, y: -50)
+        guard let seam = topology.seams.first(where: { $0.contains(testPoint) }) else {
+            throw Failure(message: "Negative global origin must have an outer edge")
+        }
+        try check(!topology.seams.contains { $0.contains(CGPoint(x: -1, y: 100)) }, "Touching edge must be excluded")
+        try check(!topology.seams.contains { $0.contains(CGPoint(x: -1, y: -80)) }, "Physical corner must be excluded")
+        let destination = seam.decode(seam.encode(testPoint))
+        try check(destination.x == -8 && abs(destination.y + 50) < 0.002, "Return must round-trip inside the same seam")
+        var pressure = KVMEdgePressure()
+        var settings = KVMEdgePressure.Settings()
+        func move(_ time: UInt64, _ dx: CGFloat, dragging: Bool = false, p: CGPoint = testPoint) -> Bool {
+            pressure.move(point: p, delta: CGPoint(x: dx, y: 0), dragging: dragging, at: time,
+                          topology: topology, settings: settings) != nil
+        }
+        try check(!move(0, 4) && !move(119, 3) && move(120, 1), "120 ms and 8 pt are both required")
+        try check(!move(121, 10), "The edge may not immediately retrigger")
+        try check(!move(122, -10, p: CGPoint(x: -30, y: -50)), "Leaving the band rearms the edge")
+        settings.resistance = false
+        try check(!move(369, 1) && !move(370, 10, dragging: true) && move(371, 1),
+                  "250 ms cooldown and drag suppression apply with resistance disabled")
+        print("PASS multi-display edge clipping, pressure, cooldown and return position")
+    }
+
+    final class MockCursor: CursorBackend {
+        var calls: [String] = []
+        var failures: Set<String> = []
+        func step(_ name: String) -> Bool {
+            calls.append(name)
+            return !failures.contains(name)
+        }
+        func associate(_ enabled: Bool) -> Bool { step(enabled ? "associate" : "disassociate") }
+        func hide(_ display: CGDirectDisplayID) -> Bool { step("hide:\(display)") }
+        func show(_ display: CGDirectDisplayID) -> Bool { step("show:\(display)") }
+        func warp(_ point: CGPoint) -> Bool { step("warp") }
+    }
+
+    static func cursor() throws {
+        let fake = MockCursor()
+        let cursor = CursorCoordinator(backend: fake)
+        fake.failures = ["disassociate"]
+        try check(!cursor.acquire(display: 7) && fake.calls == ["disassociate"], "Detach failure may not hide")
+        fake.calls.removeAll()
+        fake.failures = ["hide:7"]
+        try check(!cursor.acquire(display: 7) && cursor.owner == .local &&
+                  fake.calls == ["disassociate", "hide:7", "associate"], "Hide failure rolls back detach only")
+        fake.calls.removeAll()
+        fake.failures.removeAll()
+        try check(cursor.acquire(display: 7) && cursor.owner == .acquiring, "Cursor waits for commit")
+        cursor.commit()
+        try check(cursor.owner == .remote, "ACK commits cursor ownership")
+        fake.failures = ["warp", "associate", "show:1"]
+        try check(!cursor.restore(point: .zero, fallbackDisplay: 1, validDisplays: [1]) &&
+                  fake.calls == ["disassociate", "hide:7", "warp", "associate", "show:1"],
+                  "All restoration steps must run after partial failures")
+        try check(cursor.owner == .restoring && !cursor.acquire(display: 1), "Debts block a subsequent lease")
+        fake.failures.removeAll()
+        try check(cursor.restore(point: .zero, fallbackDisplay: 1, validDisplays: [1]) &&
+                  fake.calls.suffix(2) == ["associate", "show:1"] && cursor.owner == .local && !cursor.warpFailed,
+                  "Only outstanding association and visibility are retried and recovery clears the old warp error")
+        try check(cursor.acquire(display: 1), "Another capture can follow recovery")
+        fake.failures = ["warp"]
+        try check(!cursor.restore(point: .zero, fallbackDisplay: 1) && cursor.owner == .local && cursor.warpFailed,
+                  "Return reports its own warp failure even when no cursor debt remains")
+        let calls = fake.calls
+        try check(cursor.restore(point: .zero, fallbackDisplay: 1) && !cursor.warpFailed && fake.calls == calls,
+                  "A later return while already local succeeds without warping again")
+        print("PASS cursor ownership and recovery ordering using a mock backend")
+    }
+
+    static func hotkeys() throws {
+        let router = InputRouter(testing: true)
+        let peer = UUID()
+        var sends: [KeyArcKvmInput] = []
+        var intents: [InputRouter.SwitchIntent] = []
+        var revocations = 0
+        router.attach(send: { sends.append($0); return true }, revoked: { revocations += 1 })
+        let emergency = InputRouter.Hotkey(mods: ["control", "option"], hid: 69)
+        let device = InputRouter.Hotkey(mods: ["control", "option"], hid: 30)
+        router.setSwitching(.init(emergency: emergency, shortcuts: [(peer.uuidString, device)])) {
+            intents.append($0)
+        }
+        let lease = InputRouter.Lease(generation: 8, epoch: 1)
+        try check(router.prepare(lease) && router.activate(lease, peer: peer), "Test lease did not activate")
+        func key(_ spec: InputRouter.Hotkey, _ down: Bool, repeatKey: Bool = false) -> CGEvent {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(spec.macKey!), keyDown: down)!
+            event.flags = down ? spec.flags : []
+            if repeatKey { event.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+            return event
+        }
+        try check(router.route(key(device, true), type: .keyDown) == nil &&
+                  router.route(key(device, true, repeatKey: true), type: .keyDown) == nil &&
+                  router.route(key(device, false), type: .keyUp) == nil,
+                  "The device shortcut's down, repeat and up are swallowed")
+        try check(intents.map(\.target) == [peer.uuidString] && sends.isEmpty, "One remote switch intent is emitted")
+        func modifier(_ virtualKey: UInt16, _ flags: CGEventFlags, _ sideBits: UInt64) -> CGEvent {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: true)!
+            event.type = .flagsChanged
+            event.flags = CGEventFlags(rawValue: flags.rawValue | sideBits)
+            return event
+        }
+        let ctrlDown = modifier(0x3B, .maskControl, 0x0001)
+        let optionDown = modifier(0x3A, [.maskControl, .maskAlternate], 0x0021)
+        try check(router.route(ctrlDown, type: ctrlDown.type) == nil &&
+                  router.route(optionDown, type: optionDown.type) == nil &&
+                  sends.map(\.b) == [0xE0, 0xE2] && sends.map(\.flags) == [1, 1],
+                  "Real flagsChanged edges for left Ctrl and Option reach the active receiver")
+        let down = key(emergency, true)
+        let up = key(emergency, false)
+        try check(router.route(down, type: .keyDown) === down && router.mode == .local && revocations == 1 &&
+                  sends.count == 2, "The tap revokes capture itself and forwards the trigger only to Carbon")
+        try check(router.route(up, type: .keyUp) === up && revocations == 1,
+                  "Emergency key-up still reaches Carbon without another revocation")
+        let optionUp = modifier(0x3A, .maskControl, 0x0001)
+        let ctrlUp = modifier(0x3B, [], 0)
+        try check(router.route(optionUp, type: optionUp.type) == nil &&
+                  router.route(ctrlUp, type: ctrlUp.type) == nil && sends.count == 2,
+                  "Remote modifier releases are isolated from the local app")
+        let ordinary = key(device, true)
+        ordinary.flags = []
+        try check(router.route(ordinary, type: .keyDown) === ordinary && sends.count == 2,
+                  "The next unrelated key is immediately local")
+        _ = router.route(key(device, false), type: .keyUp)
+
+        for (enabled, coreAvailable) in [(false, true), (true, false)] {
+            router.setSwitching(.init(emergency: emergency, shortcuts: KVMController.targetShortcuts(
+                [peer.uuidString: device], enabled: enabled, coreAvailable: coreAvailable))) { intents.append($0) }
+            let down = key(device, true)
+            let up = key(device, false)
+            try check(router.route(down, type: .keyDown) === down && router.route(up, type: .keyUp) === up &&
+                      intents.count == 1, "Unavailable sharing leaves configured target shortcuts alone")
+        }
+        print("PASS target shortcuts, disabled hotkey passthrough and remote Ctrl+Option emergency return")
+    }
+
+    static func ipcStartup(_ scratch: URL) throws {
+        let stale = scratch.appendingPathComponent("stale")
+        try check(mkdir(stale.path, 0o700) == 0, "Create a private test directory")
+        let endpoint = stale.appendingPathComponent("control.sock").path
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        try check(fd >= 0, "Create a Unix socket to simulate a crash after bind")
+        do {
+            defer { close(fd) }
+            let result = try KVMIPC.address(endpoint) { bind(fd, $0, $1) }
+            try check(result == 0 && chmod(endpoint, 0o700) == 0 && !KVMIPC.privateSocket(endpoint),
+                      "The crash residue is an owned socket with a non-publicable mode")
+        }
+        let router = InputRouter(testing: true)
+        let owner = KVMController(router: router) { _ in }
+        let second = KVMController(router: router) { _ in }
+        try check(owner.claimInstance(directory: stale) == .primary && KVMIPC.privateSocket(endpoint),
+                  "A bound stale socket is replaced securely after acquiring the lock")
+        try check(second.claimInstance(directory: stale) == .duplicate, "A genuinely held lock identifies a duplicate")
+        let unsafe = scratch.appendingPathComponent("unsafe")
+        try check(mkdir(unsafe.path, 0o700) == 0, "Create an isolated endpoint directory")
+        let link = unsafe.appendingPathComponent("control.sock")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: URL(fileURLWithPath: endpoint))
+        try check(second.claimInstance(directory: unsafe) == .localOnly,
+                  "An unsafe socket path disables KVM without treating the App as a duplicate")
+        try check(KVMIPC.metadata(link.path).map { $0.st_mode & S_IFMT == S_IFLNK } == true,
+                  "A rejected symlink is left intact")
+        let doctor = KVMIPC.Request(v: 1, id: "startup-diagnostic", cmd: "doctor", args: [:])
+        let response = KVMIPC.invoke(doctor, directory: unsafe)
+        let checks = (response["data"] as? [String: Any])?["checks"] as? [String: Any]
+        try check(KVMIPC.exitCode(response) == 3 && checks?["ipcIssue"] as? String == "unsafeSocket",
+                  "Doctor explains that the rejected endpoint is unsafe")
+        withExtendedLifetime(owner) {}
+        print("PASS IPC fallback, genuine duplicate exclusion and stale socket recovery")
+    }
+
+    static func ipc(_ scratch: URL) throws {
+        let directory = scratch.appendingPathComponent("ipc")
+        let makeRequest: (String, String?, Int) -> KVMIPC.Request = { cmd, target, version in
+            .init(v: version, id: UUID().uuidString, cmd: cmd, args: target.map { ["target": $0] } ?? [:])
+        }
+        let missing = KVMIPC.invoke(makeRequest("status", nil, 1), directory: directory)
+        try check(KVMIPC.exitCode(missing) == 3, "Missing GUI must return 3 without a side effect")
+        let server = try KVMIPC.Server(directory: directory) { request, _, reply in
+            let data: [String: Any] = ["topologyReady": true, "displayGeneration": 42, "mode": "local"]
+            let code = ["denied": 4, "offline": 5, "timeout": 6, "display": 7, "storage": 1]
+            let matching = request.target.map {
+                KVMIPC.matchingDevices($0, aliases: ["012": "ambiguous", "034": "ambiguous"], trusted: [:], discovered: [])
+            } ?? []
+            reply(request.response(matching.count > 1 ? 2 : request.target.flatMap { code[$0] } ?? 0, data: data))
+        }
+        try withExtendedLifetime(server) {
+            do {
+                _ = try KVMIPC.Server(directory: directory) { _, _, _ in }
+                throw Failure(message: "Second GUI may not elect itself")
+            } catch KVMIPC.Failure.duplicate {}
+            let status = KVMIPC.invoke(makeRequest("status", nil, 1), directory: directory)
+            try check((status["data"] as? [String: Any])?["displayGeneration"] as? Int == 42,
+                      "Status crosses the real socket with its display generation")
+            for command in ["status", "devices", "switch", "return", "enable", "disable", "doctor", "pair"] {
+                try cli(command, target: ["switch", "pair"].contains(command) ? "local" : nil, code: 0, directory: directory)
+            }
+            for (target, code) in [("storage", 1), ("ambiguous", 2), ("denied", 4), ("offline", 5), ("timeout", 6), ("display", 7)] {
+                try cli("switch", target: target, code: code, directory: directory)
+            }
+            let version = KVMIPC.invoke(makeRequest("status", nil, 2), directory: directory)
+            try check(KVMIPC.exitCode(version) == 8, "Version is checked by the IPC server")
+        }
+        let link = scratch.appendingPathComponent("ipc-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: directory)
+        try check(KVMIPC.exitCode(KVMIPC.invoke(makeRequest("status", nil, 1), directory: link)) == 3,
+                  "Symlink directory must be refused")
+        print("PASS CLI JSON, exit codes 0–8, peer credentials and single instance over a real Unix socket")
+    }
+
+    static func cli(_ command: String, target: String?, code: Int, directory: URL) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        process.arguments = ["cli", directory.path, command] + (target.map { [$0] } ?? []) + ["--json"]
+        let output = Pipe()
+        process.standardOutput = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        try check(process.terminationStatus == Int32(code), "CLI \(command) must exit \(code)")
+        let response = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        try check(data.last == 10 && data.filter { $0 == 10 }.count == 1 &&
+                  response.map(KVMIPC.exitCode) == code, "CLI must emit a single JSON line")
+    }
+}

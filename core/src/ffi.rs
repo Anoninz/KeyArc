@@ -171,6 +171,9 @@ enum Request {
         position: u16,
     },
     Return,
+    Cancel {
+        request: u64,
+    },
     Enable,
     Disable,
     Status,
@@ -205,6 +208,7 @@ impl Request {
                 position,
             },
             Self::Return => Command::Return,
+            Self::Cancel { request } => Command::Cancel(request),
             Self::Enable => Command::SetEnabled(true),
             Self::Disable => Command::SetEnabled(false),
             Self::Suspend => Command::Suspend,
@@ -602,7 +606,10 @@ fn pack(event: &Event) -> Envelope {
                     record.c = screen_gen as i32;
                 }
                 PlatformAction::AcquireCapture => record.tag = 2,
-                PlatformAction::RestoreCapture => record.tag = 3,
+                PlatformAction::RestoreCapture { position } => {
+                    record.tag = 3;
+                    record.a = position.map_or(-1, i32::from);
+                }
                 PlatformAction::Inject(input) | PlatformAction::Release(input) => {
                     record.tag = if matches!(*action, PlatformAction::Inject(_)) {
                         4

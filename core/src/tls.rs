@@ -50,6 +50,17 @@ impl Channel {
 }
 
 #[derive(Debug)]
+pub(crate) struct PinMismatch;
+
+impl std::fmt::Display for PinMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("certificate fingerprint changed")
+    }
+}
+
+impl std::error::Error for PinMismatch {}
+
+#[derive(Debug)]
 struct Verifier {
     pins: Arc<BTreeMap<Uuid, Peer>>,
     channel: Channel,
@@ -77,6 +88,9 @@ impl Verifier {
         }
         match self.pins.get(&id) {
             Some(peer) if peer.leaf_sha256 == Fingerprint::of(der) => Ok(()),
+            Some(_) => Err(Error::InvalidCertificate(CertificateError::Other(
+                rustls::OtherError(Arc::new(PinMismatch)),
+            ))),
             None if self.channel == Channel::Pair => Ok(()),
             _ => Err(Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,

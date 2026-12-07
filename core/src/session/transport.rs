@@ -53,6 +53,7 @@ pub enum Failure {
     Io,
     Timeout,
     Auth,
+    PinChanged,
     Protocol,
     Overload,
     Stopped,
@@ -448,6 +449,11 @@ fn tls_write(tls: &mut Connection, socket: &mut TcpStream) -> Result<usize, Fail
 
 fn tls_failure(error: TlsError) -> Failure {
     match error {
+        TlsError::InvalidCertificate(rustls::CertificateError::Other(error))
+            if error.0.is::<tls::PinMismatch>() =>
+        {
+            Failure::PinChanged
+        }
         TlsError::InvalidCertificate(_)
         | TlsError::NoCertificatesPresented
         | TlsError::AlertReceived(
