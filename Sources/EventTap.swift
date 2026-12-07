@@ -1,82 +1,161 @@
+import CoreFoundation
 import CoreGraphics
 import Foundation
+import Synchronization
 
-// Event taps and their handlers are used from the main run loop.
+// One thread owns the Mach port, its sources, and all mutable routing state.
 final class EventTap {
-    typealias Handler = (CGEventTapProxy, CGEventType, CGEvent) -> CGEvent?
+    typealias Handler = (CGEventType, CGEvent) -> CGEvent?
 
+    private final class LoopState {
+        let ready = DispatchSemaphore(value: 0)
+        let exited = DispatchSemaphore(value: 0)
+        var loop: CFRunLoop!
+    }
+
+    private let state = LoopState()
     private let mask: CGEventMask
     private let handle: Handler
-    private let recover: (() -> Void)?
+    private let recover: () -> Void
+    private let pendingWork: () -> Void
+    private let running = Atomic(false)
     private var port: CFMachPort?
-    private var source: CFRunLoopSource?
+    private var eventSource: CFRunLoopSource?
+    private var workSource: CFRunLoopSource!
+    private var wanted = false
+    private var lost = false
 
-    init(events: [CGEventType], recover: (() -> Void)? = nil, handle: @escaping Handler) {
+    init(events: [CGEventType], recover: @escaping () -> Void, work: @escaping () -> Void,
+         handle: @escaping Handler) {
         mask = events.reduce(0) { $0 | (1 << $1.rawValue) }
         self.handle = handle
         self.recover = recover
+        pendingWork = work
+        var context = CFRunLoopSourceContext()
+        context.info = Unmanaged.passUnretained(self).toOpaque()
+        context.perform = { info in
+            guard let info else { return }
+            Unmanaged<EventTap>.fromOpaque(info).takeUnretainedValue().drainWork()
+        }
+        workSource = CFRunLoopSourceCreate(nil, 0, &context)
+        let source = workSource!
+        let thread = Thread { [state] in
+            state.loop = CFRunLoopGetCurrent()
+            CFRunLoopAddSource(state.loop, source, .defaultMode)
+            state.ready.signal()
+            CFRunLoopRun()
+            CFRunLoopRemoveSource(state.loop, source, .defaultMode)
+            state.exited.signal()
+        }
+        thread.name = "KeyArc Input"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        state.ready.wait()
     }
 
-    deinit { stop() }
-
-    var isRunning: Bool {
-        guard let port, CFMachPortIsValid(port) else { return false }
-        return CGEvent.tapIsEnabled(tap: port)
+    deinit {
+        let onOwner = CFRunLoopGetCurrent() === state.loop
+        sync {
+            self.uninstall()
+            CFRunLoopStop(self.state.loop)
+        }
+        if !onOwner { state.exited.wait() }
     }
 
-    @discardableResult
-    func start() -> Bool {
-        if isRunning { return true }
-        stop()
+    var isRunning: Bool { running.load(ordering: .acquiring) }
+
+    // Called only from the host/control paths, never from an event callback.
+    func sync<T>(_ work: @escaping () -> T) -> T {
+        if CFRunLoopGetCurrent() === state.loop { return work() }
+        let finished = DispatchSemaphore(value: 0)
+        var result: T!
+        CFRunLoopPerformBlock(state.loop, CFRunLoopMode.defaultMode.rawValue) {
+            result = work()
+            finished.signal()
+        }
+        CFRunLoopWakeUp(state.loop)
+        finished.wait()
+        return result
+    }
+
+    func signalWork() {
+        CFRunLoopSourceSignal(workSource)
+        CFRunLoopWakeUp(state.loop)
+    }
+
+    func setEnabled(_ enabled: Bool) -> Bool {
+        sync {
+            self.wanted = enabled
+            if !enabled { self.uninstall(); return false }
+            if self.isRunning { return true }
+            return self.install()
+        }
+    }
+
+    private func install() -> Bool {
+        uninstall()
         guard let port = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: mask, callback: Self.callback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else { return false }
         self.port = port
-        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
-            stop()
+        guard let source = CFMachPortCreateRunLoopSource(nil, port, 0) else {
+            uninstall()
             return false
         }
-        self.source = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        eventSource = source
+        CFRunLoopAddSource(state.loop, source, .defaultMode)
         CGEvent.tapEnable(tap: port, enable: true)
-        if isRunning { return true }
-        stop()
-        return false
+        let enabled = CGEvent.tapIsEnabled(tap: port)
+        running.store(enabled, ordering: .releasing)
+        if !enabled { uninstall() }
+        return enabled
     }
 
-    func stop() {
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        if let port {
-            if CFMachPortIsValid(port) { CGEvent.tapEnable(tap: port, enable: false) }
-            CFMachPortInvalidate(port)
-        }
-        source = nil
+    private func uninstall() {
+        running.store(false, ordering: .releasing)
+        if let eventSource { CFRunLoopRemoveSource(state.loop, eventSource, .defaultMode) }
+        if let port { CFMachPortInvalidate(port) }
+        eventSource = nil
         port = nil
     }
 
-    private static let callback: CGEventTapCallBack = { proxy, type, event, context in
+    private func drainWork() {
+        if lost {
+            lost = false
+            uninstall()
+            recover()
+            if wanted { _ = install() }
+        }
+        pendingWork()
+    }
+
+    private static let callback: CGEventTapCallBack = { _, type, event, context in
         guard let context else { return Unmanaged.passUnretained(event) }
         let tap = Unmanaged<EventTap>.fromOpaque(context).takeUnretainedValue()
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            tap.recover?()
-            if let port = tap.port, CFMachPortIsValid(port) { CGEvent.tapEnable(tap: port, enable: true) }
+            tap.running.store(false, ordering: .releasing)
+            tap.lost = true
+            tap.signalWork()
             return Unmanaged.passUnretained(event)
         }
-        guard let output = tap.handle(proxy, type, event) else { return nil }
+        guard tap.isRunning else { return Unmanaged.passUnretained(event) }
+        guard let output = tap.handle(type, event) else { return nil }
         return output === event ? Unmanaged.passUnretained(event) : Unmanaged.passRetained(output)
     }
 }
 
 enum SyntheticEvent {
     static let tag: Int64 = 0x4B52_4D47
+    static let kvmTag: Int64 = 0x4B41_4B56
 
     static func mark(_ event: CGEvent) {
         event.setIntegerValueField(.eventSourceUserData, value: tag)
     }
 
     static func contains(_ event: CGEvent) -> Bool {
-        event.getIntegerValueField(.eventSourceUserData) == tag
+        let value = event.getIntegerValueField(.eventSourceUserData)
+        return value == tag || value == kvmTag
     }
 }

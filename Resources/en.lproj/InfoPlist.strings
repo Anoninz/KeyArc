@@ -1,3 +1,4 @@
 "CFBundleDisplayName" = "KeyArc";
 "CFBundleName" = "KeyArc";
 "NSDocumentsFolderUsageDescription" = "KeyArc needs to read and save keyboard and mouse rules in iCloud Drive.";
+"NSLocalNetworkUsageDescription" = "KeyArc uses the local network to connect to trusted keyboard and mouse sharing devices.";

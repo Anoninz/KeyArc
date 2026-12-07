@@ -20,6 +20,44 @@ enum Modifiers {
         result | group.mask.rawValue | group.sides.reduce(UInt64(0)) { $0 | $1.1 }
     }
 
+    static let fnBit: UInt32 = 1 << 12
+
+    static func bits(for names: Set<String>) -> UInt32 {
+        var result: UInt32 = 0
+        for (index, group) in groups.enumerated() {
+            let offset = index * 3
+            if names.contains(group.name) { result |= 1 << offset }
+            for (side, item) in group.sides.enumerated() where names.contains(item.0) {
+                result |= 1 << (offset + side + 1)
+            }
+        }
+        return result
+    }
+
+    static func bits(in flags: CGEventFlags) -> UInt32 {
+        var result: UInt32 = 0
+        for (index, group) in groups.enumerated() where flags.contains(group.mask) {
+            var sides: UInt32 = 0
+            for (side, item) in group.sides.enumerated() where flags.rawValue & item.1 != 0 {
+                sides |= 1 << (side + 1)
+            }
+            result |= (sides == 0 ? 1 : sides) << (index * 3)
+        }
+        return result
+    }
+
+    static func replacing(_ flags: CGEventFlags, with bits: UInt32) -> CGEventFlags {
+        var raw = flags.rawValue & ~mask
+        for (index, group) in groups.enumerated() {
+            let held = (bits >> (index * 3)) & 7
+            if held != 0 { raw |= group.mask.rawValue }
+            for (side, item) in group.sides.enumerated() where held & (2 << side) != 0 {
+                raw |= item.1
+            }
+        }
+        return CGEventFlags(rawValue: raw)
+    }
+
     static func normalized(_ name: String) throws -> String {
         let name = aliases[name] ?? name
         guard parent[name] != nil || groups.contains(where: { $0.name == name }) else {
@@ -65,6 +103,7 @@ enum Modifiers {
 struct Shortcut: Hashable {
     let key: CGKeyCode
     let modifiers: Set<String>
+    let modifierBits: UInt32
 
     init(_ text: String, keyMap: KeyMap) throws {
         var parts = text.components(separatedBy: "+")
@@ -74,6 +113,27 @@ struct Shortcut: Hashable {
         }
         self.key = key
         modifiers = Set(try parts.map(Modifiers.normalized))
+        modifierBits = Modifiers.bits(for: modifiers)
+    }
+
+    func matches(_ held: UInt32, allowExtra: Bool) -> Bool {
+        for shift in stride(from: 0, to: 18, by: 3) {
+            let required = (modifierBits >> shift) & 7
+            let present = (held >> shift) & 7
+            if required & 1 != 0 && present == 0 { return false }
+            if present & (required & 6) != (required & 6) { return false }
+        }
+        return allowExtra || extraBits(in: held) == 0
+    }
+
+    func extraBits(in held: UInt32) -> UInt32 {
+        var extra = held & ~Modifiers.fnBit
+        for shift in stride(from: 0, to: 18, by: 3) {
+            let required = (modifierBits >> shift) & 7
+            let remove: UInt32 = required & 1 != 0 ? 7 : required
+            extra &= ~(remove << shift)
+        }
+        return extra
     }
 
     func matches(_ held: Set<String>, allowExtra: Bool) -> Bool {
@@ -105,38 +165,20 @@ final class KeyboardRemapper {
     }
 
     var rules: [CGKeyCode: [KeyRule]] = [:]
-    var isRecordingShortcut: (() -> Bool)?
-
     private var pressed: [CGKeyCode: KeyRule] = [:]
-    private lazy var tap = EventTap(events: [.keyDown, .keyUp], recover: { [weak self] in
-        self?.releasePressedKeys(post: true)
-    }) { [weak self] _, type, event in
-        guard let self else { return event }
-        switch self.transform(event, type: type, recording: self.isRecordingShortcut?() == true) {
-        case .keyboard(let output):
-            return output
-        case .media(let output):
-            output.post(tap: .cghidEventTap)
-            return nil
-        }
+
+    init() {
+        pressed.reserveCapacity(256)
+        _ = Modifiers.replacing([], with: UInt32(0))
     }
 
-    var isRunning: Bool { tap.isRunning }
-
-    @discardableResult
-    func start() -> Bool {
-        if isRunning { return true }
-        stop()
-        return tap.start()
+    enum Route {
+        case keyboard(CGEvent)
+        case media(code: Int, down: Bool, flags: CGEventFlags)
     }
 
-    func stop(releaseKeys: Bool = true) {
-        tap.stop()
-        releasePressedKeys(post: releaseKeys)
-    }
-
-    private func releasePressedKeys(post releaseKeys: Bool) {
-        defer { pressed.removeAll() }
+    func releasePressedKeys(post releaseKeys: Bool) {
+        defer { pressed.removeAll(keepingCapacity: true) }
         guard releaseKeys, !pressed.isEmpty else { return }
         let held = Modifiers.held(in: CGEventSource.flagsState(.combinedSessionState))
         for rule in pressed.values {
@@ -149,8 +191,8 @@ final class KeyboardRemapper {
                     release.flags = Modifiers.replacing(release.flags, with: extra.union(target.modifiers))
                 }
             case .media(let code):
-                release = MediaKey.makeEvent(code: code, isDown: false)
-                if let release { release.flags = Modifiers.replacing(release.flags, with: extra) }
+                MediaKey.post(code: code, isDown: false, flags: Modifiers.replacing([], with: extra))
+                continue
             }
             if let release {
                 SyntheticEvent.mark(release)
@@ -159,18 +201,8 @@ final class KeyboardRemapper {
         }
     }
 
-    private func matchingRule(_ candidates: [KeyRule], held: Set<String>) -> KeyRule? {
-        if held.contains("fn"), let existingMatch = candidates.first(where: {
-            ($0.allowExtra || $0.from.modifiers.contains("fn")) && $0.from.matches(held, allowExtra: $0.allowExtra)
-        }) {
-            // Preserve the order of rules that matched before ignoring implicit Fn.
-            return existingMatch
-        }
-        return candidates.first { $0.from.matches(held, allowExtra: $0.allowExtra) }
-    }
-
-    // Keep the original mapping until key-up, even if the rules or held modifiers change.
-    func transform(_ event: CGEvent, type: CGEventType, recording: Bool = false) -> Result {
+    // Keep the original mapping until key-up, even if the rules or modifiers change.
+    func route(_ event: CGEvent, type: CGEventType, recording: Bool = false) -> Route {
         guard !SyntheticEvent.contains(event), type == .keyDown || type == .keyUp else {
             return .keyboard(event)
         }
@@ -178,25 +210,34 @@ final class KeyboardRemapper {
         if recording && pressed[key] == nil { return .keyboard(event) }
         let candidates = rules[key]
         guard candidates != nil || pressed[key] != nil else { return .keyboard(event) }
-        let held = Modifiers.held(in: event.flags)
+        let held = Modifiers.bits(in: event.flags)
         let isDown = type == .keyDown
         if isDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-            pressed[key] = candidates.flatMap { matchingRule($0, held: held) }
+            let fn = Modifiers.fnBit
+            let existing = held & fn != 0 ? candidates?.first {
+                ($0.allowExtra || $0.from.modifierBits & fn != 0) && $0.from.matches(held, allowExtra: $0.allowExtra)
+            } : nil
+            pressed[key] = existing ?? candidates?.first { $0.from.matches(held, allowExtra: $0.allowExtra) }
         }
-
         guard let rule = isDown ? pressed[key] : pressed.removeValue(forKey: key) else {
             return .keyboard(event)
         }
-        let extra = rule.from.extraModifiers(in: held)
         switch rule.to {
         case .key(let target):
             event.setIntegerValueField(.keyboardEventKeycode, value: Int64(target.key))
-            event.flags = Modifiers.replacing(event.flags, with: extra.union(target.modifiers))
+            event.flags = Modifiers.replacing(event.flags, with: rule.from.extraBits(in: held) | target.modifierBits)
             return .keyboard(event)
         case .media(let code):
-            guard let output = MediaKey.makeEvent(code: code, isDown: isDown) else { return .keyboard(event) }
-            output.flags = Modifiers.replacing(output.flags, with: extra)
-            return .media(output)
+            let flags = Modifiers.replacing([], with: rule.from.extraBits(in: held))
+            return .media(code: code, down: isDown, flags: flags)
+        }
+    }
+
+    func transform(_ event: CGEvent, type: CGEventType, recording: Bool = false) -> Result {
+        switch route(event, type: type, recording: recording) {
+        case .keyboard(let output): return .keyboard(output)
+        case .media(let code, let down, let flags):
+            return MediaKey.makeEvent(code: code, isDown: down, flags: flags).map(Result.media) ?? .keyboard(event)
         }
     }
 }

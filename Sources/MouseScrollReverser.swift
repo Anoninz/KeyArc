@@ -23,24 +23,43 @@ final class MouseScrollReverser {
     private static let hidVerticalField: UInt32 = (6 << 16) | 1
 
     private var mouseSenders: [UInt64: Bool] = [:]
-    private lazy var tap = EventTap(events: [.scrollWheel]) { [weak self] _, _, event in
-        self?.reverseMouseScroll(event)
-        return event
+    private var deferred: [(CGEvent, CFTypeRef, UInt64)] = []
+
+    init() {
+        deferred.reserveCapacity(64)
+        _ = Self.hid
     }
 
-    var isRunning: Bool { tap.isRunning }
+    var available: Bool { Self.hid != nil }
+    var hasDeferred: Bool { !deferred.isEmpty }
 
-    @discardableResult
-    func start() -> Bool {
-        if isRunning { return true }
-        stop()
-        return Self.hid != nil && tap.start()
+    func route(_ event: CGEvent) -> CGEvent? {
+        guard let hid = Self.hid, let scroll = hid.copyEvent(event)?.takeRetainedValue() else { return event }
+        let sender = hid.senderID(scroll)
+        if deferred.isEmpty, let mouse = mouseSenders[sender] {
+            if mouse { reverse(event, scroll: scroll, hid: hid) }
+            return event
+        }
+        guard deferred.count < 64 else { return event }
+        // Registry calls run after the tap callback. Retain the original event
+        // so an unknown mouse's first scroll is still reversed.
+        deferred.append((event, scroll, sender))
+        return nil
     }
 
-    func stop() {
-        tap.stop()
-        mouseSenders.removeAll()
+    func flush() {
+        guard let hid = Self.hid else { return }
+        for (event, scroll, sender) in deferred {
+            if isMouse(sender: sender) { reverse(event, scroll: scroll, hid: hid) }
+            SyntheticEvent.mark(event)
+            event.post(tap: .cgSessionEventTap)
+        }
+        deferred.removeAll(keepingCapacity: true)
     }
+
+    func discardDeferred() { deferred.removeAll(keepingCapacity: true) }
+
+    func forgetSenders() { mouseSenders.removeAll(keepingCapacity: true) }
 
     private func isMouse(sender: UInt64) -> Bool {
         if let cached = mouseSenders[sender] { return cached }
@@ -58,10 +77,8 @@ final class MouseScrollReverser {
         return mouse
     }
 
-    private func reverseMouseScroll(_ event: CGEvent) {
-        guard let hid = Self.hid, let scroll = hid.copyEvent(event)?.takeRetainedValue(),
-              isMouse(sender: hid.senderID(scroll)) else { return }
-
+    private func reverse(_ event: CGEvent, scroll: CFTypeRef,
+                         hid: (copyEvent: CopyEvent, senderID: SenderID, getFloat: GetFloat, setFloat: SetFloat)) {
         let line = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
         let points = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
         let fixed = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)

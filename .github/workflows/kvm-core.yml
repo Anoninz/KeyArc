@@ -6,6 +6,9 @@ on:
       - 'Cargo.*'
       - rust-toolchain.toml
       - 'core/**'
+      - 'windows/**'
+      - 'Resources/**'
+      - Info.plist
       - 'Sources/**'
       - 'tests/**'
       - build.sh
@@ -54,9 +57,27 @@ jobs:
           else
             python3 core/license_notices.py > target/Rust-THIRD-PARTY-NOTICES.txt
           fi
+      - name: Build and measure the Windows receiver
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p keyarc_windows --target ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-Item "target/${{ matrix.target }}/release/KeyArc.exe" -ErrorAction Stop
+          Write-Output "KeyArc.exe: $($exe.Length) bytes"
+          if ($exe.Length -ge 20000000) { throw 'KeyArc.exe exceeded the 20 MB budget' }
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: runner.os == 'Windows'
+        with:
+          name: keyarc-windows-receiver
+          path: target/${{ matrix.target }}/release/KeyArc.exe
+          if-no-files-found: error
       - name: Validate macOS rule tests and Swift ABI
         if: runner.os == 'macOS'
         run: bash tests/run-tests.sh
+      - name: Build the full macOS app (ad-hoc signing)
+        if: runner.os == 'macOS'
+        run: bash build.sh
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: keyarc-core-${{ matrix.target }}

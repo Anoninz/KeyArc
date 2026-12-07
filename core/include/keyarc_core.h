@@ -99,6 +99,13 @@ KEYARC_ASSERT(offsetof(KeyArcKvmPlatformResult, flags) == 24, "Platform result A
 
 uint32_t keyarc_core_abi_version(void);
 
+/* Encode a fresh identity into a caller-owned UTF-8 buffer (4 KiB suffices
+ * for the v1 P-256 identity). Clear the buffer after secure storage. */
+int32_t keyarc_core_generate_identity(uint8_t *buffer, size_t capacity, size_t *length);
+
+/* Apple physical keyboard layouts: ANSI=0, ISO=1, JIS=2. Zero is unmapped. */
+uint16_t keyarc_core_mac_hid(uint16_t keycode, uint8_t layout);
+
 /* An empty input creates a disabled ephemeral instance for smoke tests.
  * Production hosts supply UTF-8 JSON with config, configPath (optional),
  * trustPath, certificateDer and privateKeyPkcs8 (byte arrays from the host

@@ -138,6 +138,7 @@ enum CreateOptions {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HostedOptions {
+    #[serde(default)]
     config: Config,
     config_path: Option<PathBuf>,
     trust_path: PathBuf,
@@ -654,6 +655,60 @@ fn pack(event: &Event) -> Envelope {
             outcome,
         ),
     }
+}
+
+/// The output is a bounded, in-memory JSON envelope for the platform credential store.
+/// # Safety
+/// The caller owns a writable buffer of at least capacity bytes and a separate
+/// writable length field. It must clear the buffer after storing the key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn keyarc_core_generate_identity(
+    buffer: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> i32 {
+    if buffer.is_null() || length.is_null() {
+        return INVALID;
+    }
+    let Ok(identity) = Identity::generate() else {
+        return STORAGE;
+    };
+    // Serialize borrowed key bytes directly into the caller's buffer.
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Credentials<'a> {
+        certificate_der: &'a [u8],
+        private_key_pkcs8: &'a [u8],
+    }
+    let output = unsafe { slice::from_raw_parts_mut(buffer, capacity) };
+    let mut writer = io::Cursor::new(output);
+    if serde_json::to_writer(
+        &mut writer,
+        &Credentials {
+            certificate_der: identity.certificate_der(),
+            private_key_pkcs8: identity.pkcs8_der(),
+        },
+    )
+    .is_err()
+    {
+        return SMALL;
+    }
+    unsafe {
+        length.write(writer.position() as usize);
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn keyarc_core_mac_hid(keycode: u16, layout: u8) -> u16 {
+    use crate::input::{MacKeyboard, mac_to_hid};
+    let keyboard = match layout {
+        0 => MacKeyboard::Ansi,
+        1 => MacKeyboard::Iso,
+        2 => MacKeyboard::Jis,
+        _ => return 0,
+    };
+    mac_to_hid(keycode, keyboard).unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]

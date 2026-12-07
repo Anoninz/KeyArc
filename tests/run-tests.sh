@@ -6,13 +6,25 @@ source "$project/scripts/macos-target.sh"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/keyarc-tests.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 
+if ! command -v cargo >/dev/null 2>&1; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+export CARGO_TARGET_DIR="$project/target"
+(cd "$project" && cargo build --locked -p keyarc_core --release --target "$rust_target")
+
 xcrun --sdk macosx swiftc -swift-version 5 \
     -target "$swift_target" \
     -module-cache-path "$scratch/module-cache" \
     "$project/Sources/AppLocalization.swift" \
     "$project/Sources/AppPreferences.swift" \
     "$project/Sources/ConfigurationFile.swift" \
+    -import-objc-header "$project/core/include/keyarc_core.h" \
+    -L "$CARGO_TARGET_DIR/$rust_target/release" -lkeyarc_core -liconv -lc -lm \
     "$project/Sources/EventTap.swift" \
+    "$project/Sources/InputRouter.swift" \
+    "$project/Sources/MouseScrollReverser.swift" \
+    "$project/Sources/MouseGestureController.swift" \
+    "$project/Sources/MouseGestureOverlay.swift" \
     "$project/Sources/GestureStore.swift" \
     "$project/Sources/KeyboardRemapper.swift" \
     "$project/Sources/KeyMap.swift" \
@@ -27,11 +39,6 @@ xcrun --sdk macosx swiftc -swift-version 5 \
 
 "$scratch/KeyArcTests" "$project/Resources"
 
-if ! command -v cargo >/dev/null 2>&1; then
-    export PATH="$HOME/.cargo/bin:$PATH"
-fi
-export CARGO_TARGET_DIR="$project/target"
-(cd "$project" && cargo build --locked -p keyarc_core --release --target "$rust_target")
 xcrun --sdk macosx swiftc -swift-version 5 -O \
     -target "$swift_target" \
     -module-cache-path "$scratch/module-cache" \

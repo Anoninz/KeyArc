@@ -1,3 +1,4 @@
 "CFBundleDisplayName" = "键芒";
 "CFBundleName" = "键芒";
 "NSDocumentsFolderUsageDescription" = "键芒需要读取和保存 iCloud Drive 中的键盘与鼠标规则。";
+"NSLocalNetworkUsageDescription" = "键芒需要访问本地网络，以连接已信任的键鼠共享设备。";

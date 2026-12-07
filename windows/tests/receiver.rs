@@ -1,0 +1,393 @@
+use keyarc_core::{
+    config::{Config, DiscoverySettings, Role},
+    discovery::Endpoint,
+    identity::{Identity, Peer, TrustStore},
+    input::ScanCode,
+    session::{Command, Engine, Event, InputMode, PlatformAction, PlatformResult, SessionState},
+    wire::{HID_KEYBOARD, Input, KeyAction},
+};
+use keyarc_windows::injector::{Backend, Geometry, Injector, Journal, Packet, Press, Rect};
+use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    io,
+    rc::Rc,
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Default)]
+struct MemoryJournal(Rc<RefCell<BTreeSet<Press>>>);
+
+impl Journal for MemoryJournal {
+    fn load(&self) -> io::Result<BTreeSet<Press>> {
+        Ok(self.0.borrow().clone())
+    }
+    fn replace(&self, keys: &BTreeSet<Press>) -> io::Result<()> {
+        self.0.replace(keys.clone());
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct FakeDesktop(Rc<RefCell<DesktopState>>);
+
+struct DesktopState {
+    sent: Vec<Packet>,
+    available: bool,
+    physical: Option<Press>,
+    reject_next: bool,
+    writes: MemoryJournal,
+}
+
+const GEOMETRY: Geometry = Geometry {
+    monitor: Rect {
+        x: -1920,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    },
+    desktop: Rect {
+        x: -1920,
+        y: -100,
+        width: 4480,
+        height: 1540,
+    },
+};
+
+impl FakeDesktop {
+    fn new(writes: MemoryJournal) -> Self {
+        Self(Rc::new(RefCell::new(DesktopState {
+            sent: Vec::new(),
+            available: true,
+            physical: None,
+            reject_next: false,
+            writes,
+        })))
+    }
+}
+
+impl Backend for FakeDesktop {
+    fn desktop_available(&self) -> bool {
+        self.0.borrow().available
+    }
+    fn geometry(&self) -> Option<Geometry> {
+        Some(GEOMETRY)
+    }
+    fn already_down(&self, press: Press) -> bool {
+        self.0.borrow().physical == Some(press)
+    }
+    fn send(&mut self, packet: Packet) -> bool {
+        let mut state = self.0.borrow_mut();
+        if matches!(
+            packet,
+            Packet::Key { up: false, .. } | Packet::Button { down: true, .. }
+        ) {
+            assert!(
+                !state.writes.load().unwrap().is_empty(),
+                "A down must be journaled before it reaches the OS"
+            );
+        }
+        if std::mem::take(&mut state.reject_next) {
+            return false;
+        }
+        state.sent.push(packet);
+        true
+    }
+}
+
+fn key(usage: u16, action: KeyAction) -> Input {
+    Input::Key {
+        page: HID_KEYBOARD,
+        usage,
+        action,
+    }
+}
+
+#[test]
+fn injected_keys_buttons_and_axes_use_physical_packets() {
+    let journal = MemoryJournal::default();
+    let desktop = FakeDesktop::new(journal.clone());
+    let mut injector = Injector::new(desktop.clone(), journal).unwrap();
+    for input in [
+        key(0xe4, KeyAction::Down),
+        key(0xe4, KeyAction::Repeat),
+        key(0xe4, KeyAction::Up),
+        Input::Button {
+            button: 5,
+            down: true,
+        },
+        Input::Move { dx: -9, dy: 11 },
+        Input::Wheel { x: -240, y: 120 },
+        Input::Button {
+            button: 5,
+            down: false,
+        },
+    ] {
+        assert!(injector.apply(PlatformAction::Inject(input), 1));
+    }
+    let control = ScanCode {
+        make: 0x1d,
+        is_extended: true,
+    };
+    assert_eq!(
+        desktop.0.borrow().sent,
+        [
+            Packet::Key {
+                scan: control,
+                up: false
+            },
+            Packet::Key {
+                scan: control,
+                up: false
+            },
+            Packet::Key {
+                scan: control,
+                up: true
+            },
+            Packet::Button {
+                button: 5,
+                down: true
+            },
+            Packet::Move { dx: -9, dy: 11 },
+            Packet::Vertical(120),
+            Packet::Horizontal(-240),
+            Packet::Button {
+                button: 5,
+                down: false
+            },
+        ]
+    );
+}
+
+#[test]
+fn entry_uses_virtual_origin_and_never_warps_for_hold_position() {
+    let journal = MemoryJournal::default();
+    let desktop = FakeDesktop::new(journal.clone());
+    let mut injector = Injector::new(desktop.clone(), journal).unwrap();
+    assert!(injector.apply(
+        PlatformAction::PrepareReceiver {
+            edge: 4,
+            position: 60000,
+            screen_gen: 4
+        },
+        4
+    ));
+    assert!(desktop.0.borrow().sent.is_empty());
+    assert!(!injector.apply(
+        PlatformAction::PrepareReceiver {
+            edge: 0,
+            position: 0,
+            screen_gen: 3
+        },
+        4
+    ));
+    assert!(injector.apply(
+        PlatformAction::PrepareReceiver {
+            edge: 0,
+            position: 0,
+            screen_gen: 4
+        },
+        4
+    ));
+    assert_eq!(
+        desktop.0.borrow().sent,
+        [Packet::Absolute {
+            x: 8 * 65_535 / 4479,
+            y: 100 * 65_535 / 1539
+        },]
+    );
+}
+
+#[test]
+fn startup_recovers_uncertain_press_once_and_preserves_local_keys() {
+    let journal = MemoryJournal::default();
+    let desktop = FakeDesktop::new(journal.clone());
+    let mut injector = Injector::new(desktop.clone(), journal.clone()).unwrap();
+    desktop.0.borrow_mut().physical = Some(Press::Key(4));
+    assert!(!injector.apply(PlatformAction::Inject(key(4, KeyAction::Down)), 1));
+    assert!(injector.apply(PlatformAction::Release(key(4, KeyAction::Up)), 1));
+    assert!(desktop.0.borrow().sent.is_empty());
+    desktop.0.borrow_mut().reject_next = true;
+    assert!(!injector.apply(
+        PlatformAction::Inject(Input::Button {
+            button: 4,
+            down: true
+        }),
+        1
+    ));
+    assert_eq!(journal.load().unwrap(), BTreeSet::from([Press::Button(4)]));
+    drop(injector);
+    let mut restarted = Injector::new(desktop.clone(), journal.clone()).unwrap();
+    desktop.0.borrow_mut().available = false;
+    assert!(!restarted.clear_all());
+    desktop.0.borrow_mut().available = true;
+    assert!(restarted.clear_all());
+    assert!(restarted.clear_all());
+    assert!(journal.load().unwrap().is_empty());
+    assert_eq!(
+        desktop.0.borrow().sent,
+        [Packet::Button {
+            button: 4,
+            down: false
+        }]
+    );
+}
+
+#[test]
+fn tls_to_windows_driver_releases_on_disconnect() {
+    let scratch = tempfile::tempdir().unwrap();
+    let controller = Identity::generate().unwrap();
+    let receiver = Identity::generate().unwrap();
+    let receiver_id = receiver.id();
+    let controller_trust = TrustStore::new(scratch.path().join("mac.json"));
+    let receiver_trust = TrustStore::new(scratch.path().join("win.json"));
+    controller_trust
+        .allow(
+            receiver_id,
+            Peer::paired("Windows".into(), receiver.fingerprint(), true, false).unwrap(),
+        )
+        .unwrap();
+    receiver_trust
+        .allow(
+            controller.id(),
+            Peer::paired("Mac".into(), controller.fingerprint(), false, true).unwrap(),
+        )
+        .unwrap();
+    let config = |role| Config {
+        role,
+        enabled: true,
+        discovery: DiscoverySettings { mdns: false },
+        ..Config::default()
+    };
+    let bind = || Some("127.0.0.1:0".parse().unwrap());
+    let mut mac = Engine::new(
+        config(Role::Controller),
+        controller,
+        controller_trust,
+        None,
+        bind(),
+    )
+    .unwrap();
+    let mut win = Engine::new(
+        config(Role::Receiver),
+        receiver,
+        receiver_trust,
+        None,
+        bind(),
+    )
+    .unwrap();
+    let now = Instant::now();
+    mac.platform_changed(false, true, 1, now);
+    win.platform_changed(true, false, 1, now);
+    mac.command(
+        1,
+        Command::Connect {
+            peer: receiver_id,
+            endpoint: win.listening().map(Endpoint::Ip),
+        },
+        now,
+    );
+
+    let journal = MemoryJournal::default();
+    let desktop = FakeDesktop::new(journal.clone());
+    let mut injector = Injector::new(desktop.clone(), journal.clone()).unwrap();
+
+    fn pump(
+        mac: &mut Engine,
+        win: &mut Engine,
+        injector: &mut Injector<FakeDesktop, MemoryJournal>,
+        done: impl Fn(&Engine, &Engine) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(mac, win) {
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "Mac {:?}; Windows {:?}",
+                mac.snapshot(),
+                win.snapshot()
+            );
+            mac.tick(now);
+            win.tick(now);
+            while let Some(event) = mac.pop_event() {
+                if let Event::Platform { ticket, .. } = event {
+                    mac.platform_result(PlatformResult { ticket, ok: true }, now);
+                }
+            }
+            while let Some(event) = win.pop_event() {
+                if let Event::Platform { ticket, action } = event {
+                    let ok = injector.apply(action, 1);
+                    win.platform_result(PlatformResult { ticket, ok }, now);
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    pump(&mut mac, &mut win, &mut injector, |mac, _| {
+        mac.snapshot().peer_ready
+    });
+    mac.command(
+        2,
+        Command::Switch {
+            target: receiver_id,
+            edge: 4,
+            position: 0,
+        },
+        Instant::now(),
+    );
+    pump(&mut mac, &mut win, &mut injector, |mac, win| {
+        matches!(mac.snapshot().input, InputMode::Remote { .. })
+            && matches!(win.snapshot().input, InputMode::Receiving { .. })
+    });
+    let snap = mac.snapshot();
+    let InputMode::Remote { epoch, .. } = snap.input else {
+        panic!("missing lease");
+    };
+    for input in [
+        key(0xe3, KeyAction::Down),
+        Input::Button {
+            button: 5,
+            down: true,
+        },
+    ] {
+        mac.accept_input(snap.generation, epoch, input, Instant::now());
+    }
+    pump(&mut mac, &mut win, &mut injector, |_, _| {
+        desktop.0.borrow().sent.len() == 2
+    });
+    mac.command(3, Command::NetworkChanged, Instant::now());
+    pump(&mut mac, &mut win, &mut injector, |mac, win| {
+        mac.snapshot().state == SessionState::Ready
+            && win.snapshot().input == InputMode::Local
+            && desktop.0.borrow().sent.len() == 4
+    });
+    assert_eq!(mac.snapshot().input, InputMode::Local);
+    let gui = ScanCode {
+        make: 0x5b,
+        is_extended: true,
+    };
+    assert_eq!(
+        desktop.0.borrow().sent,
+        [
+            Packet::Key {
+                scan: gui,
+                up: false
+            },
+            Packet::Button {
+                button: 5,
+                down: true
+            },
+            Packet::Button {
+                button: 5,
+                down: false
+            },
+            Packet::Key {
+                scan: gui,
+                up: true
+            },
+        ]
+    );
+    assert!(journal.load().unwrap().is_empty());
+}

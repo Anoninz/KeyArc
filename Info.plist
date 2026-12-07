@@ -25,5 +25,11 @@
     <true/>
     <key>NSDocumentsFolderUsageDescription</key>
     <string>KeyArc needs to read and save keyboard and mouse rules in iCloud Drive.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>KeyArc uses the local network to connect to trusted keyboard and mouse sharing devices.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_keyarc-kvm._tcp</string>
+    </array>
 </dict>
 </plist>

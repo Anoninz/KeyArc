@@ -40,7 +40,16 @@ enum MediaKey {
         return labels[name] ?? name
     }
 
-    static func makeEvent(code: Int, isDown: Bool) -> CGEvent? {
+    static func post(code: Int, isDown: Bool, flags: CGEventFlags) {
+        DispatchQueue.main.async {
+            guard let event = makeEvent(code: code, isDown: isDown, flags: flags) else { return }
+            SyntheticEvent.mark(event)
+            event.post(tap: .cghidEventTap)
+        }
+    }
+
+    static func makeEvent(code: Int, isDown: Bool, flags: CGEventFlags = []) -> CGEvent? {
+        precondition(Thread.isMainThread, "Media events are created on the main thread")
         let state = isDown ? keyDownState : keyUpState
         let nsEvent = NSEvent.otherEvent(with: .systemDefined,
                                          location: .zero,
@@ -51,6 +60,8 @@ enum MediaKey {
                                          subtype: auxControlButtonsSubtype,
                                          data1: (code << 16) | (state << 8),
                                          data2: -1)
-        return nsEvent?.cgEvent
+        guard let event = nsEvent?.cgEvent else { return nil }
+        event.flags.formUnion(flags)
+        return event
     }
 }

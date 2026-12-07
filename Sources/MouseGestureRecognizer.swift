@@ -14,6 +14,35 @@ enum GestureDirection: String, CaseIterable, Codable {
     }
 }
 
+struct GestureSteps {
+    private var packed: UInt8 = 0
+    private(set) var count = 0
+
+    var last: GestureDirection? { count == 0 ? nil : direction(at: count - 1) }
+    var directions: [GestureDirection] { (0..<count).map(direction(at:)) }
+
+    mutating func append(_ direction: GestureDirection) {
+        let value: UInt8
+        switch direction {
+        case .up: value = 0
+        case .down: value = 1
+        case .left: value = 2
+        case .right: value = 3
+        }
+        packed |= value << (2 * count)
+        count += 1
+    }
+
+    private func direction(at index: Int) -> GestureDirection {
+        switch (packed >> (2 * index)) & 3 {
+        case 0: return .up
+        case 1: return .down
+        case 2: return .left
+        default: return .right
+        }
+    }
+}
+
 struct MouseGestureRecognizer {
     static let startThreshold: CGFloat = 18
     static let turnThreshold: CGFloat = 28
@@ -25,7 +54,8 @@ struct MouseGestureRecognizer {
     }
 
     private var anchor: CGPoint?
-    private(set) var sequence: [GestureDirection] = []
+    private(set) var steps = GestureSteps()
+    var sequence: [GestureDirection] { steps.directions }
 
     mutating func begin(at point: CGPoint) {
         cancel()
@@ -33,7 +63,7 @@ struct MouseGestureRecognizer {
     }
 
     mutating func move(to point: CGPoint) {
-        guard let anchor, sequence.count < Self.maxSteps else { return }
+        guard let anchor, steps.count < Self.maxSteps else { return }
         let dx = point.x - anchor.x
         let dy = point.y - anchor.y
         guard dx != 0 || dy != 0 else { return }
@@ -41,26 +71,31 @@ struct MouseGestureRecognizer {
         let direction: GestureDirection = abs(dx) >= abs(dy)
             ? (dx < 0 ? .left : .right)
             : (dy < 0 ? .up : .down)
-        if direction == sequence.last {
+        if direction == steps.last {
             self.anchor = point
             return
         }
-        let threshold = sequence.isEmpty ? Self.startThreshold : Self.turnThreshold
+        let threshold = steps.count == 0 ? Self.startThreshold : Self.turnThreshold
         guard dx * dx + dy * dy >= threshold * threshold else { return }
-        sequence.append(direction)
+        steps.append(direction)
         self.anchor = point
     }
 
     mutating func end(at point: CGPoint) -> Outcome? {
+        guard let result = finish(at: point) else { return nil }
+        return result.count == 0 ? .passthroughClick : .completed(result.directions)
+    }
+
+    mutating func finish(at point: CGPoint) -> GestureSteps? {
         guard anchor != nil else { return nil }
         move(to: point)
         defer { cancel() }
-        return sequence.isEmpty ? .passthroughClick : .completed(sequence)
+        return steps
     }
 
     mutating func cancel() {
         anchor = nil
-        sequence.removeAll()
+        steps = GestureSteps()
     }
 
     static func shouldBypass(flags: CGEventFlags, frontmostBundleID: String?, excludedBundleIDs: Set<String>) -> Bool {

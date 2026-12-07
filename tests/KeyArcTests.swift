@@ -54,6 +54,8 @@ private struct KeyArcTests {
             print("PASS MouseGestureRecognizer")
             try testRemapper()
             print("PASS KeyboardRemapper")
+            try testInputRouter()
+            print("PASS InputRouter capture, isolation, bypass and rollback")
             try testFunctionKeyModifiers()
             print("PASS implicit Fn matching and output flags")
             try testNaturalScroll()
@@ -256,6 +258,106 @@ private struct KeyArcTests {
                    "A recently activated app that is no longer running is omitted")
     }
 
+    private static func testInputRouter() throws {
+        var records: [KeyArcKvmInput] = []
+        var releases: [Int] = []
+        var accepting = true
+        let router = InputRouter(testing: true, testRelease: { releases.append($0) })
+        router.attach(send: { records.append($0); return accepting }, revoked: {})
+        var settings = InputRouter.Settings()
+        settings.keyboard = true
+        settings.reverseScroll = true
+        settings.gestures = true
+        let keyMap = KeyMap()
+        let from = try Shortcut("a", keyMap: keyMap)
+        let target = try Shortcut("b", keyMap: keyMap)
+        settings.rules = [from.key: [KeyRule(from: from, to: .key(target), allowExtra: false)]]
+        router.configure(settings, listen: false, canPost: false)
+
+        func key(_ code: UInt16, _ down: Bool) -> CGEvent {
+            CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+        }
+        func mouse(_ type: CGEventType, _ button: CGMouseButton) -> CGEvent {
+            CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: button)!
+        }
+        let localA = router.route(key(from.key, true), type: .keyDown)
+        try expect(localA?.getIntegerValueField(.keyboardEventKeycode) == Int64(target.key), "Local input uses existing remapper")
+        try expect(router.route(key(from.key, false), type: .keyUp) != nil, "Local remapping balances its key")
+        let localC = UInt16(0x08)
+        _ = router.route(key(localC, true), type: .keyDown)
+        let localButton = mouse(.leftMouseDown, .left)
+        _ = router.route(localButton, type: .leftMouseDown)
+
+        let peer = UUID()
+        let lease = InputRouter.Lease(generation: 77, epoch: 3)
+        try expect(router.prepare(lease) && router.activate(lease, peer: peer), "Capture is armed after the platform handshake")
+        try expect(releases == [Int(localC), 256], "Already-delivered local key and button are released before switching")
+        try expect(router.route(key(localC, false), type: .keyUp) == nil, "Pre-switch key-up is isolated")
+        try expect(router.route(mouse(.leftMouseUp, .left), type: .leftMouseUp) == nil, "Pre-switch button-up is isolated")
+        try expect(records.isEmpty, "No previous-owner releases reach the receiver")
+
+        let synthetic = key(from.key, true)
+        synthetic.setIntegerValueField(.eventSourceUserData, value: SyntheticEvent.kvmTag)
+        try expect(router.route(synthetic, type: .keyDown) === synthetic, "Own injection bypasses the router")
+        let remoteA = key(from.key, true)
+        try expect(router.route(remoteA, type: .keyDown) == nil, "Remote key is swallowed locally")
+        try expect(remoteA.getIntegerValueField(.keyboardEventKeycode) == Int64(from.key), "Remote input bypasses local remapping")
+        try expect(records.last?.b == 4 && records.last?.flags == 1, "Physical ANSI A down uses HID usage 4")
+
+        let rightControl = key(0x3e, true)
+        rightControl.flags = CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | 0x2000)
+        _ = router.route(rightControl, type: .flagsChanged)
+        let leftControl = key(0x3b, true)
+        leftControl.flags = CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | 0x2001)
+        _ = router.route(leftControl, type: .flagsChanged)
+        rightControl.flags = CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | 0x0001)
+        _ = router.route(rightControl, type: .flagsChanged)
+        try expect(records.suffix(3).map { $0.b } == [0xe4, 0xe0, 0xe4]
+                   && records.suffix(3).map { $0.flags } == [1, 1, 0], "Left/right Ctrl follow independent physical edges")
+
+        let right = mouse(.rightMouseDown, .right)
+        _ = router.route(right, type: .rightMouseDown)
+        try expect(records.last?.tag == 2 && records.last?.a == 2, "Remote right-click bypasses gesture capture")
+        let extra = mouse(.otherMouseDown, .center)
+        extra.setIntegerValueField(.mouseEventButtonNumber, value: 4)
+        _ = router.route(extra, type: .otherMouseDown)
+        try expect(records.last?.a == 5, "X2 becomes physical mouse button 5")
+        let move = mouse(.mouseMoved, .left)
+        move.setIntegerValueField(.mouseEventDeltaX, value: -9)
+        move.setIntegerValueField(.mouseEventDeltaY, value: 7)
+        _ = router.route(move, type: .mouseMoved)
+        try expect(records.last?.tag == 3 && records.last?.a == -9 && records.last?.b == 7, "Relative movement stays signed")
+        let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+                             wheel1: -1, wheel2: 2, wheel3: 0)!
+        _ = router.route(scroll, type: .scrollWheel)
+        try expect(records.last?.tag == 4 && records.last?.a == -240 && records.last?.b == -120,
+                   "Quartz left-positive horizontal motion becomes wire right-positive without changing vertical motion")
+        try expect(records.allSatisfy { $0.generation == 77 && $0.epoch == 3 }, "Every input carries its lease")
+
+        router.returnLocal(lease: lease)
+        try expect(router.route(key(from.key, false), type: .keyUp) == nil, "Remote key-up cannot leak into the local app")
+        try expect(router.route(mouse(.rightMouseDragged, .right), type: .rightMouseDragged) == nil,
+                   "Dragging an isolated button does not leak")
+        try expect(router.route(mouse(.rightMouseUp, .right), type: .rightMouseUp) == nil, "Remote button-up stays isolated")
+        try expect(router.route(key(from.key, true), type: .keyDown)?.getIntegerValueField(.keyboardEventKeycode) == Int64(target.key),
+                   "Local remapping is restored for the next fresh press")
+
+        let next = InputRouter.Lease(generation: 78, epoch: 4)
+        try expect(router.prepare(next), "Second lease enters transition")
+        try expect(router.route(key(0x0e, true), type: .keyDown) != nil, "A key during transition stays local")
+        try expect(!router.activate(next, peer: peer), "Late ACK cannot reopen the pending lease")
+        let last = InputRouter.Lease(generation: 79, epoch: 5)
+        try expect(router.prepare(last) && router.activate(last, peer: peer), "A fresh lease can follow rollback")
+        accepting = false
+        _ = router.route(key(0x07, true), type: .keyDown)
+        try expect(router.mode == .local && router.route(key(0x07, false), type: .keyUp) == nil,
+                   "Rejected capture safely returns local and fences the failed event")
+
+        // This starts only the thread and its work source, never an event tap.
+        let runner = EventTap(events: [], recover: {}, work: {}) { _, event in event }
+        try expect(runner.sync { !Thread.isMainThread }, "Event tap operations run on their dedicated thread")
+    }
+
     private static func testRecognizer() throws {
         var recognizer = MouseGestureRecognizer()
         func recognize(_ points: [CGPoint]) -> MouseGestureRecognizer.Outcome? {
@@ -380,6 +482,24 @@ private struct KeyArcTests {
             }
             try expect(output === input && keyCode(output) == f11.key && output.flags.contains(modifier),
                        "Rejected shortcuts preserve the original key and modifiers")
+        }
+
+        let ctrlF11 = try Shortcut("ctrl+f11", keyMap: map)
+        let volumeDown = MediaKey.codes["SOUND_DOWN"]!
+        remapper.rules[f11.key] = [KeyRule(from: ctrlF11, to: .media(volumeDown), allowExtra: true)]
+        let shift = CGEventFlags(rawValue: CGEventFlags.maskShift.rawValue | 0x2)
+        let inputFlags = shift.union([.maskControl, .maskSecondaryFn])
+        for type in [CGEventType.keyDown, .keyUp] {
+            let input = event(for: f11, type: type, flags: inputFlags)
+            guard case .media(let code, let down, let flags) = remapper.route(input, type: type) else {
+                throw TestFailure(message: "A media rule with extra Shift must produce a deferred media event")
+            }
+            try expect(code == volumeDown && down == (type == .keyDown) && flags == shift,
+                       "The deferred media event retains the exact extra modifier on press and release")
+            let output = MediaKey.makeEvent(code: code, isDown: down, flags: flags)
+            try expect(output?.flags.contains(shift) == true
+                       && output?.flags.intersection([.maskControl, .maskSecondaryFn]).isEmpty == true,
+                       "The constructed media event carries extra Shift without the matched Ctrl or implicit Fn")
         }
 
         let explicitFn = KeyRule(from: fnF11, to: .key(escape), allowExtra: false)

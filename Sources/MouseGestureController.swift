@@ -1,6 +1,8 @@
 import AppKit
 import CoreGraphics
 
+// State and effect staging live on the tap thread. Only deferred effects
+// touch AppKit or post new events.
 final class MouseGestureController {
     private enum Interaction {
         case idle
@@ -8,80 +10,41 @@ final class MouseGestureController {
         case cancelled
     }
 
+    private enum Effect {
+        case begin(CGPoint)
+        case move(CGPoint, GestureSteps)
+        case hide(Bool)
+        case click(CGEvent, CGEvent)
+        case gesture(GestureSteps)
+    }
+
     var actions: [String: GestureAction] = [:]
-    var excludedBundleIDs: Set<String> = []
+    var bypassFrontmost = false
     var showOverlay = true {
         didSet {
             guard oldValue != showOverlay else { return }
-            if showOverlay, case .tracking(let down) = interaction {
-                overlay.begin(at: down.location)
-            } else {
-                overlay.hide()
-            }
+            if showOverlay, case .tracking(let down) = interaction { stage(.begin(down.location)) }
+            else { stage(.hide(false)) }
         }
     }
 
     private let overlay = MouseGestureOverlay()
     private var recognizer = MouseGestureRecognizer()
     private var interaction: Interaction = .idle
-    private var frontmostBundleID: String?
-    private var activationObserver: NSObjectProtocol?
-    private lazy var tap = EventTap(
-        events: [.rightMouseDown, .rightMouseDragged, .rightMouseUp, .leftMouseDown],
-        recover: { [weak self] in self?.cancel() }
-    ) { [weak self] proxy, type, event in
-        guard let self else { return event }
-        return self.handle(event, type: type, proxy: proxy)
-    }
+    private var effects: [Effect] = []
 
-    deinit {
-        if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
-    }
+    init() { effects.reserveCapacity(64) }
 
-    var isRunning: Bool { tap.isRunning }
-
-    @discardableResult
-    func start() -> Bool {
-        if isRunning { return true }
-        stop()
-        guard tap.start() else { return false }
-        frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased()
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] notification in
-            guard let self else { return }
-            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            self.frontmostBundleID = (app ?? NSWorkspace.shared.frontmostApplication)?.bundleIdentifier?.lowercased()
-            self.cancel()
-        }
-        return true
-    }
-
-    func stop() {
-        tap.stop()
-        if let activationObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
-            self.activationObserver = nil
-        }
-        frontmostBundleID = nil
-        cancel()
-        interaction = .idle
-    }
-
-    private func handle(_ event: CGEvent, type: CGEventType, proxy: CGEventTapProxy) -> CGEvent? {
-        if SyntheticEvent.contains(event) { return event }
-
+    func route(_ event: CGEvent, type: CGEventType) -> CGEvent? {
         switch type {
         case .rightMouseDown:
             cancel()
             interaction = .idle
-            let activeBundleID = frontmostBundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased()
-            guard !MouseGestureRecognizer.shouldBypass(flags: event.flags, frontmostBundleID: activeBundleID,
-                                                       excludedBundleIDs: excludedBundleIDs),
-                  let down = event.copy() else { return event }
-            interaction = .tracking(down)
-            recognizer.begin(at: down.location)
-            if showOverlay { overlay.begin(at: down.location) }
+            let escape: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+            guard !bypassFrontmost, event.flags.intersection(escape).isEmpty else { return event }
+            interaction = .tracking(event)
+            recognizer.begin(at: event.location)
+            if showOverlay { stage(.begin(event.location)) }
             return nil
         case .rightMouseDragged:
             switch interaction {
@@ -89,10 +52,7 @@ final class MouseGestureController {
             case .cancelled: return nil
             case .tracking:
                 recognizer.move(to: event.location)
-                if showOverlay {
-                    let sequence = recognizer.sequence
-                    overlay.move(to: event.location, sequence: sequence, action: action(for: sequence))
-                }
+                if showOverlay { stage(.move(event.location, recognizer.steps)) }
                 return nil
             }
         case .rightMouseUp:
@@ -102,40 +62,74 @@ final class MouseGestureController {
             case .idle: return event
             case .cancelled: return nil
             case .tracking(let down):
-                let outcome = recognizer.end(at: event.location)
-                overlay.hide(animated: true)
-                switch outcome {
-                case .passthroughClick:
-                    // Copies preserve both click states, positions, flags, and mouse event numbers.
-                    SyntheticEvent.mark(down)
-                    SyntheticEvent.mark(event)
-                    down.tapPostEvent(proxy)
-                    event.tapPostEvent(proxy)
-                case .completed(let sequence):
-                    if let action = action(for: sequence) { dispatch(action.target) }
-                case nil: break
+                let steps = recognizer.finish(at: event.location)
+                stage(.hide(true))
+                if let steps {
+                    if steps.count == 0 { stage(.click(down, event)) }
+                    else { stage(.gesture(steps)) }
                 }
                 return nil
             }
         case .leftMouseDown:
             cancel()
             return event
-        default:
-            return event
+        default: return event
         }
     }
 
     func cancel() {
         if case .tracking = interaction { interaction = .cancelled }
         recognizer.cancel()
-        overlay.hide()
+        stage(.hide(false))
     }
 
-    private func action(for sequence: [GestureDirection]) -> GestureAction? {
-        actions[sequence.map(\.rawValue).joined()]
+    func discardDeferred() { effects.removeAll(keepingCapacity: true) }
+
+    var hasDeferred: Bool { !effects.isEmpty }
+    var intercepting: Bool {
+        if case .idle = interaction { return false }
+        return true
     }
 
-    private func dispatch(_ target: KeyRule.Target) {
+    private func stage(_ effect: Effect) {
+        if effects.count >= 64 {
+            // Prefer click and completion effects to intermediate trail points.
+            if case .move = effect { return }
+            if let index = effects.firstIndex(where: { if case .move = $0 { return true }; return false }) {
+                effects.remove(at: index)
+            } else {
+                return
+            }
+        }
+        effects.append(effect)
+    }
+
+    func flush() {
+        for effect in effects {
+            switch effect {
+            case .begin(let point):
+                DispatchQueue.main.async { [overlay] in overlay.begin(at: point) }
+            case .move(let point, let steps):
+                let sequence = steps.directions
+                let action = actions[sequence.map(\.rawValue).joined()]
+                DispatchQueue.main.async { [overlay] in overlay.move(to: point, sequence: sequence, action: action) }
+            case .hide(let animated):
+                DispatchQueue.main.async { [overlay] in overlay.hide(animated: animated) }
+            case .click(let down, let up):
+                for event in [down, up] {
+                    SyntheticEvent.mark(event)
+                    event.post(tap: .cgSessionEventTap)
+                }
+            case .gesture(let steps):
+                if let action = actions[steps.directions.map(\.rawValue).joined()] {
+                    DispatchQueue.main.async { Self.dispatch(action.target) }
+                }
+            }
+        }
+        effects.removeAll(keepingCapacity: true)
+    }
+
+    private static func dispatch(_ target: KeyRule.Target) {
         func makeEvent(isDown: Bool) -> CGEvent? {
             switch target {
             case .key(let shortcut):
