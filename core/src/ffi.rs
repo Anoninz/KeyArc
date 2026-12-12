@@ -436,9 +436,10 @@ impl Handle {
         }
         let mut config = self.options.config.clone();
         if let Some(path) = &self.options.config_path {
-            match Config::load_with_legacy_peer(
+            match Config::load_for_host(
                 path,
                 TrustStore::new(self.options.trust_path.clone()).only_outbound_peer(),
+                self.options.default_device_name.as_deref(),
             ) {
                 Ok(loaded) => config = loaded,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {

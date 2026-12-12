@@ -6,6 +6,7 @@ import IOKit
 import Network
 import Darwin
 import Synchronization
+import SystemConfiguration
 
 final class KVMController {
     private struct Settings: Decodable {
@@ -325,17 +326,18 @@ final class KVMController {
         enabled && listening is String && !discoveryError
     }
 
-    /// A friendly name for the first run. The core keeps a name the user has
-    /// already persisted; this is only the seed for a fresh configuration.
     static func defaultDeviceName() -> String {
-        let candidates = [Host.current().localizedName, ProcessInfo.processInfo.hostName]
-        for candidate in candidates.compactMap({ $0 }) {
+        func cleaned(_ candidate: String) -> String? {
             var name = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
             if name.lowercased().hasSuffix(".local") { name.removeLast(6) }
             name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !name.isEmpty { return String(name.prefix(63)) }
+            return name.isEmpty ? nil : String(name.prefix(63))
         }
-        return "Mac"
+        if let computer = SCDynamicStoreCopyComputerName(nil, nil),
+           let name = cleaned(computer as String) { return name }
+        var buffer = [CChar](repeating: 0, count: Int(MAXHOSTNAMELEN) + 1)
+        guard gethostname(&buffer, buffer.count - 1) == 0 else { return "Mac" }
+        return cleaned(String(cString: buffer)) ?? "Mac"
     }
 
     private func open(_ folder: URL) throws {

@@ -6,6 +6,10 @@ source "$project/scripts/macos-target.sh"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/keyarc-tests.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 node "$project/tests/bridge-tests.js"
+if grep -Eq 'Host\.current\(|ProcessInfo(\.processInfo)?\.hostName' "$project/Sources/KVMController.swift"; then
+    echo "KVM startup must use a local computer name without DNS resolution" >&2
+    exit 1
+fi
 
 if ! command -v cargo >/dev/null 2>&1; then
     export PATH="$HOME/.cargo/bin:$PATH"

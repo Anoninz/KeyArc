@@ -1928,7 +1928,9 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
     let control = Server::start(principal)?;
     let config_path = directory.join("kvm.json");
     let trust = TrustStore::new(directory.join("trust.json"));
-    let config = match Config::load_with_legacy_peer(&config_path, trust.only_outbound_peer()) {
+    let hostname = computer_name();
+    let legacy_peer = trust.only_outbound_peer();
+    let config = match Config::load_for_host(&config_path, legacy_peer, Some(&hostname)) {
         Ok(config) => config,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let mut fresh = Config {
@@ -1936,7 +1938,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                 enabled: true,
                 ..Config::default()
             };
-            fresh.initialize_device_name(Some(&computer_name()), false);
+            fresh.initialize_device_name(Some(&hostname), false);
             fresh.save(&config_path)?;
             fresh
         }

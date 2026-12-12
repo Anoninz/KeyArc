@@ -563,6 +563,11 @@ fn ffi_hosted_options_use_real_config_and_trust_paths() {
         assert!(!saved.enabled);
         assert_eq!(saved.device_name, "First Mac");
         assert_eq!(keyarc_core_stop(handle), 0);
+        saved.device_name = "KeyArc".into();
+        saved.save(&config_path).unwrap();
+        assert_eq!(keyarc_core_start(handle), 0);
+        assert_eq!(Config::load(&config_path).unwrap().device_name, "First Mac");
+        assert_eq!(keyarc_core_stop(handle), 0);
         saved.device_name = "Custom Mac".into();
         saved.save(&config_path).unwrap();
         assert_eq!(keyarc_core_start(handle), 0);
@@ -703,6 +708,31 @@ fn layout_validation_rejects_overlap_dangling_and_unreachable_nodes() {
         rect: [6000, 0, 1920, 1080],
     });
     assert!(isolated.validate().is_err());
+}
+
+#[test]
+fn stored_device_names_migrate_once_without_changing_custom_names() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("kvm.json");
+    for original in ["", "  ", "KeyArc", "keyarc", "KeyArc ", "Office Mac"] {
+        let mut config = Config {
+            device_name: original.into(),
+            ..Config::default()
+        };
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        if original.trim().is_empty() || original == "KeyArc" {
+            config.device_name = "Mac mini".into();
+        }
+        let loaded = Config::load_for_host(&path, None, Some("Mac mini")).unwrap();
+        assert_eq!(loaded, config);
+        assert_eq!(Config::load(&path).unwrap(), config);
+        let reopened = Config::load_for_host(&path, None, Some("Renamed Mac")).unwrap();
+        assert_eq!(reopened, config);
+    }
+    let mut placeholder = Config::default();
+    for invalid in ["", "   ", "KeyArc", " KeyArc "] {
+        assert!(!placeholder.initialize_device_name(Some(invalid), true));
+    }
 }
 
 #[test]

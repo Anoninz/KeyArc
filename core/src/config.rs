@@ -227,16 +227,14 @@ impl Config {
         self.topology.validate()
     }
 
-    /// Adopts the platform host name for a fresh install (or a stored empty
-    /// name). A name the user already persisted is never replaced.
     pub fn initialize_device_name(&mut self, default: Option<&str>, existed: bool) -> bool {
-        if existed && !self.device_name.trim().is_empty() {
+        if existed && self.device_name != "KeyArc" && !self.device_name.trim().is_empty() {
             return false;
         }
         let Some(name) = default.and_then(sanitized_name) else {
             return false;
         };
-        if self.device_name == name {
+        if name == "KeyArc" || self.device_name == name {
             return false;
         }
         self.device_name = name;
@@ -257,12 +255,13 @@ impl Config {
                 config.topology = crate::topology::Topology::legacy(peer, config.edge.side);
             }
         }
-        config.validate()?;
         Ok((config, migrate))
     }
 
     pub fn from_json(bytes: &[u8]) -> io::Result<Self> {
-        Self::decode_versioned(bytes).map(|(config, _)| config)
+        let (config, _) = Self::decode_versioned(bytes)?;
+        config.validate()?;
+        Ok(config)
     }
 
     pub fn load(path: &Path) -> io::Result<Self> {
@@ -270,14 +269,25 @@ impl Config {
     }
 
     pub fn load_with_legacy_peer(path: &Path, trusted_peer: Option<Uuid>) -> io::Result<Self> {
+        Self::load_for_host(path, trusted_peer, None)
+    }
+
+    pub fn load_for_host(
+        path: &Path,
+        trusted_peer: Option<Uuid>,
+        default_name: Option<&str>,
+    ) -> io::Result<Self> {
         let (mut config, migrate) = Self::decode_versioned(&read_limited(path)?)?;
-        if migrate {
-            if config.devices.is_empty()
-                && let Some(peer) = trusted_peer
-            {
-                config.topology = crate::topology::Topology::legacy(peer, config.edge.side);
-            }
+        if migrate
+            && config.devices.is_empty()
+            && let Some(peer) = trusted_peer
+        {
+            config.topology = crate::topology::Topology::legacy(peer, config.edge.side);
+        }
+        if config.initialize_device_name(default_name, true) || migrate {
             config.save(path)?;
+        } else {
+            config.validate()?;
         }
         Ok(config)
     }

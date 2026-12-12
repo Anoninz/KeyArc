@@ -91,8 +91,13 @@ enum KVMTests {
                   "Discovery must stay false after a discovery error")
         try check(KVMController.discoveryReady(enabled: true, listening: "[::]:47823", discoveryError: false),
                   "Discovery must be true once sharing is enabled and listening")
+        let start = DispatchTime.now().uptimeNanoseconds
         let name = KVMController.defaultDeviceName()
-        try check(!name.isEmpty && name.count <= 63, "Default device name must be a bounded host name")
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        try check(!name.isEmpty && name.count <= 63 && !name.lowercased().hasSuffix(".local"),
+                  "Default device name must be bounded and omit the local suffix")
+        try check(elapsed < 100_000_000, "Computer name lookup exceeded 100 ms")
+        print("PASS local computer name lookup in \(Double(elapsed) / 1_000_000) ms")
     }
 
     static func topology() throws {
