@@ -1023,7 +1023,7 @@ fn start_request(
                 0,
                 json!({
                     "trusted": engine.peers(), "discovered": engine.candidates(),
-                    "aliases": config.devices, "onlineDeviceId": engine.snapshot().peer_id,
+                    "aliases": config.devices, "onlineDeviceId": engine.snapshot().peer_id, "devices": engine.device_states(),
                 }),
             );
         }
@@ -1139,8 +1139,8 @@ impl SettingsUi {
                 "inputMode": status["mode"], "cursorOwner": status["owner"],
                 "activeDeviceId": status["activeDeviceId"],
                 "phase": core.state, "reason": if INTERACTIVE.load(Ordering::Acquire) && default_input_desktop() { "" } else { "安全桌面或会话已暂停" },
-                "onlineDeviceId": core.peer_id,
-                "devices": {"trusted": engine.peers(), "discovered": engine.candidates()},
+                "onlineDeviceId": core.peer_id, "handoffTarget": core.handoff_target,
+                "devices": {"trusted": engine.peers(), "discovered": engine.candidates()}, "deviceStates": core.devices,
                 "pendingPair": engine.pending_pair(), "displays": local_displays(),
                 "topology": {"ready": status["topologyReady"], "generation": core.screen_generation},
                 "diagnostics": diagnostic_checks(engine),
@@ -1482,9 +1482,17 @@ impl ControllerRuntime {
         if emergency || (!ready && self.ticket.is_some()) {
             self.restore(None);
             engine.emergency_return(now);
+            if let Some(worker) = &self.worker {
+                for _ in 0..512 {
+                    if worker.pop().is_none() {
+                        break;
+                    }
+                }
+            }
+            return ready;
         }
 
-        let state = engine.snapshot();
+        let mode = engine.input_mode();
         for _ in 0..256 {
             let Some(record) = self.worker.as_ref().and_then(Capture::pop) else {
                 break;
@@ -1519,7 +1527,7 @@ impl ControllerRuntime {
                         }
                     }
                 }
-                Record::Motion(dx, dy) if ready && state.input == InputMode::Local => {
+                Record::Motion(dx, dy) if ready && mode == InputMode::Local => {
                     self.pressure(engine, dx, dy, now)
                 }
                 _ => {}
@@ -1529,12 +1537,11 @@ impl ControllerRuntime {
     }
 
     fn activate(&mut self, engine: &mut Engine, now: Instant) -> bool {
-        let state = engine.snapshot();
-        let keyarc_core::session::InputMode::Remote { epoch, .. } = state.input else {
+        let keyarc_core::session::InputMode::Remote { epoch, .. } = engine.input_mode() else {
             return false;
         };
         if let Some(ticket) = self.ticket
-            && (state.generation, epoch) == (ticket.generation, ticket.epoch)
+            && (engine.input_generation(), epoch) == (ticket.generation, ticket.epoch)
             && self
                 .worker
                 .as_ref()
@@ -1548,10 +1555,9 @@ impl ControllerRuntime {
     }
 
     fn pressure(&mut self, engine: &mut Engine, dx: i32, dy: i32, now: Instant) {
-        let state = engine.snapshot();
-        let Some(peer) = state
-            .peer_id
-            .filter(|_| state.peer_ready && state.input == keyarc_core::session::InputMode::Local)
+        let Some(peer) = engine
+            .edge_peer()
+            .filter(|_| engine.input_mode() == keyarc_core::session::InputMode::Local)
         else {
             return;
         };
@@ -1748,12 +1754,12 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
             let action = TRAY_COMMAND.swap(0, Ordering::AcqRel);
             match action {
                 SHOW_TRAY_MENU => tray::show_menu(
-                    engine.snapshot().enabled,
+                    engine.configuration().enabled,
                     matches!(
-                        engine.snapshot().input,
+                        engine.input_mode(),
                         keyarc_core::session::InputMode::Receiving { .. }
                             | keyarc_core::session::InputMode::Remote { .. }
-                    ),
+                    ) || engine.handoff_target().is_some(),
                     &TRAY_COMMAND,
                 ),
                 tray::SETTINGS => ui.open(&directory, window.handle),

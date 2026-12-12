@@ -263,7 +263,7 @@ private struct KeyArcTests {
         var releases: [Int] = []
         var accepting = true
         let router = InputRouter(testing: true, testRelease: { releases.append($0) })
-        router.attach(send: { records.append($0); return accepting }, revoked: {})
+        router.attach(send: { records.append($0); return accepting ? .accepted : .failed }, revoked: {})
         var settings = InputRouter.Settings()
         settings.keyboard = true
         settings.reverseScroll = true

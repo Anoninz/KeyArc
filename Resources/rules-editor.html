@@ -2080,7 +2080,7 @@
     $("#kvm-enabled").disabled = !cfg.schemaVersion || runningAction;
     $("#kvm-active").textContent = [kvm.activeDeviceId && t("当前设备：{0}", kvm.devices?.trusted?.[kvm.activeDeviceId]?.displayName ?? kvm.activeDeviceId),
       controls && cfg.hotkeys?.return && t("紧急热键：{0}", keyString(cfg.hotkeys.return))].filter(Boolean).join(" · ");
-    $("#kvm-return").hidden = !kvm.activeDeviceId;
+    $("#kvm-return").hidden = !kvm.activeDeviceId && !kvm.handoffTarget;
     $("#kvm-prompt").hidden = !pending?.incoming;
     if (pending?.incoming) {
       const grant = { both: "双方均可控制对方", inbound: "对方可以控制本机", outbound: "本机可以控制对方" };
@@ -2108,7 +2108,10 @@
       $("#kvm-push").value = edge.pushDp ?? 8;
       $("#kvm-emergency").value = keyString(cfg.hotkeys?.return);
     }
-    const lists = JSON.stringify([kvm.devices, cfg.revision, cfg.enabled, kvm.onlineDeviceId, kvm.role, kvm.peerScreen, editorLanguage]);
+    const states = kvm.deviceStates ?? {};
+    const displayedStates = Object.entries(states).map(([id, state]) =>
+      [id, state.session, state.peerReady, state.active, state.peerScreen]);
+    const lists = JSON.stringify([kvm.devices, cfg.revision, cfg.enabled, kvm.role, displayedStates, editorLanguage]);
     if (lists === kvmLists) return;
     kvmLists = lists;
     const nearby = $("#kvm-discovered");
@@ -2123,8 +2126,10 @@
       nearby.append(row.card);
     }
     for (const [id, device] of Object.entries(known)) {
-      const online = id === kvm.onlineDeviceId;
-      const row = kvmDeviceRow(device.displayName, [id, t(online ? "在线" : "离线"), online && screenSummary(kvm.peerScreen)].filter(Boolean).join(" · "));
+      const state = states[id];
+      const online = state?.session === "ready";
+      const availability = state?.active ? "当前设备" : (online ? "在线" : statusNames[state?.session] ?? "离线");
+      const row = kvmDeviceRow(device.displayName, [id, t(availability), screenSummary(state?.peerScreen)].filter(Boolean).join(" · "));
       const fingerprint = document.createElement("details");
       fingerprint.className = "kvm-fingerprint";
       const summary = document.createElement("summary");
@@ -2143,7 +2148,7 @@
             runKVM("kvm.saveSettings", { revision: cfg.revision, patch: { hotkeys: { ...cfg.hotkeys, switch: bindings } } });
           } catch (error) { showFeedback(error.message, true); }
         }));
-        row.card.append(kvmButton("切换控制", "kvm.switch", { target: id }, !online || !cfg.enabled || !device.outboundControl));
+        row.card.append(kvmButton("切换控制", "kvm.switch", { target: id }, !state?.peerReady || !cfg.enabled || !device.outboundControl));
       }
       const candidate = kvm.devices?.discovered?.find((entry) => entry.id === id);
       const missingGrant = candidate && (

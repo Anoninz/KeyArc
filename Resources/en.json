@@ -383,6 +383,7 @@
   "更新控制授权": "Update control permissions",
   "{0}×{1} 逻辑 · {2}% · {3}×{4} 物理 · {5} 屏": "{0}×{1} logical · {2}% · {3}×{4} physical · {5} displays",
   "设备共享不可用": "Device sharing is unavailable",
+  "当前设备": "Active device",
   "当前设备：{0}": "Active device: {0}",
   "紧急热键：{0}": "Emergency shortcut: {0}",
   "{0}（{1}） · 对方指纹 {2} · 本机指纹 {3}": "{0} ({1}) · Peer fingerprint {2} · Local fingerprint {3}",

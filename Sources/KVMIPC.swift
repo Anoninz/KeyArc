@@ -60,8 +60,20 @@ enum KVMIPC {
 
     static func privateDirectory(_ path: String, create: Bool) -> Bool {
         if create && mkdir(path, 0o700) != 0 && errno != EEXIST { return false }
-        guard let info = metadata(path) else { return false }
-        return info.st_uid == getuid() && info.st_mode & S_IFMT == S_IFDIR && info.st_mode & 0o777 == 0o700
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, opened.st_uid == getuid(), opened.st_mode & S_IFMT == S_IFDIR else {
+            return false
+        }
+        if opened.st_mode & 0o7777 != 0o700 {
+            guard create, fchmod(fd, 0o700) == 0 else { return false }
+        }
+        guard let current = metadata(path) else { return false }
+        return current.st_dev == opened.st_dev && current.st_ino == opened.st_ino
+            && current.st_uid == getuid() && current.st_mode & S_IFMT == S_IFDIR
+            && current.st_mode & 0o7777 == 0o700
     }
 
     static func privateSocket(_ path: String) -> Bool {

@@ -85,6 +85,27 @@ pub(super) struct EpochRequest {
     deadline: Instant,
 }
 
+struct SwitchRequest {
+    id: u64,
+    target: Uuid,
+    edge: u8,
+    position: u16,
+    deadline: Instant,
+}
+
+pub(super) struct Handoff {
+    request: SwitchRequest,
+    source: (u64, u32),
+    destination: u64,
+    released: bool,
+}
+
+impl Handoff {
+    pub(super) fn target(&self) -> Uuid {
+        self.request.target
+    }
+}
+
 pub(super) struct Debt {
     conn: u64,
     generation: u64,
@@ -127,6 +148,7 @@ impl Engine {
             self.local_screen = None;
         }
         if display_changed || !can_capture {
+            self.cancel_handoff(None, Outcome::Platform);
             self.cancel_epoch_request(None, Outcome::Platform);
         }
         if should_return {
@@ -194,6 +216,10 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|pending| pending.conn == link)
             || self.debt.as_ref().is_some_and(|debt| debt.conn == link)
+            || self
+                .handoff
+                .as_ref()
+                .is_some_and(|handoff| handoff.destination == link)
             || self.links.iter().any(|other| {
                 other.id == link
                     && (other.granted_epoch.is_some() || other.awaiting_release.is_some())
@@ -223,39 +249,100 @@ impl Engine {
         if !self.config.role.controls() || !self.local_control || self.restoring.is_some() {
             return Outcome::Platform;
         }
-        if let Some(lease) = &self.lease {
-            return if lease.peer == target && lease.phase == Phase::Remote {
-                self.complete(request, Outcome::Ok);
-                Outcome::Ok
-            } else {
-                Outcome::Busy
-            };
-        }
-        if self.epoch_request.is_some() || self.debt.is_some() {
+        if self.handoff.is_some() || self.epoch_request.is_some() || self.debt.is_some() {
             return Outcome::Busy;
         }
-        let Some(index) = self
+        if let Some(lease) = &self.lease {
+            if lease.phase != Phase::Remote {
+                return Outcome::Busy;
+            }
+            if lease.peer == target {
+                self.complete(request, Outcome::Ok);
+                return Outcome::Ok;
+            }
+        }
+        let (index, ready) = match self.switch_link(target, now) {
+            Ok(link) => link,
+            Err(outcome) => return outcome,
+        };
+        let intent = SwitchRequest {
+            id: request,
+            target,
+            edge,
+            position,
+            deadline: now + LEASE_TIMEOUT,
+        };
+        if let Some(source) = self.lease.as_ref().map(|lease| (lease.conn, lease.epoch)) {
+            let destination = self.links[index].id;
+            self.end_lease(Reason::User, now, true);
+            self.handoff = Some(Handoff {
+                request: intent,
+                source,
+                destination,
+                released: false,
+            });
+            return Outcome::Ok;
+        }
+        if self
+            .links
+            .iter()
+            .any(|link| link.awaiting_release.is_some())
+        {
+            return Outcome::Busy;
+        }
+        self.start_switch(intent, index, ready)
+    }
+
+    fn switch_link(
+        &self,
+        target: Uuid,
+        now: Instant,
+    ) -> Result<(usize, super::RemoteReady), Outcome> {
+        if !self
+            .pins
+            .get(&target)
+            .is_some_and(|peer| peer.outbound_control)
+        {
+            return Err(Outcome::Unauthorized);
+        }
+        let index = self
             .links
             .iter()
             .position(|link| link.peer() == Some(target) && link.ready_since.is_some())
-        else {
-            return Outcome::Offline;
-        };
+            .ok_or(Outcome::Offline)?;
         let connection = &self.links[index];
         if !self.capture_allowed(connection) {
-            return Outcome::Unauthorized;
+            return Err(Outcome::Unauthorized);
         }
-        let Some(ready) = connection.ready.filter(|ready| ready.available) else {
-            return Outcome::Platform;
-        };
+        let ready = connection
+            .ready
+            .filter(|ready| ready.available)
+            .ok_or(Outcome::Platform)?;
         if self.competing_link(connection.id, target)
             || connection.awaiting_release.is_some()
             || connection
                 .granted_epoch
                 .is_some_and(|(_, until)| now < until)
         {
-            return Outcome::Busy;
+            return Err(Outcome::Busy);
         }
+        Ok((index, ready))
+    }
+
+    fn start_switch(
+        &mut self,
+        intent: SwitchRequest,
+        index: usize,
+        ready: super::RemoteReady,
+    ) -> Outcome {
+        let SwitchRequest {
+            id: request,
+            target,
+            edge,
+            position,
+            deadline,
+        } = intent;
+        let connection = &self.links[index];
         let conn = connection.id;
         if !connection.dialer() {
             let token = self.id();
@@ -270,7 +357,7 @@ impl Engine {
                 request,
                 edge,
                 position,
-                deadline: now + LEASE_TIMEOUT,
+                deadline,
             });
             return Outcome::Ok;
         }
@@ -293,8 +380,53 @@ impl Engine {
             return Outcome::Transport;
         }
         self.links[index].max_epoch = epoch;
-        self.begin_capture(conn, target, epoch, request, edge, now + LEASE_TIMEOUT);
+        self.begin_capture(conn, target, epoch, request, edge, deadline);
         Outcome::Ok
+    }
+
+    pub(super) fn cancel_handoff(&mut self, id: Option<u64>, outcome: Outcome) {
+        if let Some(handoff) = self
+            .handoff
+            .take_if(|handoff| id.is_none_or(|id| id == handoff.request.id))
+        {
+            self.complete(handoff.request.id, outcome);
+        }
+    }
+
+    pub(super) fn close_handoff_for(&mut self, connection: u64, outcome: Outcome) {
+        if self.handoff.as_ref().is_some_and(|handoff| {
+            handoff.destination == connection
+                || (!handoff.released && handoff.source.0 == connection)
+        }) {
+            self.cancel_handoff(None, outcome);
+        }
+    }
+
+    pub(super) fn tick_handoff(&mut self, now: Instant) {
+        let Some(handoff) = &self.handoff else {
+            return;
+        };
+        if now >= handoff.request.deadline {
+            self.cancel_handoff(None, Outcome::TimedOut);
+            return;
+        }
+        if !handoff.released || self.restoring.is_some() {
+            return;
+        }
+        let Some(handoff) = self.handoff.take() else {
+            return;
+        };
+        let request = handoff.request.id;
+        let outcome = match self.switch_link(handoff.request.target, now) {
+            Ok((index, ready)) if self.links[index].id == handoff.destination => {
+                self.start_switch(handoff.request, index, ready)
+            }
+            Ok(_) => Outcome::Offline,
+            Err(outcome) => outcome,
+        };
+        if outcome != Outcome::Ok {
+            self.complete(request, outcome);
+        }
     }
 
     fn begin_capture(
@@ -339,6 +471,7 @@ impl Engine {
             && self.lease.is_none()
             && self.restoring.is_none()
             && self.debt.is_none()
+            && self.handoff.is_none()
             && self.epoch_request.is_none()
             && self.pending_pair.is_none()
             && connection.awaiting_release.is_none()
@@ -513,7 +646,16 @@ impl Engine {
                 // Status 1 is a paused remote, not permission for a fresh lease.
                 if status == 0 {
                     connection.awaiting_release = None;
-                    self.remote_release = Some(true);
+                    if self.remote_release == Some((connection.id, epoch, false)) {
+                        self.remote_release = Some((connection.id, epoch, true));
+                    }
+                    if let Some(handoff) = self
+                        .handoff
+                        .as_mut()
+                        .filter(|h| h.source == (connection.id, epoch))
+                    {
+                        handoff.released = true;
+                    }
                 } else if let Some(ready) = &mut connection.ready {
                     ready.available = false;
                 }
@@ -676,6 +818,7 @@ impl Engine {
         let result = if self.lease.is_some()
             || self.debt.is_some()
             || self.restoring.is_some()
+            || self.handoff.is_some()
             || self.epoch_request.is_some()
             || self.pending_pair.is_some()
             || self.competing_link(connection.id, peer)
@@ -760,6 +903,7 @@ impl Engine {
             if result.ok {
                 self.restoring = None;
             } else {
+                self.cancel_handoff(None, Outcome::Platform);
                 self.restore_retry = Some(now + RELEASE_RETRY);
             }
             let waiters = std::mem::take(&mut self.return_waiters);
@@ -1022,6 +1166,7 @@ impl Engine {
     }
 
     pub(super) fn end_lease(&mut self, reason: Reason, now: Instant, notify: bool) {
+        self.cancel_handoff(None, Outcome::Cancelled);
         self.cancel_epoch_request(None, Outcome::Cancelled);
         self.end_lease_at(reason, now, notify, None);
     }
@@ -1040,7 +1185,7 @@ impl Engine {
         };
         self.complete(lease.request, outcome);
         if lease.controller() {
-            self.remote_release = Some(false);
+            self.remote_release = Some((lease.conn, lease.epoch, false));
             if lease.captures() {
                 let ticket = self.ticket(lease.generation, lease.epoch);
                 self.restoring = Some(ticket);

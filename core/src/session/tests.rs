@@ -884,3 +884,291 @@ fn epoch_request_timeout_clears_pending_and_late_grant_cannot_start_capture() {
     test_switch(listener, dialer.id, 11);
     check_lease(listener, dialer, 11, 2);
 }
+
+fn online_pool() -> (TestMachine, TestMachine, TestMachine) {
+    let mut host = TestMachine::new(Role::Both);
+    let mut a = TestMachine::new(Role::Both);
+    let mut b = TestMachine::new(Role::Both);
+    for peer in [&a, &b] {
+        TrustStore::new(host.trust.clone())
+            .allow(
+                peer.id,
+                Peer::paired(peer.id.to_string(), peer.pin, true, true).unwrap(),
+            )
+            .unwrap();
+        TrustStore::new(peer.trust.clone())
+            .allow(
+                host.id,
+                Peer::paired("Host".into(), host.pin, true, true).unwrap(),
+            )
+            .unwrap();
+        host.engine.command(
+            0,
+            Command::Connect {
+                peer: peer.id,
+                endpoint: Some(peer.endpoint()),
+            },
+            Instant::now(),
+        );
+    }
+    pump_pool(&mut host, &mut a, &mut b, |host, a, b| {
+        let states = host.engine.device_states();
+        [a.id, b.id].into_iter().all(|id| states[&id].peer_ready)
+    });
+    assert_eq!(host.engine.edge_peer(), None);
+    assert_eq!(
+        host.engine
+            .links
+            .iter()
+            .filter(|link| link.ready_since.is_some())
+            .count(),
+        2
+    );
+    (host, a, b)
+}
+
+fn pump_pool(
+    host: &mut TestMachine,
+    a: &mut TestMachine,
+    b: &mut TestMachine,
+    ready: impl Fn(&TestMachine, &TestMachine, &TestMachine) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        host.pump();
+        a.pump();
+        b.pump();
+        if ready(host, a, b) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Host {:?}, A {:?}, B {:?}",
+            host.engine.snapshot(),
+            a.engine.snapshot(),
+            b.engine.snapshot()
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn active_with_pressed_key() -> (TestMachine, TestMachine, TestMachine) {
+    let (mut host, mut a, mut b) = online_pool();
+    test_switch(&mut host, a.id, 30);
+    pump_pool(&mut host, &mut a, &mut b, |host, _, _| {
+        host.complete(30) == Some(Outcome::Ok)
+    });
+    let snapshot = host.engine.snapshot();
+    let InputMode::Remote { epoch, .. } = snapshot.input else {
+        panic!("A must be active");
+    };
+    host.engine.accept_input(
+        snapshot.generation,
+        epoch,
+        pool_key(wire::KeyAction::Down),
+        Instant::now(),
+    );
+    pump_pool(&mut host, &mut a, &mut b, |_, a, _| !a.injected.is_empty());
+    (host, a, b)
+}
+
+fn pool_key(action: wire::KeyAction) -> Input {
+    Input::Key {
+        page: wire::HID_KEYBOARD,
+        usage: 0xe0,
+        action,
+    }
+}
+
+#[test]
+fn reconnecting_b_never_interrupts_a_or_routes_input_to_b() {
+    let (mut host, mut a, mut b) = active_with_pressed_key();
+    let lease = host.engine.snapshot();
+    let InputMode::Remote { epoch, .. } = lease.input else {
+        panic!()
+    };
+    let connection = |host: &TestMachine, id| {
+        host.engine
+            .links
+            .iter()
+            .find(|link| link.peer() == Some(id) && link.ready_since.is_some())
+            .map(|link| link.id)
+    };
+    let a_link = connection(&host, a.id);
+    let b_link = connection(&host, b.id);
+    b.engine.command(0, Command::NetworkChanged, Instant::now());
+    pump_until(&mut host, &mut a, |host, _| {
+        connection(host, b.id).is_none()
+    });
+    let move_pointer = Input::Move { dx: 20, dy: -10 };
+    host.engine
+        .accept_input(lease.generation, epoch, move_pointer, Instant::now());
+    pump_pool(&mut host, &mut a, &mut b, |host, a, b| {
+        assert_eq!(host.engine.input_mode(), lease.input);
+        assert_eq!(host.engine.input_generation(), lease.generation);
+        assert_eq!(connection(host, a.id), a_link);
+        assert_eq!(b.engine.input_mode(), InputMode::Local);
+        connection(host, b.id).is_some_and(|id| Some(id) != b_link)
+            && host.engine.device_states()[&b.id].peer_ready
+            && a.injected.contains(&move_pointer)
+    });
+    assert!(a.released.is_empty() && b.injected.is_empty());
+}
+
+#[test]
+fn handoff_waits_for_a_release_then_activates_b_without_inheriting_pressed_keys() {
+    let (mut host, mut a, mut b) = active_with_pressed_key();
+    test_switch(&mut host, b.id, 31);
+    host.pump();
+    b.pump();
+    assert_eq!(host.engine.snapshot().handoff_target, Some(b.id));
+    assert!(a.released.is_empty());
+    assert_eq!(b.engine.input_mode(), InputMode::Local);
+    pump_pool(&mut host, &mut a, &mut b, |host, a, b| {
+        if b.engine.input_mode() != InputMode::Local {
+            assert_eq!(a.released, [pool_key(wire::KeyAction::Up)]);
+        }
+        host.complete(31) == Some(Outcome::Ok)
+    });
+    let state = host.engine.snapshot();
+    let InputMode::Remote { peer, epoch } = state.input else {
+        panic!("B must be active")
+    };
+    assert_eq!(peer, b.id);
+    assert_eq!(state.handoff_target, None);
+    assert!(state.devices[&b.id].active && !state.devices[&a.id].active);
+    assert!(b.injected.is_empty());
+    host.engine.accept_input(
+        state.generation,
+        epoch,
+        pool_key(wire::KeyAction::Down),
+        Instant::now(),
+    );
+    pump_until(&mut host, &mut b, |_, b| {
+        b.injected == [pool_key(wire::KeyAction::Down)]
+    });
+}
+
+#[test]
+fn a_release_timeout_cancels_handoff_without_activating_b() {
+    let (mut host, mut a, mut b) = active_with_pressed_key();
+    test_switch(&mut host, b.id, 31);
+    host.pump();
+    // Withhold all receiver processing until the original switch deadline.
+    host.engine.tick(Instant::now() + Duration::from_secs(2));
+    pump_pool(&mut host, &mut a, &mut b, |host, a, b| {
+        assert_eq!(b.engine.input_mode(), InputMode::Local);
+        host.complete(31) == Some(Outcome::TimedOut) && !a.released.is_empty()
+    });
+    assert_eq!(host.engine.input_mode(), InputMode::Local);
+    assert_eq!(host.engine.snapshot().handoff_target, None);
+    assert!(host.engine.device_states()[&b.id].peer_ready);
+}
+
+#[test]
+fn emergency_return_cancels_handoff_even_when_a_later_confirms_release() {
+    let (mut host, mut a, mut b) = active_with_pressed_key();
+    test_switch(&mut host, b.id, 31);
+    host.pump();
+    host.engine.emergency_return(Instant::now());
+    pump_pool(&mut host, &mut a, &mut b, |host, a, b| {
+        assert_eq!(b.engine.input_mode(), InputMode::Local);
+        host.complete(31) == Some(Outcome::Cancelled)
+            && !a.released.is_empty()
+            && host.engine.snapshot().remote_release == "confirmed"
+    });
+    assert_eq!(host.engine.snapshot().handoff_target, None);
+    assert_eq!(host.engine.input_mode(), InputMode::Local);
+}
+
+#[test]
+fn b_cannot_take_a_reverse_lease_while_host_controls_a() {
+    let (mut host, mut a, mut b) = active_with_pressed_key();
+    test_switch(&mut b, host.id, 32);
+    pump_pool(&mut host, &mut a, &mut b, |_, _, b| {
+        b.complete(32) == Some(Outcome::Busy)
+    });
+    assert!(matches!(host.engine.input_mode(), InputMode::Remote { peer, .. } if peer == a.id));
+    assert!(host.injected.is_empty() && b.injected.is_empty() && a.released.is_empty());
+}
+
+#[test]
+fn b_refusal_after_a_released_leaves_controller_local() {
+    let (mut host, mut a, mut b) = active_with_pressed_key();
+    let mut newcomer = TestMachine::new(Role::Controller);
+    let _ = begin_pair(&mut newcomer, &mut b);
+    test_switch(&mut host, b.id, 31);
+    pump_pool(&mut host, &mut a, &mut b, |host, _, _| {
+        host.complete(31) == Some(Outcome::Busy)
+    });
+    assert_eq!(host.engine.input_mode(), InputMode::Local);
+    assert_eq!(host.engine.snapshot().handoff_target, None);
+    assert_eq!(a.released, [pool_key(wire::KeyAction::Up)]);
+    assert_eq!(b.engine.input_mode(), InputMode::Local);
+    assert!(b.injected.is_empty());
+}
+
+#[test]
+fn controller_caps_online_pool_at_eight_trusted_devices() {
+    let mut host = TestMachine::new(Role::Controller);
+    let mut peers: Vec<_> = (0..=MAX_ONLINE)
+        .map(|_| TestMachine::new(Role::Receiver))
+        .collect();
+    for peer in &peers {
+        TrustStore::new(host.trust.clone())
+            .allow(
+                peer.id,
+                Peer::paired(peer.id.to_string(), peer.pin, true, false).unwrap(),
+            )
+            .unwrap();
+        TrustStore::new(peer.trust.clone())
+            .allow(
+                host.id,
+                Peer::paired("Host".into(), host.pin, false, true).unwrap(),
+            )
+            .unwrap();
+        host.engine.command(
+            0,
+            Command::Connect {
+                peer: peer.id,
+                endpoint: Some(peer.endpoint()),
+            },
+            Instant::now(),
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        host.pump();
+        for peer in &mut peers {
+            peer.pump();
+        }
+        let states = host.engine.device_states();
+        assert_eq!(states.len(), MAX_ONLINE + 1);
+        let online = states
+            .values()
+            .filter(|state| state.session == SessionState::Ready)
+            .count();
+        assert!(online <= MAX_ONLINE);
+        if states.values().filter(|state| state.peer_ready).count() == MAX_ONLINE {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{states:?}");
+        thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..20 {
+        host.pump();
+        for peer in &mut peers {
+            peer.pump();
+        }
+        assert_eq!(
+            host.engine
+                .links
+                .iter()
+                .filter(|link| link.ready_since.is_some())
+                .count(),
+            MAX_ONLINE
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}

@@ -172,6 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         kvm.showPairInEditor = { [weak self] in self?.editor?.window?.isVisible == true }
         kvm.start()
+        sharingMenu.autoenablesItems = false
         sharingMenuItem.submenu = sharingMenu
 
         let menu = NSMenu()
@@ -432,21 +433,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggle.target = self
         toggle.representedObject = ["action": sharingEnabled ? "kvm.disable" : "kvm.enable"]
         sharingMenu.addItem(toggle)
-        if sharingState["activeDeviceId"] is String {
+        if sharingState["activeDeviceId"] is String || sharingState["handoffTarget"] is String {
             let item = NSMenuItem(title: L("拉回本机"), action: #selector(runSharingMenuAction(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = ["action": "kvm.return"]
             sharingMenu.addItem(item)
         }
         if sharingEnabled, sharingState["role"] as? String != "receiver",
-           let id = sharingState["onlineDeviceId"] as? String,
+           let states = sharingState["deviceStates"] as? [String: [String: Any]],
            let devices = sharingState["devices"] as? [String: Any],
-           let peers = devices["trusted"] as? [String: [String: Any]],
-           let name = peers[id]?["displayName"] as? String {
-            let item = NSMenuItem(title: L("切换到 {0}").replacingOccurrences(of: "{0}", with: name), action: #selector(runSharingMenuAction(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = ["action": "kvm.switch", "target": id]
-            sharingMenu.addItem(item)
+           let peers = devices["trusted"] as? [String: [String: Any]] {
+            let targets = peers.compactMap { id, record -> (id: String, name: String)? in
+                guard states[id]?["session"] as? String == "ready",
+                      record["outboundControl"] as? Bool == true, let name = record["displayName"] as? String else { return nil }
+                return (id, name)
+            }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            for target in targets {
+                let item = NSMenuItem(title: L("切换到 {0}").replacingOccurrences(of: "{0}", with: target.name),
+                                      action: #selector(runSharingMenuAction(_:)), keyEquivalent: "")
+                item.target = self
+                item.state = sharingState["activeDeviceId"] as? String == target.id ? .on : .off
+                item.isEnabled = states[target.id]?["peerReady"] as? Bool == true
+                item.representedObject = ["action": "kvm.switch", "target": target.id]
+                sharingMenu.addItem(item)
+            }
         }
     }
 

@@ -33,8 +33,9 @@ use uuid::Uuid;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_LINKS: usize = 5;
+const MAX_ONLINE: usize = 8;
 const MAX_PROVISIONAL: usize = 4;
+const MAX_LINKS: usize = MAX_ONLINE + MAX_PROVISIONAL;
 const RATE_LIMIT: Duration = Duration::from_secs(2);
 const PING_EVERY: Duration = Duration::from_secs(1);
 const PONG_DEADLINE: Duration = Duration::from_secs(3);
@@ -155,6 +156,19 @@ pub struct Snapshot {
     pub discovery_error: bool,
     pub listening: Option<SocketAddr>,
     pub rtt_ms: Option<u64>,
+    pub devices: BTreeMap<Uuid, DeviceState>,
+    pub edge_peer_id: Option<Uuid>,
+    pub handoff_target: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceState {
+    pub session: SessionState,
+    pub peer_ready: bool,
+    pub rtt_ms: Option<u64>,
+    pub peer_screen: Option<wire::ScreenInfo>,
+    pub active: bool,
 }
 
 pub enum Command {
@@ -218,7 +232,6 @@ impl Intent {
 }
 
 struct Reconnect {
-    peer: Uuid,
     explicit: Option<Endpoint>,
     sequence: usize,
     last_good: Option<SocketAddr>,
@@ -226,6 +239,20 @@ struct Reconnect {
     next: Instant,
     backoff: Backoff,
     blocked: bool,
+}
+
+impl Reconnect {
+    fn new(explicit: Option<Endpoint>, now: Instant) -> Self {
+        Self {
+            explicit,
+            sequence: 0,
+            last_good: None,
+            address_hint: None,
+            next: now,
+            backoff: Backoff::default(),
+            blocked: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -290,6 +317,12 @@ struct Connection {
 }
 
 impl Connection {
+    fn matches_peer(&self, peer: Uuid) -> bool {
+        !self.superseded
+            && (self.peer() == Some(peer)
+                || matches!(self.intent, Some(Intent::Trust { peer: expected }) if expected == peer))
+    }
+
     fn channel(&self) -> Option<Channel> {
         self.auth.as_ref().map(|auth| auth.channel)
     }
@@ -375,18 +408,18 @@ pub struct Engine {
     rate_limit: BTreeMap<std::net::IpAddr, (Instant, u8)>,
     pair_cooldown: BTreeMap<std::net::IpAddr, Instant>,
     pending_pair: Option<PairPending>,
-    resolving: Option<Resolving>,
+    resolving: BTreeMap<Option<Uuid>, Resolving>,
     pair_retry: Option<PairRetry>,
-    reconnect: Option<Reconnect>,
+    reconnect: BTreeMap<Uuid, Reconnect>,
     next_path_retry: Instant,
     suspended: bool,
-    blocked: bool,
     lease: Option<Lease>,
     epoch_request: Option<lease::EpochRequest>,
+    handoff: Option<lease::Handoff>,
     debt: Option<Debt>,
     restoring: Option<Ticket>,
     restore_position: Option<u16>,
-    remote_release: Option<bool>,
+    remote_release: Option<(u64, u32, bool)>,
     restore_retry: Option<Instant>,
     return_waiters: Vec<(u64, Instant)>,
     local_ready: bool,
@@ -430,14 +463,14 @@ impl Engine {
             rate_limit: BTreeMap::new(),
             pair_cooldown: BTreeMap::new(),
             pending_pair: None,
-            resolving: None,
+            resolving: BTreeMap::new(),
             pair_retry: None,
-            reconnect: None,
+            reconnect: BTreeMap::new(),
             next_path_retry: Instant::now(),
             suspended: false,
-            blocked: false,
             lease: None,
             epoch_request: None,
+            handoff: None,
             debt: None,
             restoring: None,
             restore_position: None,
@@ -467,7 +500,20 @@ impl Engine {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let connection = self.links.iter().find(|conn| conn.ready_since.is_some());
+        let connection = self
+            .lease
+            .as_ref()
+            .and_then(|lease| {
+                self.links
+                    .iter()
+                    .find(|link| link.id == lease.conn && link.ready_since.is_some())
+            })
+            .or_else(|| {
+                self.links
+                    .iter()
+                    .filter(|link| link.ready_since.is_some())
+                    .min_by_key(|link| link.peer())
+            });
         let provisional = self
             .links
             .iter()
@@ -482,23 +528,23 @@ impl Engine {
             SessionState::Offline
         } else if connection.is_some() {
             SessionState::Ready
-        } else if self.trust_error || self.blocked {
+        } else if self.trust_error || self.reconnect.values().any(|peer| peer.blocked) {
             SessionState::Blocked
         } else if provisional {
             SessionState::Pairing
         } else if !self.links.is_empty() {
             SessionState::Tls
-        } else if self.resolving.is_some() {
+        } else if !self.resolving.is_empty() {
             SessionState::Dialing
-        } else if self.reconnect.is_some() {
+        } else if !self.reconnect.is_empty() {
             SessionState::Backoff
         } else {
             SessionState::Offline
         };
         Snapshot {
             state,
-            input: self.lease.as_ref().map_or(InputMode::Local, Lease::mode),
-            generation: self.lease.as_ref().map_or(0, |lease| lease.generation),
+            input: self.input_mode(),
+            generation: self.input_generation(),
             peer_ready: connection
                 .filter(|conn| self.capture_allowed(conn))
                 .and_then(|conn| conn.ready)
@@ -508,11 +554,11 @@ impl Engine {
             screen_generation: self.screen_gen,
             local_screen: self.local_screen,
             peer_screen: connection.and_then(|link| link.peer_screen),
-            release_pending: self.debt.is_some() || self.restoring.is_some(),
+            release_pending: self.release_pending(),
             remote_release: match self.remote_release {
                 None => "n/a",
-                Some(true) => "confirmed",
-                Some(false) => "pending",
+                Some((_, _, true)) => "confirmed",
+                Some((_, _, false)) => "pending",
             },
             trust_error: self.trust_error,
             discovery_error: self.discovery_error,
@@ -521,7 +567,100 @@ impl Engine {
             rtt_ms: connection
                 .and_then(|conn| conn.heartbeat.rtt)
                 .map(|rtt| rtt.as_millis() as u64),
+            devices: self.device_states(),
+            edge_peer_id: self.edge_peer(),
+            handoff_target: self.handoff_target(),
         }
+    }
+
+    pub fn input_mode(&self) -> InputMode {
+        self.lease.as_ref().map_or(InputMode::Local, Lease::mode)
+    }
+
+    pub fn input_generation(&self) -> u64 {
+        self.lease.as_ref().map_or(0, |lease| lease.generation)
+    }
+
+    pub fn release_pending(&self) -> bool {
+        self.debt.is_some() || self.restoring.is_some()
+    }
+
+    pub fn handoff_target(&self) -> Option<Uuid> {
+        self.handoff.as_ref().map(lease::Handoff::target)
+    }
+
+    pub fn edge_peer(&self) -> Option<Uuid> {
+        let mut peers = self
+            .links
+            .iter()
+            .filter(|link| {
+                link.ready_since.is_some()
+                    && self.capture_allowed(link)
+                    && link.ready.is_some_and(|ready| ready.available)
+            })
+            .filter_map(Connection::peer);
+        let preferred = peers.next()?;
+        peers.next().is_none().then_some(preferred)
+    }
+
+    pub fn device_states(&self) -> BTreeMap<Uuid, DeviceState> {
+        let known: std::collections::BTreeSet<_> = self
+            .pins
+            .keys()
+            .chain(self.config.devices.keys())
+            .copied()
+            .chain(self.candidates().into_iter().map(|peer| peer.id))
+            .collect();
+        known
+            .into_iter()
+            .map(|peer| {
+                let link = self
+                    .links
+                    .iter()
+                    .filter(|link| link.matches_peer(peer) && link.channel() != Some(Channel::Pair))
+                    .max_by_key(|link| link.ready_since.is_some());
+                let session = if !self.config.enabled {
+                    SessionState::Offline
+                } else if self.suspended {
+                    SessionState::Suspended
+                } else if link.is_some_and(|link| link.ready_since.is_some()) {
+                    SessionState::Ready
+                } else if link.is_some() {
+                    SessionState::Tls
+                } else if self.resolving.contains_key(&Some(peer)) {
+                    SessionState::Dialing
+                } else if let Some(target) = self.reconnect.get(&peer) {
+                    if target.blocked {
+                        SessionState::Blocked
+                    } else {
+                        SessionState::Backoff
+                    }
+                } else {
+                    SessionState::Offline
+                };
+                (
+                    peer,
+                    DeviceState {
+                        session,
+                        peer_ready: link
+                            .filter(|link| link.ready_since.is_some() && self.capture_allowed(link))
+                            .and_then(|link| link.ready)
+                            .is_some_and(|ready| ready.available),
+                        rtt_ms: link
+                            .and_then(|link| link.heartbeat.rtt)
+                            .map(|rtt| rtt.as_millis() as u64),
+                        peer_screen: link.and_then(|link| link.peer_screen),
+                        active: self.lease.as_ref().is_some_and(|lease| {
+                            lease.peer == peer
+                                && matches!(
+                                    lease.mode(),
+                                    InputMode::Remote { .. } | InputMode::Receiving { .. }
+                                )
+                        }),
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn configuration(&self) -> &Config {
@@ -661,32 +800,29 @@ impl Engine {
     }
 
     fn select_configured_peer(&mut self, now: Instant) {
-        if !self.config.role.controls() || self.reconnect.is_some() {
+        if !self.config.role.controls() {
             return;
         }
-        // M1 has a single active device. A remembered controller can reconnect
-        // on startup when there is exactly one authorized outbound target.
-        let mut peers = self.pins.iter().filter(|(_, pin)| pin.outbound_control);
-        if let Some((&peer, _)) = peers
-            .next()
-            .filter(|_| self.pins.values().filter(|p| p.outbound_control).count() == 1)
-        {
-            self.set_reconnect(peer, None, now);
+        for (&peer, _) in self.pins.iter().filter(|(_, pin)| pin.outbound_control) {
+            self.reconnect
+                .entry(peer)
+                .or_insert_with(|| Reconnect::new(None, now));
         }
     }
 
     fn set_reconnect(&mut self, peer: Uuid, explicit: Option<Endpoint>, now: Instant) {
-        self.blocked = false;
-        self.reconnect = Some(Reconnect {
-            peer,
-            explicit,
-            sequence: 0,
-            last_good: None,
-            address_hint: None,
-            next: now,
-            backoff: Backoff::default(),
-            blocked: false,
-        });
+        let target = self
+            .reconnect
+            .entry(peer)
+            .or_insert_with(|| Reconnect::new(None, now));
+        if explicit.is_some() && target.explicit != explicit {
+            target.explicit = explicit;
+            target.last_good = None;
+        }
+        target.next = now;
+        target.sequence = 0;
+        target.blocked = false;
+        target.backoff = Backoff::default();
     }
 
     fn connection(
@@ -782,7 +918,13 @@ impl Engine {
     }
 
     fn start_dial(&mut self, endpoint: Endpoint, intent: Intent, now: Instant) -> Outcome {
-        if self.resolving.is_some() || self.links.len() >= MAX_LINKS {
+        let slot = match &intent {
+            Intent::Trust { peer } => Some(*peer),
+            Intent::Pair { .. } => None,
+        };
+        if self.resolving.contains_key(&slot)
+            || self.links.len() + self.resolving.len() >= MAX_LINKS
+        {
             return Outcome::Busy;
         }
         if let Endpoint::Ip(address) = endpoint {
@@ -797,16 +939,22 @@ impl Engine {
         if resolver.is_err() {
             return Outcome::Transport;
         }
-        self.resolving = Some(Resolving {
-            intent,
-            destination,
-            deadline: now + Duration::from_secs(2),
-            cancelled: false,
-        });
+        self.resolving.insert(
+            slot,
+            Resolving {
+                intent,
+                destination,
+                deadline: now + Duration::from_secs(2),
+                cancelled: false,
+            },
+        );
         Outcome::Ok
     }
 
     fn dial_address(&mut self, address: SocketAddr, intent: Intent, now: Instant) -> Outcome {
+        if self.links.len() >= MAX_LINKS {
+            return Outcome::Busy;
+        }
         let open = Open::Dial {
             channel: intent.channel(),
             expected: intent.expected(),
@@ -820,34 +968,33 @@ impl Engine {
     }
 
     fn service_resolver(&mut self, now: Instant) {
-        let Some(mut resolving) = self.resolving.take() else {
-            return;
-        };
-        match resolving.destination.try_recv() {
-            Ok(result) if !resolving.cancelled => {
-                let address = result
-                    .ok()
-                    .and_then(|addresses| addresses.into_iter().next());
-                let outcome = address.map_or(Outcome::Offline, |address| {
-                    self.dial_address(address, resolving.intent.clone(), now)
-                });
-                if outcome != Outcome::Ok {
-                    self.dial_failed(&resolving.intent, outcome, now);
+        for (slot, mut resolving) in std::mem::take(&mut self.resolving) {
+            match resolving.destination.try_recv() {
+                Ok(result) if !resolving.cancelled => {
+                    let address = result
+                        .ok()
+                        .and_then(|addresses| addresses.into_iter().next());
+                    let outcome = address.map_or(Outcome::Offline, |address| {
+                        self.dial_address(address, resolving.intent.clone(), now)
+                    });
+                    if outcome != Outcome::Ok {
+                        self.dial_failed(&resolving.intent, outcome, now);
+                    }
                 }
-            }
-            Err(TryRecvError::Empty) => {
-                if !resolving.cancelled && now >= resolving.deadline {
-                    resolving.cancelled = true;
-                    self.dial_failed(&resolving.intent, Outcome::TimedOut, now);
+                Err(TryRecvError::Empty) => {
+                    if !resolving.cancelled && now >= resolving.deadline {
+                        resolving.cancelled = true;
+                        self.dial_failed(&resolving.intent, Outcome::TimedOut, now);
+                    }
+                    // Keep this peer’s resolver slot until getaddrinfo returns,
+                    // even after cancellation. No unbounded thread spawning.
+                    self.resolving.insert(slot, resolving);
                 }
-                // Keep the single resolver slot until getaddrinfo returns,
-                // even after cancellation. No unbounded thread spawning.
-                self.resolving = Some(resolving);
+                Err(TryRecvError::Disconnected) if !resolving.cancelled => {
+                    self.dial_failed(&resolving.intent, Outcome::Transport, now)
+                }
+                _ => {}
             }
-            Err(TryRecvError::Disconnected) if !resolving.cancelled => {
-                self.dial_failed(&resolving.intent, Outcome::Transport, now)
-            }
-            _ => {}
         }
     }
 
@@ -855,9 +1002,8 @@ impl Engine {
         match *intent {
             Intent::Pair { request, .. } => self.complete(request, outcome),
             Intent::Trust { peer } => {
-                if let Some(target) = self.reconnect.as_mut().filter(|target| target.peer == peer) {
+                if let Some(target) = self.reconnect.get_mut(&peer) {
                     if matches!(outcome, Outcome::Unauthorized | Outcome::PinChanged) {
-                        self.blocked = true;
                         target.blocked = true;
                     } else {
                         let jitter = (u16::from_le_bytes(random_bytes().unwrap_or([0x80; 2]))
@@ -885,22 +1031,44 @@ impl Engine {
     }
 
     fn service_reconnect(&mut self, now: Instant) {
-        if self.resolving.is_some()
+        if !self.config.role.controls()
             || self
                 .links
                 .iter()
-                .any(|connection| connection.ready_since.is_some() || connection.intent.is_some())
+                .filter(|link| link.ready_since.is_some())
+                .count()
+                >= MAX_ONLINE
         {
             return;
         }
-        let Some(target) = self
+        let due: Vec<_> = self
             .reconnect
-            .as_mut()
-            .filter(|target| !target.blocked && now >= target.next)
-        else {
+            .iter()
+            .filter(|(peer, target)| {
+                !target.blocked
+                    && now >= target.next
+                    && self.pins.get(peer).is_some_and(|pin| pin.outbound_control)
+                    && !self.resolving.contains_key(&Some(**peer))
+                    && !self.links.iter().any(|link| {
+                        link.matches_peer(**peer) && link.channel() != Some(Channel::Pair)
+                    })
+            })
+            .map(|(&peer, target)| (target.next, peer))
+            .collect();
+        let mut due = due;
+        due.sort_unstable();
+        for (_, peer) in due {
+            if self.links.len() + self.resolving.len() >= MAX_LINKS {
+                break;
+            }
+            self.reconnect_peer(peer, now);
+        }
+    }
+
+    fn reconnect_peer(&mut self, peer: Uuid, now: Instant) {
+        let Some(target) = self.reconnect.get_mut(&peer) else {
             return;
         };
-        let peer = target.peer;
         let mut endpoints = Vec::new();
         if let Some(address) = target.last_good {
             endpoints.push(Endpoint::Ip(address));
@@ -969,6 +1137,7 @@ impl Engine {
             }
         }
         self.tick_lease(now);
+        self.tick_handoff(now);
     }
 
     fn tick_connection(
@@ -1026,7 +1195,8 @@ impl Engine {
         }
         if let Some(since) = connection.ready_since
             && now.duration_since(since) >= BACKOFF_RESET
-            && let Some(target) = self.reconnect.as_mut()
+            && let Some(peer) = connection.peer()
+            && let Some(target) = self.reconnect.get_mut(&peer)
         {
             target.backoff = Backoff::default();
         }
@@ -1153,11 +1323,10 @@ impl Engine {
                 if let Some(index) = self
                     .links
                     .iter()
-                    .position(|other| other.ready_since.is_some())
+                    .position(|other| other.ready_since.is_some() && other.peer() == Some(peer))
                 {
                     let other = &self.links[index];
-                    if other.peer() != Some(peer)
-                        || self.link_busy(other.id)
+                    if self.link_busy(other.id)
                         || self.link_rank(other) <= self.link_rank(connection)
                     {
                         return Err(Failure::Stopped);
@@ -1168,11 +1337,18 @@ impl Engine {
                     loser.superseded = true;
                     loser.ready_since = None;
                     loser.transport.cancel();
+                } else if self
+                    .links
+                    .iter()
+                    .filter(|link| link.ready_since.is_some())
+                    .count()
+                    >= MAX_ONLINE
+                {
+                    return Err(Failure::Stopped);
                 }
                 connection.ready_since = Some(now);
                 if connection.dialer()
-                    && let Some(target) =
-                        self.reconnect.as_mut().filter(|target| target.peer == peer)
+                    && let Some(target) = self.reconnect.get_mut(&peer)
                 {
                     target.last_good = Some(connection.transport.address);
                     target.sequence = 0;
@@ -1425,7 +1601,7 @@ impl Engine {
             // TCP source port is ephemeral. Prefer discovered/configured
             // endpoints, using the protocol default only as an address hint.
             self.set_reconnect(pending.prompt.peer_id, None, now);
-            if let Some(target) = &mut self.reconnect {
+            if let Some(target) = self.reconnect.get_mut(&pending.prompt.peer_id) {
                 let mut address = pending.prompt.address;
                 address.set_port(crate::config::DEFAULT_PORT);
                 target.address_hint = Some(address);
@@ -1451,7 +1627,21 @@ impl Engine {
         if connection.superseded {
             return;
         }
+        let outcome = match reason {
+            Failure::Auth | Failure::Protocol => Outcome::Unauthorized,
+            Failure::PinChanged => Outcome::PinChanged,
+            Failure::Timeout => Outcome::TimedOut,
+            Failure::Stopped => Outcome::Cancelled,
+            _ => Outcome::Transport,
+        };
+        self.close_handoff_for(connection.id, outcome);
         self.close_lease_for(connection.id, now);
+        if connection.intent.is_none()
+            && connection.channel() == Some(Channel::Session)
+            && let Some(peer) = connection.peer()
+        {
+            self.dial_failed(&Intent::Trust { peer }, outcome, now);
+        }
         if let Some(pending) = self
             .pending_pair
             .take_if(|pending| pending.link == connection.id)
@@ -1492,13 +1682,6 @@ impl Engine {
                 }
                 let _ = self.emit(Event::PairClosed(*id));
             }
-            let outcome = match reason {
-                Failure::Auth | Failure::Protocol => Outcome::Unauthorized,
-                Failure::PinChanged => Outcome::PinChanged,
-                Failure::Timeout => Outcome::TimedOut,
-                Failure::Stopped => Outcome::Cancelled,
-                _ => Outcome::Transport,
-            };
             self.dial_failed(intent, outcome, now);
         }
     }
@@ -1514,10 +1697,6 @@ impl Engine {
                     || !self.pins.get(&peer).is_some_and(|pin| pin.outbound_control)
                 {
                     Outcome::Unauthorized
-                } else if self.links.iter().any(|link| {
-                    link.peer().is_some_and(|id| id != peer) && link.ready_since.is_some()
-                }) {
-                    Outcome::Busy
                 } else {
                     self.set_reconnect(peer, endpoint, now);
                     Outcome::Ok
@@ -1557,19 +1736,15 @@ impl Engine {
             Command::Forget(peer) => match self.trust.revoke(peer) {
                 Ok(_) => {
                     self.refresh_pins();
-                    if self
-                        .reconnect
-                        .as_ref()
-                        .is_some_and(|target| target.peer == peer)
-                    {
-                        self.reconnect = None;
-                        self.blocked = false;
+                    self.reconnect.remove(&peer);
+                    if let Some(resolver) = self.resolving.get_mut(&Some(peer)) {
+                        resolver.cancelled = true;
                     }
                     if self.lease.as_ref().is_some_and(|lease| lease.peer == peer) {
                         self.end_lease(Reason::User, now, false);
                     }
                     for conn in &self.links {
-                        if conn.peer() == Some(peer) {
+                        if conn.matches_peer(peer) {
                             conn.transport.cancel();
                         }
                     }
@@ -1589,16 +1764,17 @@ impl Engine {
                 outcome
             }
             Command::Cancel(id) => {
+                self.cancel_handoff(Some(id), Outcome::TimedOut);
                 self.cancel_epoch_request(Some(id), Outcome::TimedOut);
                 if self.lease.as_ref().is_some_and(|lease| lease.request == id)
-                    && !matches!(self.snapshot().input, InputMode::Remote { .. })
+                    && !matches!(self.input_mode(), InputMode::Remote { .. })
                 {
                     self.end_lease(Reason::Timeout, now, true);
                 }
                 let matches_request = |intent: &Intent| matches!(intent, Intent::Pair { request, .. } if *request == id);
                 if let Some(resolving) = self
                     .resolving
-                    .as_mut()
+                    .get_mut(&None)
                     .filter(|r| matches_request(&r.intent))
                 {
                     resolving.cancelled = true;
@@ -1708,13 +1884,13 @@ impl Engine {
         if role_changed {
             self.disconnect(Reason::User, now);
             if self.config.role.controls() {
-                if let Some(target) = &mut self.reconnect {
+                for target in self.reconnect.values_mut() {
                     target.next = now;
                     target.sequence = 0;
                 }
                 self.select_configured_peer(now);
             } else {
-                self.reconnect = None;
+                self.reconnect.clear();
             }
             if self.config.enabled && !self.suspended && self.open_listener().is_err() {
                 return Outcome::Transport;
@@ -1765,7 +1941,7 @@ impl Engine {
             self.connection_closed(connection, now, Failure::Io);
         }
         self.refresh_discovery();
-        if let Some(target) = self.reconnect.as_mut().filter(|target| !target.blocked) {
+        for target in self.reconnect.values_mut().filter(|target| !target.blocked) {
             target.next = now;
             target.sequence = 0;
         }
@@ -1776,12 +1952,12 @@ impl Engine {
         self.listener = None;
         self.discovery = None;
         self.candidates = Candidates::default();
-        if let Some(mut resolving) = self.resolving.take() {
+        for (slot, mut resolving) in std::mem::take(&mut self.resolving) {
             if !resolving.cancelled {
                 self.dial_failed(&resolving.intent, Outcome::Cancelled, now);
             }
             resolving.cancelled = true;
-            self.resolving = Some(resolving);
+            self.resolving.insert(slot, resolving);
         }
         if let Some(retry) = self.pair_retry.take() {
             if let Intent::Pair { id, .. } = retry.intent {

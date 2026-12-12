@@ -304,7 +304,7 @@ impl CaptureRing {
 
 struct Shared {
     capture: CaptureRing,
-    commands: ArrayQueue<(u64, Request)>,
+    commands: ArrayQueue<(u64, Request, u64)>,
     results: ArrayQueue<KvmPlatformResult>,
     actions: ArrayQueue<Envelope>,
     urgent_actions: ArrayQueue<Envelope>,
@@ -313,6 +313,7 @@ struct Shared {
     stopping: AtomicBool,
     capture_lost: AtomicBool,
     emergency: AtomicU64,
+    switch_generation: AtomicU64,
     capture_generation: AtomicU64,
     platform_generation: AtomicU64,
 }
@@ -330,6 +331,7 @@ impl Shared {
             stopping: AtomicBool::new(false),
             capture_lost: AtomicBool::new(false),
             emergency: AtomicU64::new(0),
+            switch_generation: AtomicU64::new(0),
             capture_generation: AtomicU64::new(0),
             platform_generation: AtomicU64::new(0),
         }
@@ -514,10 +516,13 @@ fn run(mut engine: Engine, shared: Arc<Shared>, port: u16) -> bool {
             }
         }
         for _ in 0..8 {
-            let Some((id, request)) = shared.commands.pop() else {
+            let Some((id, request, generation)) = shared.commands.pop() else {
                 break;
             };
-            if shutdown_deadline.is_some() {
+            if shutdown_deadline.is_some()
+                || (matches!(request, Request::Switch { .. })
+                    && generation != shared.switch_generation.load(Ordering::Acquire))
+            {
                 engine.complete(id, Outcome::Cancelled);
             } else {
                 execute(&mut engine, &shared.actions, id, request, port, now);
@@ -534,13 +539,12 @@ fn run(mut engine: Engine, shared: Arc<Shared>, port: u16) -> bool {
             }
         }
         engine.tick(now);
-        let snap = engine.snapshot();
         shared
             .capture_generation
             .store(engine.capture_generation(), Ordering::Release);
         shared
             .platform_generation
-            .store(snap.generation, Ordering::Release);
+            .store(engine.input_generation(), Ordering::Release);
         for _ in 0..64 {
             let Some(event) = engine.pop_event() else {
                 break;
@@ -558,9 +562,9 @@ fn run(mut engine: Engine, shared: Arc<Shared>, port: u16) -> bool {
             }
         }
         if let Some(deadline) = shutdown_deadline
-            && (!snap.release_pending || now >= deadline)
+            && (!engine.release_pending() || now >= deadline)
         {
-            break !snap.release_pending;
+            break !engine.release_pending();
         }
         thread::park_timeout(Duration::from_millis(2));
     };
@@ -606,7 +610,7 @@ fn execute(
             } else {
                 Envelope::json(
                     action,
-                    &serde_json::json!({"discovered": engine.candidates(), "trusted": engine.peers()}),
+                    &serde_json::json!({"discovered": engine.candidates(), "trusted": engine.peers(), "devices": engine.device_states()}),
                 )
             };
             if output.push(envelope).is_err() {
@@ -884,6 +888,7 @@ pub unsafe extern "C" fn keyarc_core_command(
         return STOPPED;
     }
     if matches!(command, Request::Return) {
+        shared.switch_generation.fetch_add(1, Ordering::AcqRel);
         shared.capture_generation.store(0, Ordering::Release);
         return if shared
             .emergency
@@ -895,7 +900,8 @@ pub unsafe extern "C" fn keyarc_core_command(
             FULL
         };
     }
-    if shared.commands.push((request, command)).is_ok() {
+    let generation = shared.switch_generation.load(Ordering::Acquire);
+    if shared.commands.push((request, command, generation)).is_ok() {
         OK
     } else {
         FULL
@@ -1042,6 +1048,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn emergency_return_invalidates_a_switch_already_in_the_ffi_queue() {
+        let mut handle =
+            Box::new(Handle::new(CreateOptions::Standalone(Config::default())).unwrap());
+        let shared = Arc::clone(&handle.shared);
+        shared.running.store(true, Ordering::Release);
+        let switch = br#"{"cmd":"switch","target":"026e57df-0f03-4eaa-b5fc-850b62244ad7","edge":4,"position":0}"#;
+        let emergency = br#"{"cmd":"return"}"#;
+        // Queue both commands before giving the worker a chance to consume them.
+        unsafe {
+            assert_eq!(
+                keyarc_core_command(&mut *handle, 10, switch.as_ptr(), switch.len()),
+                OK
+            );
+            assert_eq!(
+                keyarc_core_command(&mut *handle, 11, emergency.as_ptr(), emergency.len()),
+                OK
+            );
+        }
+        let engine = Engine::new(
+            Config::default(),
+            Arc::clone(&handle.identity),
+            TrustStore::new(handle.options.trust_path.clone()),
+            None,
+            None,
+        )
+        .unwrap();
+        let worker = Arc::clone(&shared);
+        let runner = thread::spawn(move || run(engine, worker, config::DEFAULT_PORT));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut result = None;
+        while Instant::now() < deadline {
+            if let Some(envelope) = shared.actions.pop()
+                && envelope.action.request_id == 10
+            {
+                result = serde_json::from_slice::<String>(&envelope.bytes).ok();
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        shared.stopping.store(true, Ordering::Release);
+        assert!(runner.join().unwrap());
+        assert_eq!(result.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
     fn restarting_discards_unread_safety_actions_and_old_commands() {
         let mut handle =
             Box::new(Handle::new(CreateOptions::Standalone(Config::default())).unwrap());
@@ -1077,7 +1128,7 @@ mod tests {
                 })
                 .is_ok()
         );
-        assert!(shared.commands.push((97, Request::Status)).is_ok());
+        assert!(shared.commands.push((97, Request::Status, 0)).is_ok());
         assert!(shared.capture.push(KvmInput::default()));
         shared.emergency.store(96, Ordering::Release);
         shared.capture_lost.store(true, Ordering::Release);

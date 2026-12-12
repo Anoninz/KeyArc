@@ -162,12 +162,9 @@ final class InputRouter {
         let flags = event.flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift])
         if let emergency = switching.emergency, emergency.hid == hid && emergency.flags == flags {
             emergencyKeys[key] = true
-            if mode.lease != nil {
-                // The system may not see modifier downs swallowed by remote capture.
-                // Drop the lease on this thread before passing the trigger to Carbon.
-                returnLocal()
-                revoke()
-            }
+            // The system may not see modifier downs swallowed by remote capture.
+            if mode.lease != nil { returnLocal() }
+            revoke()
             return true
         }
         if targetShortcutsEnabled.load(ordering: .acquiring),
@@ -192,7 +189,8 @@ final class InputRouter {
     private var wheelY = 0.0
     private var revoked = false
     private var media: [(Int, Bool, CGEventFlags)] = []
-    private var send: (KeyArcKvmInput) -> Bool = { _ in false }
+    enum Submission { case accepted, stale, failed }
+    private var send: (KeyArcKvmInput) -> Submission = { _ in .failed }
     private var didRevoke: () -> Void = {}
     private let testing: Bool
     private let testRelease: ((Int) -> Void)?
@@ -247,7 +245,7 @@ final class InputRouter {
         onOwnerAsync { self.returnLocal() }
     }
 
-    func attach(send: @escaping (KeyArcKvmInput) -> Bool, revoked: @escaping () -> Void) {
+    func attach(send: @escaping (KeyArcKvmInput) -> Submission, revoked: @escaping () -> Void) {
         onOwner {
             self.send = send
             self.didRevoke = revoked
@@ -464,13 +462,15 @@ final class InputRouter {
         func enqueue(_ tag: UInt16, _ flags: UInt16, _ a: Int32, _ b: Int32) -> Bool {
             let record = KeyArcKvmInput(generation: lease.generation, epoch: lease.epoch,
                                        tag: tag, flags: flags, a: a, b: b)
-            guard send(record) else {
-                quarantine.include(physical)
-                mode = .local
-                revoke()
-                return false
-            }
-            return true
+            let result = send(record)
+            guard result != .accepted else { return true }
+            quarantine.include(physical)
+            mode = .local
+            invalidateCapture()
+            // During a handoff the old generation can be stale before the
+            // restore action reaches Swift. The core has already revoked it.
+            if result == .failed { revoke() }
+            return false
         }
 
         if let edge {

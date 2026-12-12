@@ -102,13 +102,15 @@ enum KVMTests {
     static func hotkeys() throws {
         let router = InputRouter(testing: true)
         let peer = UUID()
+        let nextPeer = UUID()
+        var stale = false
         var sends: [KeyArcKvmInput] = []
         var intents: [InputRouter.SwitchIntent] = []
         var revocations = 0
-        router.attach(send: { sends.append($0); return true }, revoked: { revocations += 1 })
+        router.attach(send: { if stale { return .stale }; sends.append($0); return .accepted }, revoked: { revocations += 1 })
         let emergency = InputRouter.Hotkey(mods: ["control", "option"], hid: 69)
         let device = InputRouter.Hotkey(mods: ["control", "option"], hid: 30)
-        router.setSwitching(.init(emergency: emergency, shortcuts: [(peer.uuidString, device)])) {
+        router.setSwitching(.init(emergency: emergency, shortcuts: [(nextPeer.uuidString, device)])) {
             intents.append($0)
         }
         let lease = InputRouter.Lease(generation: 8, epoch: 1)
@@ -123,7 +125,7 @@ enum KVMTests {
                   router.route(key(device, true, repeatKey: true), type: .keyDown) == nil &&
                   router.route(key(device, false), type: .keyUp) == nil,
                   "The device shortcut's down, repeat and up are swallowed")
-        try check(intents.map(\.target) == [peer.uuidString] && sends.isEmpty, "One remote switch intent is emitted")
+        try check(intents.map(\.target) == [nextPeer.uuidString] && sends.isEmpty, "Remote A dispatches exactly one intent for B")
         func modifier(_ virtualKey: UInt16, _ flags: CGEventFlags, _ sideBits: UInt64) -> CGEvent {
             let event = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: true)!
             event.type = .flagsChanged
@@ -161,6 +163,13 @@ enum KVMTests {
             try check(router.route(down, type: .keyDown) === down && router.route(up, type: .keyUp) === up &&
                       intents.count == 1, "Unavailable sharing leaves configured target shortcuts alone")
         }
+        let secondLease = InputRouter.Lease(generation: 9, epoch: 2)
+        try check(router.prepare(secondLease) && router.activate(secondLease, peer: peer), "Stale test lease activates")
+        stale = true
+        let staleDown = key(device, true)
+        staleDown.flags = []
+        try check(router.route(staleDown, type: .keyDown) == nil && router.mode == .local && revocations == 1,
+                  "An old generation falls back locally without cancelling the core handoff")
         print("PASS target shortcuts, disabled hotkey passthrough and remote Ctrl+Option emergency return")
     }
 
@@ -281,6 +290,26 @@ enum KVMTests {
         let checks = (response["data"] as? [String: Any])?["checks"] as? [String: Any]
         try check(KVMIPC.exitCode(response) == 3 && checks?["ipcIssue"] as? String == "unsafeSocket",
                   "Doctor explains that the rejected endpoint is unsafe")
+        let imported = scratch.appendingPathComponent("imported")
+        try check(mkdir(imported.path, 0o755) == 0 && chmod(imported.path, 0o755) == 0,
+                  "Simulate a restored KeyArc directory")
+        let importedServer = try KVMIPC.Server(directory: imported) { request, _, reply in
+            reply(request.response(0))
+        }
+        try withExtendedLifetime(importedServer) {
+            try check(KVMIPC.metadata(imported.path).map { $0.st_mode & 0o777 } == 0o700,
+                      "A directory owned by the current UID is restricted to 0700")
+            try check(KVMIPC.exitCode(KVMIPC.invoke(doctor, directory: imported)) == 0,
+                      "CLI connects to the repaired directory")
+        }
+        let directoryLink = scratch.appendingPathComponent("linked-directory")
+        try FileManager.default.createSymbolicLink(at: directoryLink, withDestinationURL: imported)
+        do {
+            _ = try KVMIPC.Server(directory: directoryLink) { _, _, _ in }
+            throw Failure(message: "IPC must not follow a symlink directory")
+        } catch KVMIPC.Failure.startup {}
+        try check(KVMIPC.metadata(directoryLink.path).map { $0.st_mode & S_IFMT } == S_IFLNK,
+                  "Rejected directory symlink is left intact")
         withExtendedLifetime(owner) {}
         print("PASS IPC fallback, genuine duplicate exclusion and stale socket recovery")
     }
