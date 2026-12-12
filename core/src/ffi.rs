@@ -333,6 +333,9 @@ struct Shared {
     switch_generation: AtomicU64,
     capture_generation: AtomicU64,
     platform_generation: AtomicU64,
+    receiving: AtomicU64,
+    observed_receiving: AtomicU64,
+    local_yield: AtomicU64,
 }
 
 impl Shared {
@@ -351,6 +354,9 @@ impl Shared {
             switch_generation: AtomicU64::new(0),
             capture_generation: AtomicU64::new(0),
             platform_generation: AtomicU64::new(0),
+            receiving: AtomicU64::new(0),
+            observed_receiving: AtomicU64::new(0),
+            local_yield: AtomicU64::new(0),
         }
     }
 
@@ -365,6 +371,9 @@ impl Shared {
         while self.results.pop().is_some() {}
         while self.commands.pop().is_some() {}
         while self.capture.pop().is_some() {}
+        self.receiving.store(0, Ordering::Release);
+        self.observed_receiving.store(0, Ordering::Release);
+        self.local_yield.store(0, Ordering::Release);
         self.emergency.store(0, Ordering::Release);
         self.capture_lost.store(false, Ordering::Release);
         self.capture_generation.store(0, Ordering::Release);
@@ -373,6 +382,9 @@ impl Shared {
     }
 
     fn action_is_live(&self, action: &KvmAction) -> bool {
+        if action.tag == 4 && action.generation == self.local_yield.load(Ordering::Acquire) {
+            return false;
+        }
         !matches!(action.tag, 1 | 2 | 4 | 6)
             || self.platform_generation.load(Ordering::Acquire) == action.generation
     }
@@ -506,6 +518,7 @@ impl Handle {
 
 fn run(mut engine: Engine, shared: Arc<Shared>, port: u16) -> bool {
     let mut shutdown_deadline = None;
+    let mut last_yield = 0;
     let clear = loop {
         let now = Instant::now();
         if shared.stopping.load(Ordering::Acquire) && shutdown_deadline.is_none() {
@@ -515,6 +528,11 @@ fn run(mut engine: Engine, shared: Arc<Shared>, port: u16) -> bool {
         let emergency = shared.emergency.swap(0, Ordering::AcqRel);
         if emergency != 0 {
             engine.command(emergency, Command::Return, now);
+        }
+        let yielded = shared.local_yield.load(Ordering::Acquire);
+        if yielded != last_yield {
+            last_yield = yielded;
+            engine.local_yield(yielded, now);
         }
         if shared.capture_lost.swap(false, Ordering::AcqRel) {
             engine.fail_input(now);
@@ -569,6 +587,9 @@ fn run(mut engine: Engine, shared: Arc<Shared>, port: u16) -> bool {
         }
         engine.tick(now);
         shared
+            .receiving
+            .store(engine.receiving_generation(), Ordering::Release);
+        shared
             .capture_generation
             .store(engine.capture_generation(), Ordering::Release);
         shared
@@ -599,6 +620,7 @@ fn run(mut engine: Engine, shared: Arc<Shared>, port: u16) -> bool {
     };
     shared.capture_generation.store(0, Ordering::Release);
     shared.platform_generation.store(0, Ordering::Release);
+    shared.receiving.store(0, Ordering::Release);
     shared.running.store(false, Ordering::Release);
     clear
 }
@@ -974,6 +996,18 @@ pub unsafe extern "C" fn keyarc_core_poll(
     };
     // Safety actions bypass ordinary snapshots and stale injection actions even
     // when the previous poll reported a small response buffer.
+    let receiving = shared.receiving.load(Ordering::Acquire);
+    if shared.observed_receiving.swap(receiving, Ordering::AcqRel) != receiving {
+        unsafe {
+            record.write(KvmAction {
+                tag: 7,
+                generation: receiving,
+                ..Default::default()
+            });
+            required.write(0);
+        }
+        return OK;
+    }
     let urgent = shared.urgent_actions.pop();
     if cached
         .as_ref()
@@ -1046,6 +1080,13 @@ pub unsafe extern "C" fn keyarc_core_platform_result(
                     || result.action_id != 0
                     || result.epoch != 0
             }
+            2 => {
+                result.generation == 0
+                    || result.action_id != 0
+                    || result.epoch != 0
+                    || result.flags != 0
+                    || result.screen_gen != 0
+            }
             _ => true,
         }
     {
@@ -1054,6 +1095,15 @@ pub unsafe extern "C" fn keyarc_core_platform_result(
     let shared = &handle.shared;
     if !shared.running.load(Ordering::Acquire) {
         return STOPPED;
+    }
+    if result.tag == 2 {
+        if shared.receiving.load(Ordering::Acquire) != result.generation {
+            return STALE;
+        }
+        shared
+            .local_yield
+            .fetch_max(result.generation, Ordering::Release);
+        return OK;
     }
     if shared.results.push(result).is_ok() {
         OK
@@ -1133,6 +1183,50 @@ mod tests {
         shared.stopping.store(true, Ordering::Release);
         assert!(runner.join().unwrap());
         assert_eq!(result.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn receiver_observation_and_local_yield_bypass_full_mailboxes() {
+        let mut handle =
+            Box::new(Handle::new(CreateOptions::Standalone(Config::default())).unwrap());
+        let shared = Arc::clone(&handle.shared);
+        shared.running.store(true, Ordering::Release);
+        shared.receiving.store(17, Ordering::Release);
+        shared.platform_generation.store(17, Ordering::Release);
+        while shared.results.push(KvmPlatformResult::default()).is_ok() {}
+        let mut action = KvmAction::default();
+        let mut size = 0;
+        unsafe {
+            assert_eq!(
+                keyarc_core_poll(&mut *handle, &mut action, ptr::null_mut(), 0, &mut size),
+                OK
+            );
+            assert_eq!((action.tag, action.generation), (7, 17));
+            assert_eq!(
+                keyarc_core_poll(&mut *handle, &mut action, ptr::null_mut(), 0, &mut size),
+                EMPTY
+            );
+            let mut signal = KvmPlatformResult {
+                tag: 2,
+                generation: 16,
+                ..Default::default()
+            };
+            assert_eq!(keyarc_core_platform_result(&mut *handle, &signal), STALE);
+            signal.generation = 17;
+            assert_eq!(keyarc_core_platform_result(&mut *handle, &signal), OK);
+            assert_eq!(shared.local_yield.load(Ordering::Acquire), 17);
+            assert!(!shared.action_is_live(&KvmAction {
+                tag: 4,
+                generation: 17,
+                ..Default::default()
+            }));
+            shared.receiving.store(0, Ordering::Release);
+            assert_eq!(
+                keyarc_core_poll(&mut *handle, &mut action, ptr::null_mut(), 0, &mut size),
+                OK
+            );
+            assert_eq!((action.tag, action.generation), (7, 0));
+        }
     }
 
     #[test]

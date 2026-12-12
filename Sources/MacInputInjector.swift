@@ -107,6 +107,10 @@ final class MacInputInjector {
         }
     }
 
+    func releaseIfCurrent(_ generation: UInt64) {
+        if lease?.generation == generation { _ = releaseAll() }
+    }
+
     @discardableResult
     func releaseAll() -> Bool {
         for button in Array(buttons) { _ = self.button(button, down: false) }

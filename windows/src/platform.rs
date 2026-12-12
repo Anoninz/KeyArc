@@ -544,6 +544,7 @@ fn injector_thread(
         .edge
         .clone();
     let mut injector = Injector::new(backend, SessionJournal::open(&logon)?)?;
+    let mut receiver_generation = 0;
     let mut screen = None;
     let mut recovering = true;
     let mut generation = 0u32;
@@ -606,9 +607,25 @@ fn injector_thread(
                 last_report = Some(state);
             }
         }
+        if crate::capture::yielded(receiver_generation) {
+            receiver_generation = 0;
+            if !injector.clear_all() {
+                recovering = true;
+                last_report = None;
+            }
+        }
         match jobs.recv_timeout(TICK) {
             Ok((ticket, action)) => {
-                let (ok, edge) = if DISPLAY_EPOCH.load(Ordering::Acquire) != display_epoch
+                if matches!(action, PlatformAction::PrepareReceiver { .. }) {
+                    receiver_generation = ticket.generation;
+                }
+                let (ok, edge) = if matches!(action, PlatformAction::Inject(_))
+                    && crate::capture::yielded(ticket.generation)
+                {
+                    // Do not apply queued downs after a physical takeover. Release
+                    // actions still flow through the normal journal and ack path.
+                    (true, None)
+                } else if DISPLAY_EPOCH.load(Ordering::Acquire) != display_epoch
                     || (recovering && !matches!(action, PlatformAction::Release(_)))
                 {
                     (false, None)
@@ -658,6 +675,12 @@ unsafe extern "system" fn window_proc(
         return 0;
     }
     match message {
+        WM_INPUT => {
+            if let Some(raw) = crate::capture::read_raw(lparam) {
+                crate::capture::observe_raw(&raw);
+            }
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
         tray::MESSAGE => {
             if lparam as u32 == WM_RBUTTONUP {
                 TRAY_COMMAND.store(SHOW_TRAY_MENU, Ordering::Release);
@@ -2040,6 +2063,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
     let mut serial = 0u64;
     let mut pending = BTreeMap::<u64, Job>::new();
     let mut capture = ControllerRuntime::default();
+    let mut observer = crate::capture::ReceiverObserver::default();
     let mut receive_ready = false;
     let mut screen_generation = 0;
     let mut last_readiness = (false, false, 0);
@@ -2051,6 +2075,12 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
         if shutdown.is_none() && !window.pump() {
             engine.shut_down(now);
             shutdown = Some(now + Duration::from_millis(750));
+        }
+        let receiving = engine.receiving_generation();
+        if crate::capture::yielded(receiving) && engine.local_yield(receiving, now) {
+            capture.pressure.reset();
+            capture.cooldown = None;
+            let _ = observer.sync(window.handle, 0, false);
         }
         let current_receive = ReceiveSettings::from_config(engine.configuration());
         if current_receive != receive_settings {
@@ -2096,6 +2126,10 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
             ui.recording_until = None;
         }
         let running = shutdown.is_none() && ui.recording_until.is_none();
+        // Remove receiver-only registrations before a role change starts capture.
+        if engine.receiving_generation() == 0 {
+            let _ = observer.sync(window.handle, 0, false);
+        }
         let capture_ready = capture.pump(&mut engine, window.handle, now, running);
         let escape_ready = EMERGENCY_REGISTERED.load(Ordering::Acquire);
         let current = INTERACTIVE.load(Ordering::Acquire);
@@ -2213,6 +2247,17 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
             }
         }
         engine.tick(now);
+        let receiving = engine.receiving_generation();
+        let has_worker = capture.worker.is_some();
+        if receiving != 0
+            && ((has_worker && !capture.worker.as_ref().is_some_and(Capture::ready))
+                || !observer.sync(window.handle, receiving, has_worker))
+        {
+            engine.local_yield(receiving, now);
+        }
+        if engine.receiving_generation() == 0 {
+            let _ = observer.sync(window.handle, 0, false);
+        }
         let capture_active = capture.activate(&mut engine, now);
         while let Some(event) = engine.pop_event() {
             match event {

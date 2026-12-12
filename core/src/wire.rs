@@ -20,6 +20,7 @@ pub const NON_DIALER_EPOCH: u64 = 1 << 8;
 pub const EDGE_REPORT: u64 = 1 << 9;
 pub const SCREEN_INFO: u64 = 1 << 10;
 pub const SCREEN_NAME: u64 = 1 << 11;
+pub const RECEIVER_LEAVE: u64 = 1 << 12;
 pub const CLIPBOARD_RESERVED: u64 = 1 << 32;
 pub const REQUIRED: u64 = PHYSICAL_KEYS | RELATIVE_POINTER | LEASE_V1;
 
@@ -54,7 +55,12 @@ impl Hello {
             minor: self.minor.min(peer.minor),
             shared: self.caps
                 & peer.caps
-                & (REQUIRED | NON_DIALER_EPOCH | EDGE_REPORT | SCREEN_INFO | SCREEN_NAME),
+                & (REQUIRED
+                    | NON_DIALER_EPOCH
+                    | EDGE_REPORT
+                    | SCREEN_INFO
+                    | SCREEN_NAME
+                    | RECEIVER_LEAVE),
             max_frame,
         })
     }

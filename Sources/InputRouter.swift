@@ -113,6 +113,58 @@ final class InputRouter {
         let displayGeneration: UInt32
     }
 
+    // Integral CG mouse deltas contribute at least one point each. At most
+    // 23 nonzero samples can remain below threshold, even on high-rate mice.
+    private struct LocalMotion {
+        var samples = [(time: UInt64, length: Double)](repeating: (0, 0), count: 24)
+        var head = 0
+        var count = 0
+        var total = 0.0
+
+        mutating func add(_ event: CGEvent) -> Bool {
+            let now = event.timestamp
+            let length = hypot(Double(event.getIntegerValueField(.mouseEventDeltaX)),
+                               Double(event.getIntegerValueField(.mouseEventDeltaY)))
+            guard length > 0 else { return false }
+            while count > 0 && now &- samples[head].time > 400_000_000 {
+                total -= samples[head].length
+                head = (head + 1) % samples.count
+                count -= 1
+            }
+            if count == 0 { total = 0 }
+            samples[(head + count) % samples.count] = (now, length)
+            count += 1
+            total += length
+            return total >= 24 || count == samples.count
+        }
+    }
+
+    private var receiving: UInt64 = 0
+    private var motion = LocalMotion()
+    private var pendingYield: UInt64?
+    private var yieldSent = false
+    private var didYield: (UInt64) -> Void = { _ in }
+
+    func observeReceiver(_ generation: UInt64, onYield: @escaping (UInt64) -> Void) {
+        onOwnerAsync {
+            self.receiving = generation
+            self.motion = LocalMotion()
+            if generation != 0 { self.pressure = KVMEdgePressure() }
+            self.didYield = onYield
+            self.pendingYield = nil
+            self.yieldSent = false
+            self.cancelCue()
+        }
+    }
+
+    private func observePhysical(_ event: CGEvent, type: CGEventType, edge: Edge?) {
+        guard !yieldSent && pendingYield == nil else { return }
+        let movement = type == .mouseMoved || draggedButton(event, type: type) != nil
+        guard edge?.state == 1 || (movement && motion.add(event)) else { return }
+        pendingYield = receiving
+        if testing { flushYield() } else { tap.signalWork() }
+    }
+
     private let captureAllowed = Atomic(false)
     private let targetShortcutsEnabled = Atomic(false)
     private var switching = Switching()
@@ -208,7 +260,7 @@ final class InputRouter {
             revoke()
             return true
         }
-        if targetShortcutsEnabled.load(ordering: .acquiring),
+        if receiving == 0, targetShortcutsEnabled.load(ordering: .acquiring),
            let (target, _) = switching.shortcuts.first(where: { $0.1.hid == hid && $0.1.flags == flags }) {
             switchKeys[key] = true
             requestSwitch(target)
@@ -396,6 +448,7 @@ final class InputRouter {
         let edge = physicalEdge(event, type: type)
         if mode.lease != nil && !captureAllowed.load(ordering: .acquiring) { returnLocal() }
         if let edge, edge.state != 2 { physical[edge.index] = edge.state == 1 }
+        if receiving != 0 && mode == .local { observePhysical(event, type: type, edge: edge) }
         if let pass = reservedRoute(event, type: type, edge: edge) {
             if let edge, edge.state == 0 { quarantine[edge.index] = false }
             return pass ? event : nil
@@ -424,7 +477,7 @@ final class InputRouter {
         case .local: break
         }
 
-        if !settings.recordingShortcut && (switching.edgePeer != nil || !switching.routes.isEmpty) &&
+        if receiving == 0 && !settings.recordingShortcut && (switching.edgePeer != nil || !switching.routes.isEmpty) &&
             (type == .mouseMoved || draggedButton(event, type: type) != nil) {
             let delta = CGPoint(x: event.getDoubleValueField(.mouseEventDeltaX),
                                 y: event.getDoubleValueField(.mouseEventDeltaY))
@@ -637,7 +690,18 @@ final class InputRouter {
         delivered = Presses()
     }
 
+    private func flushYield() {
+        if let generation = pendingYield {
+            pendingYield = nil
+            if generation == receiving {
+                yieldSent = true
+                didYield(generation)
+            }
+        }
+    }
+
     private func flush() {
+        flushYield()
         if cueCancelled.exchange(false, ordering: .acquiringAndReleasing) { cancelCue() }
         if cuePoint != nil {
             if pressure.activeSeam == nil { cancelCue() } else { flushCue() }

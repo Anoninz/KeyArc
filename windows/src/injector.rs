@@ -144,8 +144,7 @@ impl<B: Backend, J: Journal> Injector<B, J> {
             .flatten()
     }
 
-    /// The portable receiver performs this only at startup, after an input
-    /// failure, or when its interactive desktop becomes unavailable.
+    /// Balance injected presses on takeover, startup and desktop recovery.
     pub fn clear_all(&mut self) -> bool {
         self.return_edges.clear();
         if self.debt.is_empty() {

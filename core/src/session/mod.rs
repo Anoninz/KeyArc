@@ -499,7 +499,8 @@ impl Engine {
             extensions: wire::NON_DIALER_EPOCH
                 | wire::SCREEN_INFO
                 | wire::SCREEN_NAME
-                | wire::EDGE_REPORT,
+                | wire::EDGE_REPORT
+                | wire::RECEIVER_LEAVE,
             next_id: (u64::from_le_bytes(random_bytes()?) & (u64::MAX >> 4)) + 1,
             events: VecDeque::new(),
             safety_events: VecDeque::new(),

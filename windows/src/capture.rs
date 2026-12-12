@@ -6,7 +6,9 @@ use keyarc_core::{
     wire::{HID_KEYBOARD, Input, KeyAction},
 };
 use keyarc_windows::{
-    capture_model::{CaptureRoute, Monitor, accepts_event, physical_key},
+    capture_model::{
+        CaptureRoute, LocalMotion, Monitor, accepts_event, physical_key, physical_raw,
+    },
     injector::Rect,
 };
 use std::{
@@ -320,10 +322,11 @@ impl Hooks {
                 self.shortcuts[index] = true;
                 return true;
             }
-            if let Some(i) = self
-                .targets
-                .iter()
-                .position(|&binding| binding == (usage, modifiers))
+            if RECEIVING.load(Ordering::Acquire) == 0
+                && let Some(i) = self
+                    .targets
+                    .iter()
+                    .position(|&binding| binding == (usage, modifiers))
             {
                 self.shared.push(Record::Switch(i));
                 self.shortcuts[index] = true;
@@ -451,44 +454,209 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
 
+// Raw Input allows one window per device class per process. In Both mode
+// the capture thread keeps the mouse registration and observes it in place.
+static RECEIVING: AtomicU64 = AtomicU64::new(0);
+static YIELD_REQUEST: AtomicU64 = AtomicU64::new(0);
+thread_local! { static MOTION: RefCell<LocalMotion> = RefCell::new(LocalMotion::default()); }
+
+pub fn yielded(generation: u64) -> bool {
+    generation != 0 && generation == YIELD_REQUEST.load(Ordering::Acquire)
+}
+
+#[derive(Default)]
+pub struct ReceiverObserver {
+    registered: u32,
+}
+
+impl ReceiverObserver {
+    fn register(window: HWND, count: u32) -> bool {
+        let devices = [6, 2].map(|usage| RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: usage,
+            hwndTarget: window,
+            dwFlags: if window.is_null() {
+                RIDEV_REMOVE
+            } else {
+                RIDEV_INPUTSINK
+            },
+        });
+        unsafe {
+            RegisterRawInputDevices(devices.as_ptr(), count, size_of::<RAWINPUTDEVICE>() as u32)
+                != 0
+        }
+    }
+
+    pub fn sync(&mut self, window: HWND, generation: u64, has_worker: bool) -> bool {
+        let count = if generation == 0 {
+            0
+        } else if has_worker {
+            1
+        } else {
+            2
+        };
+        if self.registered != count {
+            if self.registered != 0 {
+                RECEIVING.store(0, Ordering::Release);
+                if !Self::register(ptr::null_mut(), self.registered) {
+                    return false;
+                }
+                self.registered = 0;
+            }
+            if count != 0 && !Self::register(window, count) {
+                return false;
+            }
+            self.registered = count;
+        }
+        RECEIVING.store(generation, Ordering::Release);
+        true
+    }
+}
+
+impl Drop for ReceiverObserver {
+    fn drop(&mut self) {
+        let _ = self.sync(ptr::null_mut(), 0, false);
+    }
+}
+
+pub fn read_raw(lparam: LPARAM) -> Option<RAWINPUT> {
+    let mut raw = RAWINPUT::default();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    let read = unsafe {
+        GetRawInputData(
+            lparam as HRAWINPUT,
+            RID_INPUT,
+            (&mut raw as *mut RAWINPUT).cast(),
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    (read != u32::MAX
+        && read == raw.header.dwSize
+        && read as usize
+            >= size_of::<RAWINPUTHEADER>()
+                + match raw.header.dwType {
+                    RIM_TYPEMOUSE => size_of::<RAWMOUSE>(),
+                    RIM_TYPEKEYBOARD => size_of::<RAWKEYBOARD>(),
+                    _ => return None,
+                }
+        && !raw.header.hDevice.is_null())
+    .then_some(raw)
+}
+
+pub fn observe_raw(raw: &RAWINPUT) -> bool {
+    let generation = RECEIVING.load(Ordering::Acquire);
+    if generation == 0 {
+        return false;
+    }
+    let device = raw.header.hDevice as usize;
+    let physical = match raw.header.dwType {
+        RIM_TYPEKEYBOARD => {
+            let key = unsafe { raw.data.keyboard };
+            physical_raw(device, key.ExtraInformation)
+                && key.VKey != 255
+                && u32::from(key.Flags) & RI_KEY_BREAK == 0
+        }
+        RIM_TYPEMOUSE => {
+            let mouse = unsafe { raw.data.mouse };
+            if !physical_raw(device, mouse.ulExtraInformation) {
+                return true;
+            }
+            let buttons = u32::from(unsafe { mouse.Anonymous.Anonymous.usButtonFlags });
+            let down = RI_MOUSE_BUTTON_1_DOWN
+                | RI_MOUSE_BUTTON_2_DOWN
+                | RI_MOUSE_BUTTON_3_DOWN
+                | RI_MOUSE_BUTTON_4_DOWN
+                | RI_MOUSE_BUTTON_5_DOWN;
+            buttons & down != 0 || local_motion(generation, device, mouse)
+        }
+        _ => false,
+    };
+    if physical {
+        YIELD_REQUEST.fetch_max(generation, Ordering::Release);
+    }
+    true
+}
+
+fn local_motion(generation: u64, device: usize, mouse: RAWMOUSE) -> bool {
+    let mut point = POINT::default();
+    let mut dpi = 96;
+    let mut dpi_y = 96;
+    unsafe {
+        if GetCursorPos(&mut point) != 0 {
+            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY);
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) < 0 {
+                dpi = 96;
+            }
+        }
+    }
+    let absolute = mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0;
+    let coords = if absolute {
+        let virtual_screen = mouse.usFlags & MOUSE_VIRTUAL_DESKTOP != 0;
+        let scale = |value: i32, index| {
+            ((i64::from(value.clamp(0, 65535)) * i64::from(unsafe { GetSystemMetrics(index) }))
+                / 65535) as i32
+        };
+        (
+            scale(
+                mouse.lLastX,
+                if virtual_screen {
+                    SM_CXVIRTUALSCREEN
+                } else {
+                    SM_CXSCREEN
+                },
+            ),
+            scale(
+                mouse.lLastY,
+                if virtual_screen {
+                    SM_CYVIRTUALSCREEN
+                } else {
+                    SM_CYSCREEN
+                },
+            ),
+        )
+    } else {
+        (mouse.lLastX, mouse.lLastY)
+    };
+    let ms = unsafe { GetMessageTime() } as u32;
+    MOTION.with_borrow_mut(|motion| {
+        motion.moved(
+            generation,
+            u64::from(ms),
+            dpi,
+            absolute.then_some(device),
+            coords,
+        )
+    })
+}
+
 unsafe extern "system" fn input_window(
     window: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_INPUT {
-        let mut raw = RAWINPUT::default();
-        let mut size = size_of::<RAWINPUT>() as u32;
-        if unsafe {
-            GetRawInputData(
-                lparam as HRAWINPUT,
-                RID_INPUT,
-                (&mut raw as *mut RAWINPUT).cast(),
-                &mut size,
-                size_of::<RAWINPUTHEADER>() as u32,
-            )
-        } == size
-            && raw.header.dwType == RIM_TYPEMOUSE
-            && !raw.header.hDevice.is_null()
+    if msg == WM_INPUT
+        && let Some(raw) = read_raw(lparam)
+        && !observe_raw(&raw)
+        && raw.header.dwType == RIM_TYPEMOUSE
+    {
+        let data = unsafe { raw.data.mouse };
+        if data.usFlags & MOUSE_MOVE_ABSOLUTE == 0
+            && data.ulExtraInformation as usize != keyarc_windows::capture_model::EXTRA_INFO
+            && (data.lLastX != 0 || data.lLastY != 0)
         {
-            let data = unsafe { raw.data.mouse };
-            if data.usFlags & MOUSE_MOVE_ABSOLUTE == 0
-                && data.ulExtraInformation as usize != keyarc_windows::capture_model::EXTRA_INFO
-                && (data.lLastX != 0 || data.lLastY != 0)
-            {
-                HOOKS.with_borrow_mut(|state| {
-                    if let Some(hooks) = state.as_mut() {
-                        let generation = hooks.update_mode();
-                        let (dx, dy) = (data.lLastX, data.lLastY);
-                        hooks.shared.push(if generation == 0 {
-                            Record::Motion(dx, dy)
-                        } else {
-                            Record::Input(generation, Input::Move { dx, dy })
-                        });
-                    }
-                });
-            }
+            HOOKS.with_borrow_mut(|state| {
+                if let Some(hooks) = state.as_mut() {
+                    let generation = hooks.update_mode();
+                    let (dx, dy) = (data.lLastX, data.lLastY);
+                    hooks.shared.push(if generation == 0 {
+                        Record::Motion(dx, dy)
+                    } else {
+                        Record::Input(generation, Input::Move { dx, dy })
+                    });
+                }
+            });
         }
     }
     unsafe { DefWindowProcW(window, msg, wparam, lparam) }

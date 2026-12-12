@@ -51,6 +51,75 @@ pub fn accepts_event(flags: u32, injected_mask: u32, extra: usize) -> bool {
     flags & injected_mask == 0 && extra != EXTRA_INFO
 }
 
+pub fn physical_raw(device: usize, extra: u32) -> bool {
+    device != 0 && extra as usize != EXTRA_INFO
+}
+
+#[derive(Default)]
+pub struct LocalMotion {
+    generation: u64,
+    samples: std::collections::VecDeque<(u64, f64)>,
+    total: f64,
+    absolute: Option<(usize, i32, i32)>,
+}
+
+impl LocalMotion {
+    pub fn moved(
+        &mut self,
+        generation: u64,
+        ms: u64,
+        dpi: u32,
+        absolute_device: Option<usize>,
+        point: (i32, i32),
+    ) -> bool {
+        if self.generation != generation {
+            self.samples.clear();
+            self.total = 0.0;
+            self.absolute = None;
+            self.generation = generation;
+        }
+        if generation == 0 {
+            return false;
+        }
+        let (x, y) = point;
+        let (dx, dy) = if let Some(device) = absolute_device {
+            let Some((_, old_x, old_y)) = self
+                .absolute
+                .replace((device, x, y))
+                .filter(|(d, _, _)| *d == device)
+            else {
+                return false;
+            };
+            (x.saturating_sub(old_x), y.saturating_sub(old_y))
+        } else {
+            point
+        };
+        let distance = f64::from(dx).hypot(f64::from(dy)) * 96.0 / f64::from(dpi.max(1));
+        if distance == 0.0 {
+            return false;
+        }
+        while self
+            .samples
+            .front()
+            .is_some_and(|(time, _)| ms.wrapping_sub(*time) > 400)
+        {
+            if let Some((_, value)) = self.samples.pop_front() {
+                self.total -= value;
+            }
+        }
+        if self.samples.is_empty() {
+            self.total = 0.0;
+        }
+        self.total += distance;
+        if let Some((_, value)) = self.samples.back_mut().filter(|(time, _)| *time == ms) {
+            *value += distance;
+        } else {
+            self.samples.push_back((ms, distance));
+        }
+        self.total >= 24.0 - 1e-9
+    }
+}
+
 pub fn physical_key(scan: u32, extended: bool) -> Option<u16> {
     windows_to_hid(ScanCode {
         make: u8::try_from(scan).ok()?,
@@ -568,6 +637,23 @@ mod tests {
         route.prepare();
         assert!(route.activate(4));
         assert_eq!(route.generation(), 4);
+    }
+
+    #[test]
+    fn receiver_motion_uses_dips_rolling_time_and_lease_identity() {
+        assert!(!physical_raw(0, 0));
+        assert!(!physical_raw(1, EXTRA_INFO as u32));
+        assert!(physical_raw(1, 0));
+        let mut m = LocalMotion::default();
+        assert!(!m.moved(0, 0, 96, None, (100, 0)));
+        assert!(!m.moved(1, 0, 192, None, (10, 0)));
+        assert!(!m.moved(1, 250, 192, None, (20, 0)));
+        assert!(!m.moved(1, 401, 192, None, (-18, 0)));
+        assert!(m.moved(1, 450, 192, None, (6, 8)));
+        assert!(!m.moved(2, 451, 96, None, (23, 0)));
+        assert!(!m.moved(2, 852, 96, None, (1, 0)));
+        assert!(!m.moved(3, 853, 96, Some(2), (900, 800)));
+        assert!(m.moved(3, 854, 96, Some(2), (900, 824)));
     }
 
     #[test]

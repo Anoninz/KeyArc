@@ -13,6 +13,7 @@ enum KVMTests {
         try arrangedTopology()
         try cursor()
         try hotkeys()
+        try localYield()
         try permissions()
         try identity(URL(fileURLWithPath: CommandLine.arguments[1]))
         try ipcStartup(URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -238,6 +239,75 @@ enum KVMTests {
         try check(cursor.restore(point: .zero, fallbackDisplay: 1) && !cursor.warpFailed && fake.calls == calls,
                   "A later return while already local succeeds without warping again")
         print("PASS cursor ownership and recovery ordering using a mock backend")
+    }
+
+    static func localYield() throws {
+        let router = InputRouter(testing: true)
+        var yields: [UInt64] = []
+        func receive(_ generation: UInt64) {
+            router.observeReceiver(generation) { yields.append($0) }
+        }
+        func move(_ ms: UInt64, _ dx: Int64, _ dy: Int64 = 0, tag: Int64 = 0) throws {
+            let event = CGEvent(source: nil)!
+            event.type = .mouseMoved
+            event.timestamp = ms * 1_000_000
+            event.setIntegerValueField(.mouseEventDeltaX, value: dx)
+            event.setIntegerValueField(.mouseEventDeltaY, value: dy)
+            event.setIntegerValueField(.eventSourceUserData, value: tag)
+            try check(router.route(event, type: .mouseMoved) === event, "Local movement must pass")
+        }
+        try move(0, 100)
+        receive(1)
+        try move(1, 100, tag: SyntheticEvent.kvmTag)
+        try move(2, 100, tag: SyntheticEvent.tag)
+        try move(3, 5)
+        try move(250, 10)
+        try move(404, -9)
+        try check(yields.isEmpty, "Synthetic input and expired samples must not count")
+        try move(405, 3, 4)
+        try move(410, 80)
+        try check(yields == [1], "24 pt cumulative travel yields once")
+        receive(2)
+        let click = CGEvent(source: nil)!
+        click.type = .leftMouseDown
+        SyntheticEvent.mark(click)
+        _ = router.route(click, type: .leftMouseDown)
+        try check(yields == [1], "Synthetic click must not yield")
+        let physical = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
+        let delivered = router.route(physical, type: .leftMouseDown)
+        try check(delivered === physical && yields == [1, 2], "Physical click yields and passes: \(yields)")
+
+        receive(3)
+        let key = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
+        let keyResult = router.route(key, type: .keyDown)
+        try check(keyResult === key && yields == [1, 2, 3], "Physical key yields and passes: \(yields)")
+        receive(4)
+        try move(500, 23)
+        try move(901, 1)
+        receive(5)
+        try move(902, 23)
+        receive(0)
+        try move(903, 100)
+        try check(yields.count == 3, "Idle, lease changes and Local reset motion history")
+        var switches = 0
+        let display = KVMTopology.Display(id: 1, rect: CGRect(x: 0, y: 0, width: 800, height: 600))
+        var edge = KVMEdgePressure.Settings()
+        edge.resistance = false
+        router.setSwitching(.init(edge: edge, topology: KVMTopology(displays: [display], side: .right, corners: 24),
+                                  edgePeer: "A")) { _ in switches += 1 }
+        _ = router.route(CGEvent(source: nil)!, type: .leftMouseUp)
+        receive(6)
+        let outward = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                              mouseCursorPosition: CGPoint(x: 799, y: 300), mouseButton: .left)!
+        outward.setIntegerValueField(.mouseEventDeltaX, value: 24)
+        outward.timestamp = 1000_000_000
+        _ = router.route(outward, type: .mouseMoved)
+        try check(yields.last == 6 && switches == 0, "Physical motion yields before switching")
+        receive(0)
+        outward.timestamp += 1_000_000
+        _ = router.route(outward, type: .mouseMoved)
+        try check(switches == 1, "Receiver can immediately push back across the edge")
+        print("PASS receiver physical-input yield, sliding distance window and injected bypass")
     }
 
     static func hotkeys() throws {

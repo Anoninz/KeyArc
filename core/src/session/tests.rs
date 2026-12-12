@@ -599,6 +599,85 @@ fn check_lease(controller: &mut TestMachine, receiver: &mut TestMachine, request
 }
 
 #[test]
+fn local_yield_releases_and_immediately_reverses_the_same_session() {
+    for legacy in [false, true] {
+        let mut a = TestMachine::new(Role::Both);
+        let mut b = TestMachine::new(Role::Both);
+        if legacy {
+            a.engine.extensions &= !wire::RECEIVER_LEAVE;
+        }
+        pair_roles(&mut a, &mut b);
+        pump_until(&mut a, &mut b, |a, b| {
+            a.engine.snapshot().peer_ready && b.engine.snapshot().peer_ready
+        });
+        let original = a
+            .engine
+            .links
+            .iter()
+            .find(|l| l.ready_since.is_some())
+            .unwrap()
+            .id;
+        test_switch(&mut a, b.id, 3);
+        pump_until(&mut a, &mut b, |a, b| {
+            a.complete(3) == Some(Outcome::Ok) && b.engine.receiving_generation() != 0
+        });
+        let generation = b.engine.receiving_generation();
+        assert!(!b.engine.local_yield(generation + 1, Instant::now()));
+        let key = Input::Key {
+            page: wire::HID_KEYBOARD,
+            usage: 0xe0,
+            action: wire::KeyAction::Down,
+        };
+        for input in [
+            key,
+            Input::Button {
+                button: 1,
+                down: true,
+            },
+        ] {
+            a.engine
+                .accept_input(a.engine.input_generation(), 1, input, Instant::now());
+            pump_until(&mut a, &mut b, |_, b| b.injected.last() == Some(&input));
+        }
+        assert!(b.engine.local_yield(generation, Instant::now()));
+        assert_eq!(b.engine.input_mode(), InputMode::Local);
+        assert!(!b.engine.local_yield(generation, Instant::now()));
+        pump_until(&mut a, &mut b, |a, b| {
+            a.engine.input_mode() == InputMode::Local
+                && !a.engine.release_pending()
+                && !b.engine.release_pending()
+                && a.engine.snapshot().peer_ready
+                && b.engine.snapshot().peer_ready
+        });
+        assert!(a.events.iter().any(|e| matches!(
+            e,
+            Event::Platform {
+                action: PlatformAction::RestoreCapture { position: None },
+                ..
+            }
+        )));
+        assert_eq!(b.released.len(), 2);
+        assert!(b.released.contains(&Input::Button {
+            button: 1,
+            down: false
+        }));
+        assert!(b.released.contains(&Input::Key {
+            page: wire::HID_KEYBOARD,
+            usage: 0xe0,
+            action: wire::KeyAction::Up
+        }));
+        assert!(
+            a.engine
+                .links
+                .iter()
+                .any(|l| l.id == original && l.ready_since.is_some())
+        );
+        test_switch(&mut b, a.id, 4);
+        check_lease(&mut b, &mut a, 4, 2);
+    }
+}
+
+#[test]
 fn receiver_only_emergency_return_revokes_lease_and_releases_injected_keys() {
     let (mut controller, mut receiver) = pair_and_ready();
     test_switch(&mut controller, receiver.id, 3);

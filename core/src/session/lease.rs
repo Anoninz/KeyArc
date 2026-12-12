@@ -658,6 +658,16 @@ impl Engine {
             .is_some_and(|lease| lease.conn == connection.id && lease.epoch == epoch);
         if !active {
             return match message {
+                Message::Leave(_)
+                    if connection.supports(wire::RECEIVER_LEAVE)
+                        && self.capture_allowed(connection)
+                        && (!self.receive_allowed(connection)
+                            || connection
+                                .awaiting_release
+                                .is_some_and(|(wanted, _)| wanted == epoch)) =>
+                {
+                    Ok(())
+                }
                 Message::Leave(_) | Message::ReleaseAll(_) if self.receive_allowed(connection) => {
                     if !self
                         .debt
@@ -679,6 +689,11 @@ impl Engine {
         }
         let controller = self.lease.as_ref().is_some_and(Lease::controller);
         match message {
+            Message::Leave(_) if controller && connection.supports(wire::RECEIVER_LEAVE) => {
+                self.end_lease(Reason::User, now, false);
+                connection.awaiting_release = Some((epoch, now + LEASE_TIMEOUT));
+                Ok(())
+            }
             Message::Leave(_) | Message::ReleaseAll(_) if !controller => {
                 self.end_lease(Reason::User, now, false);
                 // Keep the connection and emit RELEASED from the debt state,
@@ -1368,6 +1383,36 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Nonzero only for an activated receiver. Generations are unique within this engine.
+    pub fn receiving_generation(&self) -> u64 {
+        self.lease
+            .as_ref()
+            .filter(|l| l.phase == Phase::Receiving)
+            .map_or(0, |l| l.generation)
+    }
+
+    pub fn local_yield(&mut self, generation: u64, now: Instant) -> bool {
+        let Some(lease) = self
+            .lease
+            .as_ref()
+            .filter(|l| l.phase == Phase::Receiving && l.generation == generation)
+        else {
+            return false;
+        };
+        let (conn, epoch) = (lease.conn, lease.epoch);
+        if self
+            .links
+            .iter()
+            .any(|l| l.id == conn && l.supports(wire::RECEIVER_LEAVE))
+        {
+            self.send_or_close(conn, epoch, Message::Leave(Reason::User as u8));
+        }
+        // READY(false) also makes legacy controllers release. RELEASED follows
+        // only after the platform acknowledges every outstanding up.
+        self.end_lease(Reason::User, now, true);
+        true
     }
 
     pub fn edge_return_for(

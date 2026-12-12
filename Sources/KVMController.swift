@@ -491,6 +491,7 @@ final class KVMController {
         invalidate()
         let core = queue.sync {
             stopping = true
+            router.observeReceiver(0) { _ in }
             router.returnLocal()
             for _ in 0..<3 where cursor.owner != .local { _ = restore(position: nil) }
             return handle
@@ -705,6 +706,15 @@ final class KVMController {
         }
     }
 
+    private func localYield(_ generation: UInt64) {
+        guard let handle, !stopping else { return }
+        var signal = KeyArcKvmPlatformResult(generation: generation, action_id: 0, epoch: 0,
+                                             screen_gen: 0, flags: 0, tag: 2, reserved: 0)
+        guard keyarc_core_platform_result(handle, &signal) == 0 else { return }
+        if canRelease { injector.releaseIfCurrent(generation) }
+        nextStatus = 0
+    }
+
     private func receiveAction(_ action: KeyArcKvmAction, at now: UInt64) {
         let ticket = InputRouter.Lease(generation: action.generation, epoch: action.epoch)
         if action.tag == 1 {
@@ -907,6 +917,10 @@ final class KVMController {
             case 2:
                 let peer = try? JSONDecoder().decode(UUID.self, from: Data(pollBuffer.prefix(required)))
                 acquire(action, adjacent: peer?.uuidString.lowercased())
+            case 7:
+                router.observeReceiver(action.generation) { [weak self] generation in
+                    self?.queue.async { [weak self] in self?.localYield(generation) }
+                }
             case 6:
                 if let bands = try? JSONDecoder().decode([KVMTopology.Band].self, from: Data(pollBuffer.prefix(required))) {
                     injector.setEdges(bands, for: .init(generation: action.generation, epoch: action.epoch))
