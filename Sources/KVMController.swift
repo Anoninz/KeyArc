@@ -96,7 +96,7 @@ final class KVMController {
     private var identityError: String?
     private var localReturnAt: UInt64 = 0
     private var panel: (id: UUID, window: NSWindow)?
-    private var nativeFallback: Bool?
+    private var capturePolicy = CapturePolicy.default
     private var usingCaptureWindow = false
     private var pending: [UInt64: Pending] = [:]
     private var replies: [String: (request: KVMIPC.Request, value: [String: Any], until: UInt64)] = [:]
@@ -208,7 +208,7 @@ final class KVMController {
          "emergencyHotkeyOSStatus": emergencyCode.load(ordering: .acquiring),
          "interactive": inactive.isEmpty, "listener": snapshot["listening"] ?? NSNull(),
          "network": path.currentPath.status == .satisfied,
-         "nativeCaptureWindow": nativeFallback.map { $0 ? "always" : "disabled" } ?? "onFailure",
+         "nativeCaptureWindow": capturePolicy.rawValue,
          "tlsPins": snapshot["trustError"] as? Bool == true ? "invalid" : "available",
          "cursorOwner": cursor.owner.rawValue, "warpFailed": cursor.warpFailed,
          "discovery": Self.discoveryReady(enabled: enabled && (editorConfig["discovery"] as? [String: Bool])?["mdns"] != false, listening: snapshot["listening"],
@@ -301,7 +301,7 @@ final class KVMController {
         let inputSettings = (try? Data(contentsOf: config)).flatMap {
             try? JSONDecoder().decode(Settings.self, from: $0)
         } ?? Settings()
-        nativeFallback = UserDefaults.standard.object(forKey: "kvmNativeCaptureWindow") as? Bool
+        capturePolicy = CapturePolicy(UserDefaults.standard.object(forKey: "kvmNativeCaptureWindow") as? Bool)
         emergencyCode.store(hotkey.register(inputSettings.hotkeys.emergency), ordering: .releasing)
         displayCallbackInstalled = CGDisplayRegisterReconfigurationCallback(
             Self.displayChanged, Unmanaged.passUnretained(self).toOpaque()) == .success
@@ -383,6 +383,13 @@ final class KVMController {
         queue.async { [self] in
             if settings.receives && canRelease { _ = injector.releaseAll() }
             revoke()
+        }
+    }
+
+    func updateScrollSettings(natural: Bool, reverse: Bool) {
+        queue.async { [self] in
+            injector.systemNaturalScroll = natural
+            injector.reverseMouseScroll = reverse
         }
     }
 
@@ -486,7 +493,9 @@ final class KVMController {
             }
         }
         let point = target.flatMap { live.project($0) } ?? capture.flatMap { state -> CGPoint? in
-            if let position, let seam = state.seam, live.seams.contains(seam) { return live.project(seam.decode(position)) }
+            if let seam = state.seam, live.displays.contains(seam.display) {
+                return live.project(seam.decode(position ?? seam.encode(state.entry)))
+            }
             return live.project(state.entry)
         }
         let ok = cursor.restore(point: point, fallbackDisplay: CGMainDisplayID(), validDisplays: Set(live.displays.map(\.id)))
@@ -1037,34 +1046,30 @@ final class KVMController {
         })
     }
 
-    private func acquireCursor(_ action: KeyArcKvmAction, lease: InputRouter.Lease, token: UInt64,
-                               display: CGDirectDisplayID) {
-        if nativeFallback == true {
-            acquireWithWindow(action, lease: lease, token: token, display: display)
-            return
+    enum CapturePolicy: String {
+        case `default`, enabled, disabled
+
+        init(_ override: Bool?) {
+            self = override.map { $0 ? .enabled : .disabled } ?? .default
         }
-        let acquired = cursor.acquire(display: display)
-        if acquired && token == revocation.load(ordering: .acquiring) {
-            acknowledge(action, true)
-        } else if !acquired && cursor.owner == .local && nativeFallback == nil &&
-                    token == revocation.load(ordering: .acquiring) {
-            acquireWithWindow(action, lease: lease, token: token, display: display)
-        } else {
-            _ = restore(position: nil)
-            acknowledge(action, false)
+
+        func prepare(open: (@escaping (Bool) -> Void) -> Void, finish: @escaping (Bool) -> Void) {
+            if self == .disabled { finish(true) }
+            else { open(finish) }
         }
     }
 
-    private func acquireWithWindow(_ action: KeyArcKvmAction, lease: InputRouter.Lease, token: UInt64,
-                                   display: CGDirectDisplayID) {
-        usingCaptureWindow = true
+    private func acquireCursor(_ action: KeyArcKvmAction, lease: InputRouter.Lease, token: UInt64,
+                               display: CGDirectDisplayID) {
+        let policy = capturePolicy
+        usingCaptureWindow = policy != .disabled
         DispatchQueue.main.async { [weak self] in
             guard let self, token == self.revocation.load(ordering: .acquiring) else { return }
-            self.captureWindow.open { [weak self] front in
+            let finish: (Bool) -> Void = { [weak self] front in
                 guard let self else { return }
-                self.queue.async {
+                self.queue.sync {
                     guard self.capture?.lease == lease else { return }
-                    let eligible = front && !self.stopping && self.captureReady &&
+                    let eligible = Thread.isMainThread && front && !self.stopping && self.captureReady &&
                         token == self.revocation.load(ordering: .acquiring)
                     let acquired = eligible && self.cursor.acquire(display: display)
                     if !acquired || token != self.revocation.load(ordering: .acquiring) {
@@ -1075,6 +1080,7 @@ final class KVMController {
                     }
                 }
             }
+            policy.prepare(open: self.captureWindow.open, finish: finish)
         }
     }
 
@@ -1125,7 +1131,7 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
     init(lost: @escaping () -> Void) { self.lost = lost }
 
     func open(_ completion: @escaping (Bool) -> Void) {
-        guard window == nil else { completion(window?.isKeyWindow == true); return }
+        guard window == nil else { completion(NSApp.isActive && window?.isKeyWindow == true); return }
         ready = completion
         prior = NSWorkspace.shared.frontmostApplication
         let window = Panel(contentRect: CGRect(x: 0, y: 0, width: 2, height: 2),
@@ -1137,12 +1143,14 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.delegate = self
         self.window = window
+        NotificationCenter.default.addObserver(self, selector: #selector(checkActivation(_:)),
+                                               name: NSApplication.didBecomeActiveNotification, object: NSApp)
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
-        if window.isKeyWindow { finish(true) }
+        checkActivation()
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self, weak window] in
             guard let self, let window, self.window === window else { return }
-            self.finish(window.isKeyWindow)
+            self.finish(NSApp.isActive && window.isKeyWindow)
         }
     }
 
@@ -1152,15 +1160,22 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
         result?(front)
     }
 
-    func windowDidBecomeKey(_ notification: Notification) { finish(true) }
+    @objc private func checkActivation(_ notification: Notification? = nil) {
+        if NSApp.isActive && window?.isKeyWindow == true { finish(true) }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) { checkActivation(notification) }
 
     func close() {
+        NotificationCenter.default.removeObserver(self, name: NSApplication.didBecomeActiveNotification, object: NSApp)
         finish(false)
         let wasActive = NSApp.isActive
         window?.delegate = nil
         window?.orderOut(nil)
         window = nil
-        if wasActive { prior?.activate(options: []) }
+        if wasActive, prior?.processIdentifier != NSRunningApplication.current.processIdentifier {
+            prior?.activate(options: [])
+        }
         prior = nil
     }
 

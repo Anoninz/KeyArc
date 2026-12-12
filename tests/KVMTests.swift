@@ -174,11 +174,37 @@ enum KVMTests {
     static func cursor() throws {
         let fake = MockCursor()
         let cursor = CursorCoordinator(backend: fake)
+        let policy = KVMController.CapturePolicy(nil)
+        try check(policy == .default && KVMController.CapturePolicy(true) == .enabled,
+                  "Default and forced capture must request a foreground window")
+        var activation: ((Bool) -> Void)?
+        var acquired = false
+        let finish: (Bool) -> Void = { front in
+            acquired = front && cursor.acquire(display: 7)
+        }
+        policy.prepare(open: { activation = $0 }, finish: finish)
+        try check(activation != nil && fake.calls.isEmpty, "Wait for activation before cursor capture")
+        activation?(false)
+        try check(!acquired && fake.calls.isEmpty && cursor.owner == .local, "Activation timeout leaves cursor local")
+        policy.prepare(open: { $0(true) }, finish: finish)
+        try check(acquired && fake.calls == ["disassociate", "hide:7"], "Acquire only after foreground confirmation")
+        cursor.commit()
+        let edge = KVMTopology.Seam(display: .init(id: 7, rect: CGRect(x: 0, y: 0, width: 800, height: 600)),
+                                    side: .right, span: 24...576)
+        let point = edge.decode(edge.encode(CGPoint(x: 799, y: 300)))
+        try check(point.x == 792 && cursor.restore(point: point, fallbackDisplay: 7) &&
+                  cursor.restore(point: point, fallbackDisplay: 7) &&
+                  fake.calls == ["disassociate", "hide:7", "warp", "associate", "show:7"],
+                  "Repeated return warps once eight points inside the seam and balances cursor ownership")
+        fake.calls.removeAll()
         fake.failures = ["disassociate"]
-        try check(!cursor.acquire(display: 7) && fake.calls == ["disassociate"], "Detach failure may not hide")
+        var opened = false
+        KVMController.CapturePolicy(false).prepare(open: { _ in opened = true }, finish: finish)
+        try check(!opened && !acquired && fake.calls == ["disassociate"], "Opt-out skips the window and detach failure skips hide")
         fake.calls.removeAll()
         fake.failures = ["hide:7"]
-        try check(!cursor.acquire(display: 7) && cursor.owner == .local &&
+        policy.prepare(open: { $0(true) }, finish: finish)
+        try check(!acquired && cursor.owner == .local &&
                   fake.calls == ["disassociate", "hide:7", "associate"], "Hide failure rolls back detach only")
         fake.calls.removeAll()
         fake.failures.removeAll()
@@ -335,6 +361,25 @@ enum KVMTests {
                   && events.last?.getIntegerValueField(.scrollWheelEventDeltaAxis2) == -1
                   && events.last?.getIntegerValueField(.scrollWheelEventDeltaAxis1) == -2,
                   "Wire positive horizontal wheel must become a negative macOS delta")
+        for natural in [false, true] {
+            for reverse in [false, true] {
+                injector.systemNaturalScroll = natural
+                injector.reverseMouseScroll = reverse
+                let expected: Int64 = natural == reverse ? -1 : 1
+                try check(inject(4, 0, 120, -120).0 &&
+                          events.last?.getIntegerValueField(.scrollWheelEventDeltaAxis1) == expected &&
+                          events.last?.getIntegerValueField(.scrollWheelEventDeltaAxis2) == -1,
+                          "Receiver applies Natural XOR Reverse only to vertical mouse steps")
+                try check(inject(4, 0, 0, 240).0 &&
+                          events.last?.getIntegerValueField(.scrollWheelEventDeltaAxis1) == -2 * expected,
+                          "Upward multi-step mouse scroll obeys the receiver settings")
+                for delta: Int32 in [-60, 30] {
+                    try check(inject(4, 0, 0, delta).0 &&
+                              events.last?.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) == Double(delta) / 120,
+                              "Continuous fractional scrolling keeps gesture direction")
+                }
+            }
+        }
         try check(inject(2, 1, 5, 0).0 && inject(3, 0, -7, 0, at: 10).1 == nil
                   && events.last?.type == .otherMouseDragged
                   && events.last?.getIntegerValueField(.mouseEventButtonNumber) == 4,

@@ -326,8 +326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func naturalScrollChanged(_ notification: Notification) {
-        systemNaturalScroll = SystemNaturalScroll.read()
-        publishState()
+        refreshListeners()
     }
 
     @objc private func showSettings() { showEditor(on: .settings) }
@@ -879,7 +878,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let oldStates = [remappingState, mouseScrollState, mouseGestureState]
         let oldPermission = permissionGranted
         let oldNaturalScroll = systemNaturalScroll
-        if checkNaturalScroll { systemNaturalScroll = SystemNaturalScroll.read() }
+        if checkNaturalScroll { systemNaturalScroll = SystemNaturalScroll.read() ?? systemNaturalScroll }
         permissionGranted = hasInputPermission()
         let keyboard = rules.hasRules && wantsRemapping
         let gesturesAvailable = wantsMouseGestures
@@ -898,6 +897,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.excludedFrontmostApp = excluded
         settings.recordingShortcut = recordingShortcut && NSApp.isActive && editor?.window?.isKeyWindow == true
         settings.naturalScroll = systemNaturalScroll
+        kvm.updateScrollSettings(natural: systemNaturalScroll == true, reverse: wantsMouseScrollReversal)
         let running = inputRouter.configure(settings, listen: wantsTap,
                                             canPost: permissionGranted || oldPermission,
                                             retry: retry || !listenerFailed || wasSharing)

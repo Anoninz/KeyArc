@@ -332,6 +332,25 @@ private struct KeyArcTests {
         _ = router.route(scroll, type: .scrollWheel)
         try expect(records.last?.tag == 4 && records.last?.a == -240 && records.last?.b == -120,
                    "Quartz left-positive horizontal motion becomes wire right-positive without changing vertical motion")
+        for natural in [false, true] {
+            for reverse in [false, true] {
+                settings.naturalScroll = natural
+                settings.reverseScroll = reverse
+                router.configure(settings, listen: false, canPost: false)
+                let mouse = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+                                    wheel1: natural ? 1 : -1, wheel2: 1, wheel3: 0)!
+                mouse.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
+                _ = router.route(mouse, type: .scrollWheel)
+                try expect(records.last?.a == -120 && records.last?.b == -120,
+                           "Physical mouse down is always -120 regardless of host scroll settings")
+                let gesture = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                      wheel1: 1, wheel2: 0, wheel3: 0)!
+                gesture.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                gesture.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0.5)
+                _ = router.route(gesture, type: .scrollWheel)
+                try expect(records.last?.b == 60, "Continuous trackpad motion keeps its natural direction")
+            }
+        }
         try expect(records.allSatisfy { $0.generation == 77 && $0.epoch == 3 }, "Every input carries its lease")
 
         router.returnLocal(lease: lease)

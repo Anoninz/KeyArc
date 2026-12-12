@@ -26,6 +26,8 @@ final class MacInputInjector {
     ]
     private let source = CGEventSource(stateID: .privateState)
     private let backend: Backend
+    var systemNaturalScroll = false
+    var reverseMouseScroll = false
     private var keys: [Int32: UInt16] = [:]
     private var buttons: Set<Int32> = []
     private var entry: KVMTopology.Seam?
@@ -92,7 +94,10 @@ final class MacInputInjector {
         case 3: return move(x: action.a, y: action.b, topology: topology, settings: settings, at: now)
         case 4:
             let horizontal = -Int64(action.a)
-            let vertical = Int64(action.b)
+            var vertical = Int64(action.b)
+            if vertical != 0 && vertical % 120 == 0 && systemNaturalScroll != reverseMouseScroll {
+                vertical = -vertical
+            }
             let event = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2,
                                 wheel1: Int32(vertical / 120), wheel2: Int32(horizontal / 120), wheel3: 0)
             event?.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(vertical) / 120)

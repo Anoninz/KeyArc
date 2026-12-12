@@ -33,6 +33,11 @@ final class MouseScrollReverser {
     var available: Bool { Self.hid != nil }
     var hasDeferred: Bool { !deferred.isEmpty }
 
+    func isKnownMouse(_ event: CGEvent) -> Bool {
+        guard let hid = Self.hid, let scroll = hid.copyEvent(event)?.takeRetainedValue() else { return false }
+        return mouseSenders[hid.senderID(scroll)] == true
+    }
+
     func route(_ event: CGEvent) -> CGEvent? {
         guard let hid = Self.hid, let scroll = hid.copyEvent(event)?.takeRetainedValue() else { return event }
         let sender = hid.senderID(scroll)

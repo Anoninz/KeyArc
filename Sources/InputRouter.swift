@@ -512,7 +512,9 @@ final class InputRouter {
             }
             // Quartz horizontal deltas are left-positive; the wire is right-positive.
             let x = wheel(.scrollWheelEventDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2, sign: -1, remainder: &wheelX)
-            let y = wheel(.scrollWheelEventDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1, remainder: &wheelY)
+            let flip = settings.naturalScroll == true && (!continuous || scroll.isKnownMouse(event))
+            let y = wheel(.scrollWheelEventDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1,
+                          sign: flip ? -1 : 1, remainder: &wheelY)
             if x != 0 || y != 0 { _ = enqueue(4, 0, x, y) }
         default: break
         }
