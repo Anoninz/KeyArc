@@ -481,6 +481,8 @@
   "靠后": "End",
   "吸附": "Attach",
   "保存排布": "Save layout",
+  "新配对设备已放入画布，请确认位置并点击「保存排布」使其生效。": "A newly paired device is on the canvas. Confirm its position and click Save Layout to apply it.",
+  "排布尚未生效，请点击「保存排布」。": "Click Save Layout to apply the pending layout.",
   "排布已保存": "Layout saved",
   "排布已在别处更新，请检查后重新保存。": "The layout changed elsewhere. Review your draft and save again.",
   "无法保存排布": "Could not save layout",

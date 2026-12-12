@@ -11,6 +11,7 @@ enum KVMTests {
         }
         try topology()
         try arrangedTopology()
+        try savedRouting()
         try cursor()
         try hotkeys()
         try localYield()
@@ -151,6 +152,44 @@ enum KVMTests {
         func hide(_ display: CGDirectDisplayID) -> Bool { step("hide:\(display)") }
         func show(_ display: CGDirectDisplayID) -> Bool { step("show:\(display)") }
         func warp(_ point: CGPoint) -> Bool { step("warp") }
+    }
+
+    static func savedRouting() throws {
+        let router = InputRouter(testing: true)
+        let controller = KVMController(router: router) { _ in }
+        let screen = KVMTopology.Display(id: 7, rect: CGRect(x: 0, y: 0, width: 1920, height: 1080), stableID: "mini")
+        let book = "aaaaaaaa-0000-4000-8000-000000000001"
+        let win = "aaaaaaaa-0000-4000-8000-000000000002"
+        func link(_ peer: String, _ side: String, _ entry: String) -> [String: Any] {
+            ["from": screen.node, "fromSide": side, "fromSpan": [0, 65535], "to": "peer:" + peer,
+             "toSide": entry, "toSpan": [0, 65535], "bidirectional": true]
+        }
+        let links = [link(win, "left", "right"), link(book, "bottom", "top")]
+        func save(_ revision: UInt64, _ peers: [String], _ links: [[String: Any]], online: [String]) {
+            let config: [String: Any] = [
+                "revision": revision, "role": "controller", "devices": [String: Any](), "listenPort": 47823,
+                "hotkeys": ["return": ["mods": ["control", "option", "command"], "hid": 41], "switch": [:]],
+                "edge": ["side": "left", "enabled": true, "resistance": true, "dwellMs": 120, "pushDp": 8, "cornerDp": 24],
+                "topology": ["remoteNodes": peers.map { ["id": "peer:" + $0] }, "links": links],
+            ]
+            let ready = Dictionary(uniqueKeysWithValues: online.map { ($0, ["peerReady": true]) })
+            controller.simulateSavedConfig(config, display: screen, snapshot: ["edgePeerId": book, "devices": ready])
+        }
+        func target(_ x: CGFloat, _ y: CGFloat) -> String? {
+            let current = router.installedSwitching
+            guard let seam = current.topology.seams.first(where: { $0.contains(CGPoint(x: x, y: y)) }) else { return nil }
+            return current.routes.first(where: { $0.seam == seam })?.target ?? current.edgePeer
+        }
+        save(1, [], [], online: [book])
+        try check(target(0, 540) == book, "An empty layout supports the legacy side")
+        save(2, [book, win], links, online: [book])
+        try check(target(0, 540) == nil && target(960, 1079) == book, "Offline Windows must not redirect left to MacBook")
+        save(3, [book, win], links, online: [book, win])
+        try check(target(0, 540) == win && target(960, 1079) == book, "Saved routes must apply immediately")
+        save(4, [book], [], online: [book])
+        try check(router.installedSwitching.revision == 4 && router.installedSwitching.edgePeer == nil &&
+                  target(0, 540) == nil, "Remote nodes alone disable fallback")
+        print("PASS layout adoption immediately replaces legacy routing on the input thread")
     }
 
     static func arrangedTopology() throws {

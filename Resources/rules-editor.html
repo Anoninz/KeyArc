@@ -532,6 +532,7 @@
     .layout-controls .hint { width: 100%; }
     .paired-actions { margin-inline-start: 0; }
   }
+  #layout-status[data-pending="true"] { color: var(--accent); font-weight: 600; }
   #layout-status[data-invalid="true"] { color: #bc4e35; }
   @media (prefers-reduced-motion: reduce) { .layout-screen { transition: none; } }
   .rule-operations { flex-wrap: wrap; }
@@ -2577,7 +2578,7 @@
     $("#kvm-diagnostics").textContent = JSON.stringify(kvm.diagnostics ?? {}, null, 2);
     $("#kvm-emergency-warning").hidden = !!recorder.active() || !cfg.enabled || kvm.diagnostics?.emergencyHotkey !== false;
     $("#kvm-boundary").hidden = !controls || !cfg.schemaVersion;
-    $("#side-row").hidden = Boolean(cfg.topology?.links?.length);
+    $("#side-row").hidden = Boolean(cfg.topology?.remoteNodes?.length || cfg.topology?.links?.length);
     $("#kvm-tuning").hidden = !controls || !cfg.schemaVersion;
     $("#kvm-rename").hidden = !cfg.schemaVersion;
     $("#kvm-receive-display").textContent = screenSummary(kvm.localScreen);

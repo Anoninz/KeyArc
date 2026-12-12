@@ -1715,6 +1715,7 @@ struct ControllerRuntime {
     primary_node: Option<String>,
     topology: u32,
     pressure: capture_model::Pressure,
+    routing_revision: u64,
     cooldown: Option<Instant>,
     clip_debt: bool,
     topology_after: Option<Instant>,
@@ -1733,6 +1734,13 @@ impl ControllerRuntime {
         use keyarc_core::session::InputMode;
 
         let config = engine.configuration();
+        // pressure() reads the live config for every motion. A saved layout or
+        // resistance change must not inherit pressure from the previous revision.
+        if self.routing_revision != config.revision {
+            self.routing_revision = config.revision;
+            self.pressure.reset();
+            self.overlay.hide();
+        }
         let desktop = (local.bindings.active() || config.role.controls() || self.clip_debt)
             && INTERACTIVE.load(Ordering::Acquire)
             && default_input_desktop();
@@ -1909,7 +1917,7 @@ impl ControllerRuntime {
         }
         let config = engine.configuration();
         let settings = &config.edge;
-        let legacy = config.topology.links.is_empty();
+        let legacy = config.topology.uses_legacy_edge();
         let mut point = POINT::default();
         let pressed = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
             .into_iter()

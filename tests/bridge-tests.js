@@ -120,6 +120,60 @@ for (const action of ["save", "moveRule", "saveGesture", "setMouseGestures", "se
 }
 console.log("PASS Windows five-page settings and action whitelist");
 const english = JSON.parse(readFileSync(resolve(root, "Resources/en.json"), "utf8"));
+
+(async () => {
+  const source = readFileSync(resolve(root, "Resources/layout.js"), "utf8");
+  assert.doesNotMatch(source, /innerHTML/);
+  for (const [, label] of source.matchAll(/"([^"\n]*[一-鿿][^"\n]*)"/g)) assert.ok(english[label], label);
+  const element = () => ({
+    clientWidth: 600, clientHeight: 230, dataset: {}, style: {},
+    addEventListener(type, callback) { this[type] = callback; },
+    append() {}, replaceChildren() {}, setAttribute() {}, querySelectorAll() { return []; },
+  });
+  const context = { document: { activeElement: null, createElement: element }, ResizeObserver: class { observe() {} } };
+  runInNewContext(source, context);
+  const elements = {};
+  const section = { querySelector(id) { return elements[id] ??= element(); } };
+  const book = { id: "peer:book", rect: [480, 1440, 1600, 900], remote: true };
+  let state = {
+    configRevision: 12, role: "controller",
+    config: { schemaVersion: 2, edge: { side: "left" }, topology: layout.buildLayout([mac, book]) },
+    displays: [{ id: "mac", rect: mac.rect, primary: true }],
+    devices: { trusted: { book: { displayName: "MacBook", outboundControl: true } } },
+    deviceStates: {},
+  };
+  const sent = [];
+  const view = context.keyArcLayout.create(section, s => s, async message => {
+    sent.push(message);
+    return { kvm: { ...state, configRevision: 13, config: { ...state.config, topology: message.topology } } };
+  }, next => { state = next.kvm; view.update(state, "zh"); });
+  const save = elements["#layout-save"], status = elements["#layout-status"];
+  view.update(state, "zh");
+  assert.equal(save.disabled, true);
+  state.devices.trusted.windows = { displayName: "Windows", outboundControl: true };
+  view.update(state, "zh");
+  assert.match(status.textContent, /新配对设备/);
+  assert.equal(status.dataset.pending, "true");
+  assert.equal(save.disabled, false);
+  state.deviceStates.windows = { session: "ready", peerScreen: { logicalWidth: 1920, logicalHeight: 1080 } };
+  view.update(state, "zh");
+  await save.click();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].action, "kvm.saveLayout");
+  assert.equal(sent[0].configRevision, 12);
+  assert.equal(sent[0].topology.remoteNodes.length, 2);
+  const links = sent[0].topology.links;
+  assert.deepEqual(Object.fromEntries(links.map(l => [l.fromSide, l.to])), { left: "peer:windows", bottom: "peer:book" });
+  assert.equal(status.dataset.pending, "false");
+  assert.equal(save.disabled, true);
+  links.reverse();
+  view.update(state, "zh");
+  assert.equal(save.disabled, true);
+  state.config.edge.cornerDp = 40;
+  view.update(state, "zh");
+  assert.equal(save.disabled, false);
+  assert.match(status.textContent, /排布尚未生效/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
 const copy = [...new Set([...page.matchAll(/\bt\(\s*"([^"]*[一-鿿][^"]*)"/g)].map((match) => match[1]))];
 assert.ok(copy.length > 100, "The editor keeps its authored copy translated");
 const untranslated = copy.filter((source) => !(source in english));

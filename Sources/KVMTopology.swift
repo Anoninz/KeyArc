@@ -74,7 +74,10 @@ struct KVMTopology {
     }
 
     struct Layout: Decodable {
+        struct RemoteNode: Decodable { let id: String }
+        var remoteNodes: [RemoteNode] = []
         var links: [Link] = []
+        var usesLegacyEdge: Bool { remoteNodes.isEmpty && links.isEmpty }
     }
 
     struct Route: Equatable {

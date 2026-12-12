@@ -104,6 +104,7 @@ final class InputRouter {
         var routes: [KVMTopology.Route] = []
         var names: [String: String] = [:]
         var generation: UInt32 = 0
+        var revision: UInt64 = 0
     }
 
     struct SwitchIntent {
@@ -168,6 +169,9 @@ final class InputRouter {
     private let captureAllowed = Atomic(false)
     private let targetShortcutsEnabled = Atomic(false)
     private var switching = Switching()
+    #if KVM_TESTS
+    var installedSwitching: Switching { switching }
+    #endif
     private var switchKeys = Presses()
     private var emergencyKeys = Presses()
     private var pressure = KVMEdgePressure()
@@ -211,9 +215,10 @@ final class InputRouter {
     func setSwitching(_ value: Switching, onSwitch: @escaping (SwitchIntent) -> Void) {
         targetShortcutsEnabled.store(!value.shortcuts.isEmpty, ordering: .releasing)
         onOwnerAsync {
-            if self.switching.generation != value.generation || !value.edge.enabled ||
+            if self.switching.revision != value.revision || self.switching.generation != value.generation || !value.edge.enabled ||
                 self.switching.edgePeer != value.edgePeer || self.switching.routes != value.routes {
                 self.cancelCue()
+                if self.intent?.seam != nil { self.intent = nil }
             }
             if self.switching.generation != value.generation { self.pressure = KVMEdgePressure() }
             self.switching = value

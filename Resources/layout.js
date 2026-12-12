@@ -113,6 +113,31 @@
     return { remoteNodes, links };
   }
 
+  // Compare effective seams regardless of JSON key order, peer order or the
+  // direction chosen to serialize a two-way link.
+  function signature(links, primary) {
+    const endpoint = (id, side, span) => [id === "display:primary" && primary ? primary.id : id, side, ...span];
+    return JSON.stringify(links.map((link) => {
+      const ends = [endpoint(link.from, link.fromSide, link.fromSpan), endpoint(link.to, link.toSide, link.toSpan)];
+      if (link.bidirectional) ends.sort((a, b) => a[0].localeCompare(b[0]));
+      return JSON.stringify([Boolean(link.bidirectional), ...ends]);
+    }).sort());
+  }
+
+  function suggest(node, anchors, preferred, corners) {
+    const order = [preferred, ...sides.filter((side) => side !== preferred)];
+    for (const anchor of anchors) {
+      for (const side of order) {
+        for (const alignment of [0.5, 0, 1]) {
+          const rect = dock(node.rect, anchor.rect, side, alignment);
+          if (anchors.some((other) => overlap(rect, other.rect))) continue;
+          if (linkBetween(anchor, { ...node, rect }, corners)) return rect;
+        }
+      }
+    }
+    return null;
+  }
+
   function saveRequest(configRevision, topology) {
     return { action: "kvm.saveLayout", configRevision, topology };
   }
@@ -128,6 +153,7 @@
     let state, nodes = [], selected, revision, drag, result, dirty = false, saving = false, feedback = "";
     let factor = 1, origin = [0, 0], refreshKey = "";
     const moved = new Set();
+    let pending = false;
 
     function model(kvm) {
       const saved = new Map((kvm.config.topology?.remoteNodes ?? []).map((node) => [node.id, node.rect]));
@@ -142,9 +168,11 @@
         .map(([id, peer]) => {
           const status = kvm.deviceStates?.[id];
           const screen = status?.peerScreen;
-          const [w, h] = dimensions(screen);
+
           const node = "peer:" + id;
           const current = (dirty ? edits.get(node) : null) ?? saved.get(node);
+          // A temporarily offline device keeps its last saved logical size.
+          const [w, h] = !screen && current ? current.slice(2) : dimensions(screen);
           const count = screen?.displayCount || 1;
           return {
             id: node, remote: true, displayName: screen?.displayName, name: kvm.config.devices?.[id]?.alias || peer.displayName,
@@ -169,17 +197,15 @@
           const offset = size * link.fromSpan[0] / 65535 - nodeSize * link.toSpan[0] / 65535;
           node.rect = dock(node.rect, anchor.rect, link.fromSide, 0);
           node.rect[v ? 1 : 0] += Math.round(offset);
+          node.unplaced = false;
           placed.set(node.id, node);
         }
       }
-      const all = [...displays];
-      for (const node of remotes) {
-        if (node.unplaced) {
-          const left = Math.max(0, ...all.map(({ rect }) => rect[0] + rect[2]));
-          const top = Math.min(0, ...displays.map(({ rect }) => rect[1]));
-          node.rect[0] = left + 100;
-          node.rect[1] = top;
-        }
+      // Reserve saved positions first, even if the new peer sorts before them.
+      const all = [...displays, ...remotes.filter((node) => !node.unplaced)];
+      for (const node of remotes.filter((item) => item.unplaced)) {
+        node.rect = suggest(node, all, kvm.config.edge?.side ?? "right", kvm.config.edge?.cornerDp ?? 24)
+          ?? [Math.max(0, ...all.map(({ rect }) => rect[0] + rect[2])) + 100, 0, ...node.rect.slice(2)];
         all.push(node);
       }
       return all;
@@ -212,13 +238,19 @@
         && !sourceOf(id) && !(id === "display:primary" && primary))
         && [link.from, link.to].every((id) => !id.startsWith("peer:") || (sourceOf(id) && !moved.has(id))));
       result = buildLayout(nodes, state.config.edge?.cornerDp ?? 24, suspended);
-      status.textContent = t(feedback || (dirty ? result.error ?? (suspended.length ? "部分接缝正在等待屏幕重连" : "")
-        : suspended.length ? "部分接缝正在等待屏幕重连" : ""));
-      status.dataset.invalid = String(Boolean(dirty && result.error));
-      save.disabled = saving || !dirty || Boolean(result.error) || drag !== undefined;
+      const connected = new Set(saved.flatMap((link) => [link.from, link.to]));
+      const unlinked = nodes.some((node) => node.remote && !connected.has(node.id));
+      pending = dirty || unlinked || (!result.error && signature(result.links, primary) !== signature(saved, primary));
+      const prompt = unlinked ? "新配对设备已放入画布，请确认位置并点击「保存排布」使其生效。"
+        : "排布尚未生效，请点击「保存排布」。";
+      const message = pending ? result.error || prompt : suspended.length ? "部分接缝正在等待屏幕重连" : "";
+      status.textContent = t(feedback && !(pending && feedback === "排布已保存") ? feedback : message);
+      status.dataset.pending = String(pending);
+      status.dataset.invalid = String(Boolean(pending && result.error));
+      save.disabled = saving || !pending || Boolean(result.error) || drag !== undefined;
       reset.disabled = saving || !dirty || drag !== undefined;
       stage.querySelectorAll(".layout-seam").forEach((line) => line.remove());
-      for (const link of (dirty ? result.links : state.config.topology?.links) ?? []) {
+      for (const link of (pending ? result.links : saved) ?? []) {
         const from = sourceOf(link.from) ?? (link.from === "display:primary" ? primary : null);
         if (!from || (!sourceOf(link.to) && !(link.to === "display:primary" && primary))) continue;
         const [x, y, w, h] = from.rect;
@@ -340,7 +372,7 @@
       rebuild();
     });
     save.addEventListener("click", async () => {
-      if (saving || !dirty || result.error) return;
+      if (saving || drag || !pending || result.error) return;
       saving = true;
       inspect();
       try {
@@ -370,7 +402,7 @@
         section.hidden = !config.schemaVersion || kvm.role === "receiver" ||
           !Object.values(kvm.devices?.trusted ?? {}).some((device) => device.outboundControl);
         if (section.hidden) return;
-        const key = JSON.stringify([config.revision, kvm.displays, kvm.devices?.trusted,
+        const key = JSON.stringify([kvm.configRevision, config.revision, config.topology, config.edge, kvm.displays, kvm.devices?.trusted,
           Object.entries(kvm.deviceStates ?? {}).map(([id, state]) => [id, state.session, state.peerScreen]), language]);
         if (key === refreshKey || drag) return;
         refreshKey = key;

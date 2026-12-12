@@ -1435,6 +1435,19 @@ fn adjacent_layout(
 }
 
 #[test]
+fn legacy_edge_requires_no_nodes_and_no_links() {
+    let mut layout =
+        crate::topology::Topology::legacy(uuid::Uuid::from_u128(1), crate::config::Side::Left);
+    assert!(!layout.uses_legacy_edge());
+    let links = std::mem::take(&mut layout.links);
+    assert!(!layout.uses_legacy_edge());
+    layout.remote_nodes.clear();
+    assert!(layout.uses_legacy_edge());
+    layout.links = links;
+    assert!(!layout.uses_legacy_edge());
+}
+
+#[test]
 fn enhanced_edge_routes_a_to_b_and_returns_to_an_explicit_local_display() {
     use crate::{config::Side, topology::Destination};
     let (mut host, mut a, mut b) = online_pool();

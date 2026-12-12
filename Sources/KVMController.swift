@@ -269,9 +269,27 @@ final class KVMController {
                 self.queue.async { self.publishKVM() }
             }
         }
-        rebuildTopology()
+        // Apply editor changes on the control queue before acknowledging the save.
+        // A layout edit need not wait for another display or peer notification.
+        if topologyGeneration != displayGeneration.load(ordering: .acquiring) {
+            readTopology()
+        } else {
+            topology = KVMTopology(displays: topology.displays, side: next.edge.side, corners: next.edge.cornerDp)
+        }
+        updateSwitching()
         publishKVM()
     }
+
+    #if KVM_TESTS
+    func simulateSavedConfig(_ config: [String: Any], display: KVMTopology.Display, snapshot: [String: Any]) {
+        self.snapshot = snapshot
+        topology = KVMTopology(displays: [display], side: .left, corners: 24)
+        topologyGeneration = displayGeneration.load(ordering: .acquiring)
+        enabled = true
+        lastReady = true
+        adoptConfig(["config": config])
+    }
+    #endif
 
     init(router: InputRouter, onEnabled: @escaping (Bool) -> Void) {
         self.router = router
@@ -571,6 +589,11 @@ final class KVMController {
     }
 
     private func rebuildTopology() {
+        readTopology()
+        updateSwitching()
+    }
+
+    private func readTopology() {
         let generation = displayGeneration.load(ordering: .acquiring)
         topology = KVMTopology.read(side: settings.edge.side, corners: settings.edge.cornerDp)
         topologyGeneration = generation
@@ -578,7 +601,6 @@ final class KVMController {
             (display.id, Self.panelPixels(display.id))
         })
         publishDisplayIDs()
-        updateSwitching()
     }
 
     private func publishDisplayIDs() {
@@ -600,7 +622,7 @@ final class KVMController {
 
     private func updateSwitching() {
         let layout = settings.topology ?? KVMTopology.Layout()
-        let legacy = layout.links.isEmpty
+        let legacy = layout.usesLegacyEdge
         let peer = legacy ? snapshot["edgePeerId"] as? String : nil
         let routes = enabled && lastReady && !legacy
             ? topology.routes(layout, primary: CGMainDisplayID(), corners: settings.edge.cornerDp,
@@ -611,14 +633,15 @@ final class KVMController {
             edge: settings.edge, topology: switchingTopology, edgePeer: enabled && lastReady ? peer : nil, routes: routes,
             names: trusted.mapValues { $0["displayName"] as? String ?? "" }.merging(
                 settings.devices.mapValues(\.alias).filter { !$0.value.isEmpty }, uniquingKeysWith: { _, alias in alias }),
-            generation: topologyGeneration)
+            generation: topologyGeneration, revision: editorConfig["revision"] as? UInt64 ?? 0)
+        let revision = config.revision
         router.setSwitching(config) { [weak self] intent in
             guard let self else { return }
             self.queue.async { [self] in
                 if intent.target == "local" {
                     self.invalidate()
                     self.revoke()
-                } else {
+                } else if intent.seam == nil || revision == (self.editorConfig["revision"] as? UInt64 ?? 0) {
                     _ = self.switchTo(intent)
                 }
             }
@@ -747,7 +770,7 @@ final class KVMController {
               intent.displayGeneration == topologyGeneration else { return nil }
         guard switchRequestID == 0, cursor.owner != .acquiring else { return nil }
         var target = intent
-        if intent.seam == nil, settings.topology?.links.isEmpty != false, settings.edge.enabled,
+        if intent.seam == nil, settings.topology?.usesLegacyEdge != false, settings.edge.enabled,
            let point = CGEvent(source: nil)?.location,
            let seam = topology.seams.first(where: { $0.display.rect.contains(point) && $0.span.contains($0.side.axis(point)) })
                ?? topology.seams.first(where: { $0.display.rect.contains(point) }) {

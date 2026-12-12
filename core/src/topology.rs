@@ -89,6 +89,10 @@ impl Side {
 }
 
 impl Topology {
+    pub fn uses_legacy_edge(&self) -> bool {
+        self.remote_nodes.is_empty() && self.links.is_empty()
+    }
+
     pub fn legacy(peer: Uuid, side: Side) -> Self {
         let id = format!("peer:{peer}");
         let (x, y) = match side {

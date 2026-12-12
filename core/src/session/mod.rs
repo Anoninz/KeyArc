@@ -618,6 +618,9 @@ impl Engine {
     }
 
     pub fn edge_peer(&self) -> Option<Uuid> {
+        if !self.config.topology.uses_legacy_edge() {
+            return None;
+        }
         let mut peers = self
             .links
             .iter()
