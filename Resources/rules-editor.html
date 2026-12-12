@@ -620,6 +620,10 @@
         </div>
       </div>
     </section>
+    <section class="settings-group"><div class="settings-card setting-row">
+      <label for="kvm-role">设备角色</label>
+      <select id="kvm-role"><option value="controller">主控端</option><option value="receiver">受控端</option><option value="both">双向</option></select>
+    </div></section>
     <section id="kvm-prompt" class="panel" hidden><h2>配对请求</h2><p id="kvm-prompt-data"></p><div class="controls">
       <button id="kvm-allow" type="button" class="primary">允许</button><button id="kvm-deny" type="button">拒绝</button>
     </div></section>
@@ -2047,37 +2051,53 @@
     return form;
   }
 
+  function screenSummary(screen) {
+    if (!screen) return "";
+    return t("{0}×{1} 逻辑 · {2}% · {3}×{4} 物理 · {5} 屏",
+      screen.logicalWidth, screen.logicalHeight, screen.scalePercent,
+      screen.physicalWidth, screen.physicalHeight, screen.displayCount);
+  }
+
   function renderKVM(kvm, refresh) {
     kvm ??= {};
     const cfg = kvm.config ?? {};
     const pending = kvm.pendingPair;
+    const roles = { controller: "主控端", receiver: "受控端", both: "双向" };
+    const controls = kvm.role === "controller" || kvm.role === "both";
     const statusNames = { ready: "已连接", offline: "离线", suspended: "已暂停", blocked: "连接被拒绝",
       pairing: "正在配对", dialing: "正在连接", tls: "正在验证身份", backoff: "正在重连" };
     $("#kvm-local-name").textContent = cfg.deviceName ?? "KeyArc";
     $("#kvm-local-status").textContent = [
-      t(kvm.role === "receiver" ? "受控端" : "主控端"),
+      t(roles[kvm.role] ?? "主控端"),
       t(!cfg.schemaVersion ? "设备共享不可用" : statusNames[kvm.phase] ?? "离线"),
       t(({ secureInput: "安全输入已开启", inactiveSession: "会话已暂停", sleep: "会话已暂停",
         screenSleep: "屏幕已休眠", displayChanged: "正在重新识别显示器",
         networkChanged: "网络连接已变化", platformUnavailable: "当前平台或权限不可用" })[kvm.reason] ?? kvm.reason ?? ""),
     ].filter(Boolean).join(" · ");
+    $("#kvm-role").disabled = !cfg.schemaVersion || runningAction;
+    $("#kvm-role").value = cfg.role ?? kvm.role ?? "controller";
     $("#kvm-enabled").checked = Boolean(cfg.enabled);
     $("#kvm-enabled").disabled = !cfg.schemaVersion || runningAction;
     $("#kvm-active").textContent = [kvm.activeDeviceId && t("当前设备：{0}", kvm.devices?.trusted?.[kvm.activeDeviceId]?.displayName ?? kvm.activeDeviceId),
-      kvm.role === "controller" && cfg.hotkeys?.return && t("紧急热键：{0}", keyString(cfg.hotkeys.return))].filter(Boolean).join(" · ");
+      controls && cfg.hotkeys?.return && t("紧急热键：{0}", keyString(cfg.hotkeys.return))].filter(Boolean).join(" · ");
     $("#kvm-return").hidden = !kvm.activeDeviceId;
     $("#kvm-prompt").hidden = !pending?.incoming;
     if (pending?.incoming) {
-      $("#kvm-prompt-data").textContent = t("{0}（{1}） · 对方指纹 {2} · 本机指纹 {3}",
-        pending.peerName, pending.address, pending.peerFingerprint, pending.localFingerprint);
+      const grant = { both: "双方均可控制对方", inbound: "对方可以控制本机", outbound: "本机可以控制对方" };
+      $("#kvm-prompt-data").textContent = [
+        t("{0}（{1}） · 对方指纹 {2} · 本机指纹 {3}",
+          pending.peerName, pending.address, pending.peerFingerprint, pending.localFingerprint),
+        t(grant[pending.direction] ?? ""),
+      ].filter(Boolean).join(" · ");
       $("#kvm-allow").onclick = () => runKVM("kvm.allow", { pairId: pending.id });
       $("#kvm-deny").onclick = () => runKVM("kvm.deny", { pairId: pending.id });
     }
     $("#kvm-diagnostics").textContent = JSON.stringify(kvm.diagnostics ?? {}, null, 2);
     $("#kvm-emergency-warning").hidden = kvm.diagnostics?.emergencyHotkey !== false;
-    $("#kvm-switch-settings").hidden = kvm.role === "receiver" || !cfg.schemaVersion;
-    $("#kvm-receive-display").hidden = kvm.role !== "receiver";
-    $("#kvm-receive-display").textContent = t("受控屏幕：{0}。向入场边外推可返回主控。", cfg.preferredReceiveDisplayId ?? t("主显示器"));
+    $("#kvm-switch-settings").hidden = !controls || !cfg.schemaVersion;
+    $("#kvm-receive-display").hidden = !cfg.schemaVersion || kvm.role === "controller";
+    $("#kvm-receive-display").textContent = [t("受控屏幕：{0}。向入场边外推可返回主控。",
+      cfg.preferredReceiveDisplayId ?? t("主显示器")), screenSummary(kvm.localScreen)].filter(Boolean).join(" ");
     if (refresh || kvmRevision !== cfg.revision) {
       kvmRevision = cfg.revision;
       const edge = cfg.edge ?? {};
@@ -2088,7 +2108,7 @@
       $("#kvm-push").value = edge.pushDp ?? 8;
       $("#kvm-emergency").value = keyString(cfg.hotkeys?.return);
     }
-    const lists = JSON.stringify([kvm.devices, cfg.revision, cfg.enabled, kvm.onlineDeviceId, kvm.role, editorLanguage]);
+    const lists = JSON.stringify([kvm.devices, cfg.revision, cfg.enabled, kvm.onlineDeviceId, kvm.role, kvm.peerScreen, editorLanguage]);
     if (lists === kvmLists) return;
     kvmLists = lists;
     const nearby = $("#kvm-discovered");
@@ -2098,13 +2118,13 @@
     const known = kvm.devices?.trusted ?? {};
     for (const device of kvm.devices?.discovered ?? []) {
       if (known[device.id]) continue;
-      const row = kvmDeviceRow(device.name, [t(device.role === "receiver" ? "受控端" : "主控端"), ...device.addresses].join(" · "));
+      const row = kvmDeviceRow(device.name, [t(roles[device.role] ?? "主控端"), ...device.addresses].join(" · "));
       row.card.append(kvmButton("配对", "kvm.pair", { target: device.id }, !cfg.enabled));
       nearby.append(row.card);
     }
     for (const [id, device] of Object.entries(known)) {
       const online = id === kvm.onlineDeviceId;
-      const row = kvmDeviceRow(device.displayName, [id, t(online ? "在线" : "离线")].join(" · "));
+      const row = kvmDeviceRow(device.displayName, [id, t(online ? "在线" : "离线"), online && screenSummary(kvm.peerScreen)].filter(Boolean).join(" · "));
       const fingerprint = document.createElement("details");
       fingerprint.className = "kvm-fingerprint";
       const summary = document.createElement("summary");
@@ -2114,7 +2134,7 @@
       row.copy.append(kvmEdit("设备别名", cfg.devices?.[id]?.alias ?? "", (value) => {
         runKVM("kvm.saveSettings", { revision: cfg.revision, patch: { alias: { id, value } } });
       }));
-      if (kvm.role === "controller") {
+      if (controls) {
         row.copy.append(kvmEdit("设备快捷键", keyString(cfg.hotkeys?.switch?.[id]), (value) => {
           try {
             const bindings = { ...cfg.hotkeys?.switch };
@@ -2123,8 +2143,14 @@
             runKVM("kvm.saveSettings", { revision: cfg.revision, patch: { hotkeys: { ...cfg.hotkeys, switch: bindings } } });
           } catch (error) { showFeedback(error.message, true); }
         }));
-        row.card.append(kvmButton("切换控制", "kvm.switch", { target: id }, !online || !cfg.enabled));
+        row.card.append(kvmButton("切换控制", "kvm.switch", { target: id }, !online || !cfg.enabled || !device.outboundControl));
       }
+      const candidate = kvm.devices?.discovered?.find((entry) => entry.id === id);
+      const missingGrant = candidate && (
+        (controls && candidate.role !== "controller" && !device.outboundControl)
+        || (kvm.role !== "controller" && candidate.role !== "receiver" && !device.inboundControl)
+      );
+      if (missingGrant) row.card.append(kvmButton("更新控制授权", "kvm.pair", { target: id }, !cfg.enabled));
       row.card.append(kvmButton("忘记设备", "kvm.forget", { target: id }));
       trusted.append(row.card);
     }
@@ -2153,6 +2179,10 @@
     $("#app-version").disabled = false;
   }
 
+  $("#kvm-role").onchange = (event) => {
+    const cfg = appState?.kvm?.config;
+    if (cfg?.schemaVersion) runKVM("kvm.saveSettings", { revision: cfg.revision, patch: { role: event.target.value } });
+  };
   $("#kvm-enabled").onchange = (event) => runKVM(event.target.checked ? "kvm.enable" : "kvm.disable");
   $("#kvm-return").onclick = () => runKVM("kvm.return");
   $("#kvm-doctor").onclick = () => runKVM("kvm.doctor");

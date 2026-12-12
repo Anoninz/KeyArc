@@ -186,6 +186,15 @@ enum Request {
     Suspend,
     Resume,
     NetworkChanged,
+    PlatformScreen {
+        info: crate::wire::ScreenInfo,
+    },
+    PlatformEdge {
+        generation: u64,
+        epoch: u32,
+        edge: u8,
+        position: u16,
+    },
 }
 
 impl Request {
@@ -220,7 +229,11 @@ impl Request {
             Self::Suspend => Command::Suspend,
             Self::Resume => Command::Resume,
             Self::NetworkChanged => Command::NetworkChanged,
-            Self::Status | Self::Devices | Self::Settings => {
+            Self::Status
+            | Self::Devices
+            | Self::Settings
+            | Self::PlatformScreen { .. }
+            | Self::PlatformEdge { .. } => {
                 return Err(config::invalid("snapshot is not a session command"));
             }
         })
@@ -566,6 +579,15 @@ fn execute(
     now: Instant,
 ) {
     match request {
+        Request::PlatformScreen { info } => engine.screen_changed(info),
+        Request::PlatformEdge {
+            generation,
+            epoch,
+            edge,
+            position,
+        } => {
+            engine.edge_return_for(generation, epoch, edge, position, now);
+        }
         Request::Status | Request::Devices | Request::Settings => {
             let action = KvmAction {
                 request_id: id,
@@ -729,6 +751,18 @@ pub extern "C" fn keyarc_core_mac_hid(keycode: u16, layout: u8) -> u16 {
         _ => return 0,
     };
     mac_to_hid(keycode, keyboard).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn keyarc_core_hid_mac(hid: u16, layout: u8) -> u16 {
+    use crate::input::{MacKeyboard, hid_to_mac};
+    let keyboard = match layout {
+        0 => MacKeyboard::Ansi,
+        1 => MacKeyboard::Iso,
+        2 => MacKeyboard::Jis,
+        _ => return u16::MAX,
+    };
+    hid_to_mac(hid, keyboard).unwrap_or(u16::MAX)
 }
 
 #[unsafe(no_mangle)]

@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon
 import Foundation
+import IOKit
 import Network
 import Security
 import Synchronization
@@ -17,6 +18,10 @@ final class KVMController {
             let alias: String
             let manualEndpoints: [String]
         }
+        var role = "controller"
+        var preferredReceiveDisplayId: String?
+        var controls: Bool { role != "receiver" }
+        var receives: Bool { role != "controller" }
         var edge = KVMEdgePressure.Settings()
         var hotkeys = Keys(emergency: .init(mods: ["control", "option"], hid: 69), targets: [:])
         var devices: [String: Device] = [:]
@@ -42,6 +47,7 @@ final class KVMController {
         let peerName: String
         let peerFingerprint: String
         let localFingerprint: String
+        let direction: String
         let incoming: Bool
     }
 
@@ -52,6 +58,7 @@ final class KVMController {
     private let displayGeneration = Atomic<UInt32>(1)
     private let revocation = Atomic<UInt64>(0)
     private let emergencyCode = Atomic<Int32>(-1)
+    private let injector = MacInputInjector()
     private let cursor = CursorCoordinator(backend: QuartzCursor())
     private lazy var hotkey = KVMHotKey { [weak self] in self?.emergencyReturn() }
     private lazy var captureWindow = CaptureWindow { [weak self] in self?.emergencyReturn() }
@@ -65,9 +72,12 @@ final class KVMController {
     private var sequence: UInt64 = 0
     private var topology = KVMTopology(displays: [], side: .right, corners: 24)
     private var topologyGeneration: UInt32 = 0
+    private var backingScales: [CGDirectDisplayID: CGFloat] = [:]
+    private var displayPixelSizes: [CGDirectDisplayID: CGSize] = [:]
     private var topologyRefreshAt: UInt64 = 0
     private var advertisedGeneration: UInt32 = 0
     private var lastReady = false
+    private var lastReceiveReady = false
     private var enabled = false
     private var inactive = Set<String>()
     private var stopping = false
@@ -189,13 +199,15 @@ final class KVMController {
         var config = editorConfig
         if !config.isEmpty { config["enabled"] = enabled }
         let state: [String: Any] = [
-            "role": "controller", "capabilities": ["capture", "pair", "return"], "available": handle != nil,
+            "role": settings.role, "capabilities": ["pair", "return"] + (settings.controls ? ["capture"] : [])
+                + (settings.receives ? ["receive"] : []),
+            "localScreen": snapshot["localScreen"] ?? NSNull(), "peerScreen": snapshot["peerScreen"] ?? NSNull(), "available": handle != nil,
             "configRevision": config["revision"] ?? 0, "config": config, "localDevice": config["deviceName"] ?? "KeyArc",
             "inputMode": status()["mode"] ?? "local", "cursorOwner": cursor.owner.rawValue,
             "activeDeviceId": status()["activeDeviceId"] ?? NSNull(), "phase": snapshot["state"] ?? "offline",
             "reason": lastError as Any? ?? NSNull(), "devices": devices, "onlineDeviceId": snapshot["peerId"] ?? NSNull(),
             "pendingPair": editorPair as Any? ?? NSNull(), "diagnostics": diagnostics(),
-            "displays": topology.displays.map { ["id": $0.id, "rect": [$0.rect.minX, $0.rect.minY, $0.rect.width, $0.rect.height]] },
+            "displays": localDisplays(),
             "topology": ["ready": topologyReady, "generation": displayGeneration.load(ordering: .acquiring)],
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]), data != lastViewData else { return }
@@ -212,6 +224,10 @@ final class KVMController {
               let next = try? JSONDecoder().decode(Settings.self, from: json) else { publishKVM(); return }
         editorConfig = config
         let old = settings.hotkeys.emergency
+        if settings.role != next.role || settings.preferredReceiveDisplayId != next.preferredReceiveDisplayId {
+            advertisedGeneration = 0
+            _ = displayGeneration.wrappingAdd(1, ordering: .acquiringAndReleasing)
+        }
         settings = next
         if old.flags != next.hotkeys.emergency.flags || old.hid != next.hotkeys.emergency.hid {
             invalidate()
@@ -262,9 +278,11 @@ final class KVMController {
         emergencyCode.store(hotkey.register(inputSettings.hotkeys.emergency), ordering: .releasing)
         displayCallbackInstalled = CGDisplayRegisterReconfigurationCallback(
             Self.displayChanged, Unmanaged.passUnretained(self).toOpaque()) == .success
+        let scales = Self.readBackingScales()
         queue.async { [self] in
             guard !stopping, handle == nil, KeyArcCoreBridge.isCompatible else { return }
             settings = inputSettings
+            backingScales = scales
             rebuildTopology()
             do { try open(folder) }
             catch {
@@ -346,6 +364,22 @@ final class KVMController {
 
     func screenParametersChanged() {
         if !displayCallbackInstalled { displaysChanged(beginning: false) }
+        let scales = Self.readBackingScales()
+        queue.async { [self] in
+            guard backingScales != scales else { return }
+            backingScales = scales
+            advertisedGeneration = 0
+        }
+    }
+
+    private static func readBackingScales() -> [CGDirectDisplayID: CGFloat] {
+        var result: [CGDirectDisplayID: CGFloat] = [:]
+        for screen in NSScreen.screens {
+            if let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                result[displayID.uint32Value] = screen.backingScaleFactor
+            }
+        }
+        return result
     }
 
     private func displaysChanged(beginning: Bool) {
@@ -380,6 +414,7 @@ final class KVMController {
             timer = nil
             path.cancel()
             router.attach(send: { _ in false }, revoked: {})
+            _ = injector.releaseAll()
             _ = keyarc_core_destroy(core)
             handle = nil
         }
@@ -429,7 +464,7 @@ final class KVMController {
         !topology.displays.isEmpty && topologyGeneration == displayGeneration.load(ordering: .acquiring)
     }
     private var captureReady: Bool {
-        inactive.isEmpty && topologyReady && router.healthy && emergencyCode.load(ordering: .acquiring) == 0
+        settings.controls && inactive.isEmpty && topologyReady && router.healthy && emergencyCode.load(ordering: .acquiring) == 0
             && (CGPreflightPostEventAccess() || AXIsProcessTrusted()) && !IsSecureEventInputEnabled()
     }
 
@@ -437,6 +472,9 @@ final class KVMController {
         let generation = displayGeneration.load(ordering: .acquiring)
         topology = KVMTopology.read(side: settings.edge.side, corners: settings.edge.cornerDp)
         topologyGeneration = generation
+        displayPixelSizes = Dictionary(uniqueKeysWithValues: topology.displays.map { display in
+            (display.id, Self.panelPixels(display.id))
+        })
         updateSwitching()
     }
 
@@ -449,7 +487,7 @@ final class KVMController {
     private func updateSwitching() {
         let peer = snapshot["peerReady"] as? Bool == true ? snapshot["peerId"] as? String : nil
         let config = InputRouter.Switching(emergency: settings.hotkeys.emergency,
-            shortcuts: Self.targetShortcuts(settings.hotkeys.targets, enabled: enabled, coreAvailable: handle != nil),
+            shortcuts: Self.targetShortcuts(settings.hotkeys.targets, enabled: enabled && settings.controls, coreAvailable: handle != nil),
             edge: settings.edge, topology: topology, edgePeer: enabled && lastReady ? peer : nil,
             generation: topologyGeneration)
         router.setSwitching(config) { [weak self] intent in
@@ -465,22 +503,105 @@ final class KVMController {
         }
     }
 
+    private var receiveDisplay: KVMTopology.Display? {
+        topology.displays.first(where: { String($0.id) == settings.preferredReceiveDisplayId })
+            ?? topology.displays.first(where: { $0.id == CGMainDisplayID() })
+            ?? topology.displays.first
+    }
+
+    private var receiveReady: Bool {
+        inactive.isEmpty && topologyReady && receiveDisplay != nil
+            && (CGPreflightPostEventAccess() || AXIsProcessTrusted()) && !IsSecureEventInputEnabled()
+    }
+
+    private static func panelPixels(_ id: CGDirectDisplayID) -> CGSize {
+        let modes = CGDisplayCopyAllDisplayModes(id, nil) as? [CGDisplayMode] ?? []
+        let native = modes.first { mode in
+            mode.ioFlags & UInt32(kDisplayModeNativeFlag) != 0
+                && mode.width == mode.pixelWidth && mode.height == mode.pixelHeight
+        }
+        let active = CGDisplayCopyDisplayMode(id)
+        let width = native?.pixelWidth ?? active?.pixelWidth ?? CGDisplayPixelsWide(id)
+        let height = native?.pixelHeight ?? active?.pixelHeight ?? CGDisplayPixelsHigh(id)
+        let rotated = Int(CGDisplayRotation(id).rounded()) % 180 != 0
+        return rotated ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
+    }
+
+    private func localDisplays() -> [[String: Any]] {
+        topology.displays.map { display in
+            let physical = displayPixelSizes[display.id] ?? .zero
+            let rect = display.rect
+            return ["id": display.id, "rect": [rect.minX, rect.minY, rect.width, rect.height],
+                    "physicalSize": [Int(physical.width), Int(physical.height)],
+                    "scalePercent": Int(((backingScales[display.id] ?? 1) * 100).rounded()),
+                    "primary": display.id == CGMainDisplayID(), "rotation": CGDisplayRotation(display.id)]
+        }
+    }
+
+    private func screenMetadata(_ display: KVMTopology.Display, generation: UInt32) -> [String: Any] {
+        let physical = displayPixelSizes[display.id] ?? Self.panelPixels(display.id)
+        let scale = backingScales[display.id] ?? CGDisplayCopyDisplayMode(display.id).map {
+            CGFloat($0.pixelWidth) / CGFloat(max(1, $0.width))
+        } ?? 1
+        var displayCount: UInt32 = 0
+        _ = CGGetOnlineDisplayList(0, nil, &displayCount)
+        return ["screenGen": generation, "logicalWidth": Int(display.rect.width.rounded()),
+                "logicalHeight": Int(display.rect.height.rounded()), "scalePercent": Int((scale * 100).rounded()),
+                "physicalWidth": Int(physical.width), "physicalHeight": Int(physical.height),
+                "displayCount": max(displayCount, 1)]
+    }
+
     private func updateReadiness() {
         guard let handle else { return }
         let secure = IsSecureEventInputEnabled()
         let ready = captureReady
+        let receiver = receiveReady
         let generation = displayGeneration.load(ordering: .acquiring)
-        guard ready != lastReady || advertisedGeneration != generation else { return }
-        if !ready {
+        guard ready != lastReady || receiver != lastReceiveReady || advertisedGeneration != generation else { return }
+        if (lastReady && !ready) || (lastReceiveReady && !receiver) {
             invalidate()
             revoke(reason: secure ? "secureInput" : "platformUnavailable")
         }
+        let flags: UInt16 = (ready ? 2 : 0) | (receiver ? 1 : 0)
         var result = KeyArcKvmPlatformResult(generation: 0, action_id: 0, epoch: 0,
-                                            screen_gen: generation, flags: ready ? 2 : 0, tag: 1, reserved: 0)
+                                            screen_gen: generation, flags: flags, tag: 1, reserved: 0)
         if keyarc_core_platform_result(handle, &result) == 0 {
             lastReady = ready
+            lastReceiveReady = receiver
             advertisedGeneration = generation
+            if topologyReady, let display = receiveDisplay {
+                send(["cmd": "platform_screen", "info": screenMetadata(display, generation: generation)])
+            }
             updateSwitching()
+        }
+    }
+
+    private func receiveAction(_ action: KeyArcKvmAction, at now: UInt64) {
+        let ticket = InputRouter.Lease(generation: action.generation, epoch: action.epoch)
+        if action.tag == 1 {
+            guard receiveReady, settings.receives, enabled, !stopping, let display = receiveDisplay,
+                  let edge = UInt8(exactly: action.a), let position = UInt16(exactly: action.b),
+                  UInt32(bitPattern: action.c) == topologyGeneration else {
+                acknowledge(action, false)
+                return
+            }
+            acknowledge(action, injector.prepare(ticket, edge: edge, position: position,
+                                                  display: display, settings: settings.edge))
+            return
+        }
+        let canRelease = inactive.isEmpty && (CGPreflightPostEventAccess() || AXIsProcessTrusted())
+            && !IsSecureEventInputEnabled()
+        guard action.tag == 5 ? canRelease : (receiveReady && settings.receives && enabled && !stopping) else {
+            advertisedGeneration = 0
+            acknowledge(action, false)
+            return
+        }
+        let (ok, returned) = injector.apply(action, topology: topology, settings: settings.edge, at: now)
+        acknowledge(action, ok)
+        if !ok { advertisedGeneration = 0 }
+        if let (side, position) = returned {
+            send(["cmd": "platform_edge", "generation": action.generation, "epoch": action.epoch,
+                  "edge": side.rawValue, "position": position])
         }
     }
 
@@ -537,7 +658,7 @@ final class KVMController {
                 return
             }
         case "enable":
-            guard emergencyCode.load(ordering: .acquiring) == 0 else { finish(7); return }
+            guard !settings.controls || emergencyCode.load(ordering: .acquiring) == 0 else { finish(7); return }
             coreID = send(["cmd": "enable"])
         case "pair", "switch":
             guard enabled, inactive.isEmpty else { finish(7); return }
@@ -577,14 +698,17 @@ final class KVMController {
     private func status() -> [String: Any] {
         var value = snapshot
         value["session"] = snapshot["state"] ?? "offline"
-        value["role"] = "controller"
+        value["role"] = settings.role
         value["enabled"] = enabled
         value["owner"] = cursor.owner.rawValue
-        value["mode"] = cursor.owner == .remote ? "remote" : (cursor.owner == .acquiring ? "transitioning" : "local")
-        value["activeDeviceId"] = cursor.owner == .remote ? (snapshot["peer"] ?? NSNull()) : NSNull()
+        let receiving = snapshot["mode"] as? String == "receiving"
+        value["mode"] = receiving ? "receiving" : cursor.owner == .remote ? "remote"
+            : (cursor.owner == .acquiring ? "transitioning" : "local")
+        value["activeDeviceId"] = cursor.owner == .remote || receiving ? (snapshot["peer"] ?? NSNull()) : NSNull()
+        value["displays"] = localDisplays()
         value["topologyReady"] = topologyReady
         value["displayGeneration"] = displayGeneration.load(ordering: .acquiring)
-        value["available"] = captureReady && enabled
+        value["available"] = (captureReady || receiveReady) && enabled
         value["permissions"] = ["capture": router.isRunning, "secureInput": IsSecureEventInputEnabled()]
         value["lastError"] = lastError as Any? ?? NSNull()
         return value
@@ -610,7 +734,7 @@ final class KVMController {
                 rebuildTopology()
             }
             if now >= nextReadiness {
-                nextReadiness = now + (capture == nil ? 100 : 20)
+                nextReadiness = now + (capture == nil && snapshot["mode"] as? String != "receiving" ? 100 : 20)
                 updateReadiness()
             }
             if cursor.owner == .restoring && now >= retryRestore { _ = restore(position: nil) }
@@ -654,7 +778,7 @@ final class KVMController {
                 // end rollback even if Quartz refused the single warp.
                 acknowledge(action, !valid || cursor.owner == .local)
                 if !restored { lastError = "cursorRestore" }
-            case 1, 4, 5: acknowledge(action, false)
+            case 1, 4, 5: receiveAction(action, at: now)
             case 100 where !stopping:
                 let json = Data(pollBuffer.prefix(required))
                 if let prompt = try? JSONDecoder().decode(Prompt.self, from: json), prompt.incoming {
@@ -862,7 +986,9 @@ final class KVMController {
             guard let self, !self.showPairInEditor() else { return }
             let alert = NSAlert()
             alert.messageText = "允许 \(prompt.peerName) 配对？"
-            alert.informativeText = "对方指纹：\(prompt.peerFingerprint)\n本机指纹：\(prompt.localFingerprint)"
+            let direction = ["both": "双方均可控制对方", "inbound": "对方可以控制本机",
+                             "outbound": "本机可以控制对方"][prompt.direction] ?? ""
+            alert.informativeText = "\(direction)\n对方指纹：\(prompt.peerFingerprint)\n本机指纹：\(prompt.localFingerprint)"
             alert.addButton(withTitle: "允许")
             alert.addButton(withTitle: "拒绝")
             self.panel = (prompt.id, alert.window)

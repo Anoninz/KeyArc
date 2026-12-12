@@ -1,0 +1,637 @@
+use crossbeam_queue::ArrayQueue;
+use keyarc_core::{
+    config::{Hotkeys, Modifier},
+    input::hid_to_windows,
+    session::Ticket,
+    wire::{HID_KEYBOARD, Input, KeyAction},
+};
+use keyarc_windows::{
+    capture_model::{CaptureRoute, Monitor, accepts_event, physical_key},
+    injector::Rect,
+};
+use std::{
+    cell::RefCell,
+    io,
+    mem::size_of,
+    ptr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        HiDpi::*,
+        Input::{KeyboardAndMouse::*, *},
+        WindowsAndMessaging::*,
+    },
+};
+
+use windows_sys::core::BOOL;
+
+const EMERGENCY_ID: i32 = 0x4b41;
+
+#[derive(Clone, Copy)]
+pub enum Record {
+    Input(u64, Input),
+    Switch(usize),
+    Motion(i32, i32),
+}
+
+struct Shared {
+    started: Instant,
+    serviced: AtomicU64,
+    capture: CaptureRoute,
+    ready: AtomicBool,
+    lost: AtomicBool,
+    stop: AtomicBool,
+    queue: ArrayQueue<Record>,
+    clip: Mutex<bool>,
+}
+
+impl Shared {
+    fn tick(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn lost(&self) {
+        self.capture.revoke();
+        self.lost.store(true, Ordering::Release);
+    }
+
+    fn push(&self, record: Record) {
+        if self.queue.push(record).is_err() && self.capture.generation() != 0 {
+            self.lost();
+        }
+    }
+
+    fn release(&self) -> bool {
+        self.capture.revoke();
+        let Ok(mut clip) = self.clip.lock() else {
+            return false;
+        };
+        if !*clip {
+            return true;
+        }
+        if unsafe { ClipCursor(ptr::null()) } == 0 {
+            return false;
+        }
+        *clip = false;
+        true
+    }
+}
+
+pub struct Capture {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+    pub hotkeys: Hotkeys,
+    targets: Vec<String>,
+    emergency_window: HWND,
+    hotkey_registered: bool,
+}
+
+fn modifier_mask(modifier: Modifier) -> u32 {
+    match modifier {
+        Modifier::Control => MOD_CONTROL,
+        Modifier::Option => MOD_ALT,
+        Modifier::Command => MOD_WIN,
+        Modifier::Shift => MOD_SHIFT,
+    }
+}
+
+impl Capture {
+    pub fn start(window: HWND, hotkeys: Hotkeys) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            started: Instant::now(),
+            serviced: AtomicU64::new(0),
+            capture: CaptureRoute::default(),
+            ready: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            queue: ArrayQueue::new(512),
+            clip: Mutex::new(false),
+        });
+        let shortcut = |key: &keyarc_core::config::Hotkey| {
+            (
+                key.hid,
+                key.mods
+                    .iter()
+                    .copied()
+                    .fold(0, |flags, m| flags | modifier_mask(m)),
+            )
+        };
+        let emergency = shortcut(&hotkeys.emergency);
+        let vk = hid_to_windows(emergency.0).map_or(0, |scan| unsafe {
+            MapVirtualKeyW(
+                u32::from(scan.make) | if scan.is_extended { 0xe000 } else { 0 },
+                MAPVK_VSC_TO_VK_EX,
+            )
+        });
+        let targets = hotkeys.switch.keys().cloned().collect();
+        let bindings = hotkeys.switch.values().map(shortcut).collect();
+        let hotkey_registered = vk != 0
+            && unsafe { RegisterHotKey(window, EMERGENCY_ID, emergency.1 | MOD_NOREPEAT, vk) } != 0;
+        let mut thread = None;
+        if hotkey_registered {
+            let worker = shared.clone();
+            thread = match thread::Builder::new()
+                .name("KeyArc capture".into())
+                .spawn(move || run(worker, emergency, bindings))
+            {
+                Ok(thread) => Some(thread),
+                Err(error) => {
+                    unsafe {
+                        UnregisterHotKey(window, EMERGENCY_ID);
+                    }
+                    return Err(error);
+                }
+            };
+        }
+        Ok(Self {
+            shared,
+            thread,
+            hotkeys,
+            targets,
+            emergency_window: window,
+            hotkey_registered,
+        })
+    }
+
+    pub fn emergency_message(id: usize) -> bool {
+        id == EMERGENCY_ID as usize
+    }
+
+    pub fn ready(&self) -> bool {
+        self.shared
+            .serviced
+            .store(self.shared.tick(), Ordering::Release);
+        self.hotkey_registered && self.shared.ready.load(Ordering::Acquire)
+    }
+
+    pub fn pop(&self) -> Option<Record> {
+        self.shared.queue.pop()
+    }
+
+    pub fn target(&self, index: usize) -> Option<&str> {
+        self.targets.get(index).map(String::as_str)
+    }
+
+    pub fn lost(&self) -> bool {
+        self.shared.lost.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn acquire(&self, point: POINT) -> bool {
+        if !self.ready() {
+            return false;
+        }
+        let Ok(mut clip) = self.shared.clip.lock() else {
+            return false;
+        };
+        if *clip {
+            return false;
+        }
+        let bounds = RECT {
+            left: point.x,
+            top: point.y,
+            right: point.x + 1,
+            bottom: point.y + 1,
+        };
+        if unsafe { ClipCursor(&bounds) } == 0 {
+            return false;
+        }
+        *clip = true;
+        self.shared.capture.prepare();
+        true
+    }
+
+    pub fn activate(&self, ticket: Ticket) -> bool {
+        if let Ok(clip) = self.shared.clip.lock()
+            && *clip
+            && self.ready()
+            && !self.shared.lost.load(Ordering::Acquire)
+        {
+            return self.shared.capture.activate(ticket.generation);
+        }
+        false
+    }
+
+    pub fn release_system_clip() -> bool {
+        unsafe { ClipCursor(ptr::null()) != 0 }
+    }
+
+    pub fn restore(&self) -> bool {
+        self.shared.release()
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if self.hotkey_registered {
+            unsafe { UnregisterHotKey(self.emergency_window, EMERGENCY_ID) };
+        }
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
+        }
+        for _ in 0..3 {
+            if self.shared.release() {
+                break;
+            }
+        }
+    }
+}
+
+struct Hooks {
+    shared: Arc<Shared>,
+    generation: u64,
+    keys: [bool; 256],
+    buttons: [bool; 5],
+    isolated_keys: [bool; 256],
+    isolated_buttons: [bool; 5],
+    local_keys: [bool; 256],
+    local_buttons: [bool; 5],
+    shortcuts: [bool; 256],
+    emergency: (u16, u32),
+    targets: Vec<(u16, u32)>,
+}
+
+impl Hooks {
+    fn update_mode(&mut self) -> u64 {
+        let generation = self.shared.capture.generation();
+        if generation != self.generation {
+            self.isolated_keys = self.keys;
+            self.isolated_buttons = self.buttons;
+            self.generation = generation;
+        }
+        generation
+    }
+
+    fn key(&mut self, usage: u16, up: bool) -> bool {
+        let generation = self.update_mode();
+        let index = usize::from(usage);
+        let old = self.keys[index];
+        self.keys[index] = !up;
+        if self.shortcuts[index] {
+            if up {
+                self.shortcuts[index] = false;
+            }
+            return true;
+        }
+        let groups = [
+            (0xe0, MOD_CONTROL),
+            (0xe1, MOD_SHIFT),
+            (0xe2, MOD_ALT),
+            (0xe3, MOD_WIN),
+        ];
+        let modifiers = groups.iter().fold(0, |flags, &(hid, bit)| {
+            flags
+                | if self.keys[hid] || self.keys[hid + 4] {
+                    bit
+                } else {
+                    0
+                }
+        });
+        if !up && !old {
+            if (usage, modifiers) == self.emergency && generation != 0 {
+                self.shared.lost();
+                self.shortcuts[index] = true;
+                return true;
+            }
+            if let Some(i) = self
+                .targets
+                .iter()
+                .position(|&binding| binding == (usage, modifiers))
+            {
+                self.shared.push(Record::Switch(i));
+                self.shortcuts[index] = true;
+                return true;
+            }
+        }
+        if self.isolated_keys[index] {
+            if up {
+                self.isolated_keys[index] = false;
+                // Preserve the local key-up if its original down was local.
+                return !std::mem::take(&mut self.local_keys[index]);
+            }
+            return true;
+        }
+        if generation != 0 {
+            let action = if up {
+                KeyAction::Up
+            } else if old {
+                KeyAction::Repeat
+            } else {
+                KeyAction::Down
+            };
+            self.shared.push(Record::Input(
+                generation,
+                Input::Key {
+                    page: HID_KEYBOARD,
+                    usage,
+                    action,
+                },
+            ));
+            return true;
+        }
+        self.local_keys[index] = !up;
+        false
+    }
+
+    fn button(&mut self, button: u8, down: bool) -> bool {
+        let generation = self.update_mode();
+        let index = usize::from(button - 1);
+        self.buttons[index] = down;
+        if self.isolated_buttons[index] {
+            if !down {
+                self.isolated_buttons[index] = false;
+                return !std::mem::take(&mut self.local_buttons[index]);
+            }
+            return true;
+        }
+        if generation != 0 {
+            self.shared
+                .push(Record::Input(generation, Input::Button { button, down }));
+            return true;
+        }
+        self.local_buttons[index] = down;
+        false
+    }
+}
+
+thread_local! { static HOOKS: RefCell<Option<Hooks>> = const { RefCell::new(None) }; }
+
+unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let data = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        if accepts_event(data.flags, LLKHF_INJECTED, data.dwExtraInfo) {
+            let blocked = HOOKS.with_borrow_mut(|state| {
+                state.as_mut().is_some_and(|hooks| {
+                    if let Some(key) = physical_key(data.scanCode, data.flags & LLKHF_EXTENDED != 0)
+                    {
+                        hooks.key(key, data.flags & LLKHF_UP != 0)
+                    } else {
+                        hooks.shared.capture.generation() != 0
+                    }
+                })
+            });
+            if blocked {
+                return 1;
+            }
+        }
+    }
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let data = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+        if accepts_event(data.flags, LLMHF_INJECTED, data.dwExtraInfo) {
+            let high = (data.mouseData >> 16) as u16;
+            let msg = wparam as u32;
+            let blocked = HOOKS.with_borrow_mut(|state| {
+                state.as_mut().is_some_and(|hooks| {
+                    let generation = hooks.update_mode();
+                    let button = match msg {
+                        WM_LBUTTONDOWN => Some((1, true)),
+                        WM_LBUTTONUP => Some((1, false)),
+                        WM_RBUTTONDOWN => Some((2, true)),
+                        WM_RBUTTONUP => Some((2, false)),
+                        WM_MBUTTONDOWN => Some((3, true)),
+                        WM_MBUTTONUP => Some((3, false)),
+                        WM_XBUTTONDOWN | WM_XBUTTONUP if high == 1 || high == 2 => {
+                            Some((high as u8 + 3, msg == WM_XBUTTONDOWN))
+                        }
+                        _ => None,
+                    };
+                    if let Some((id, down)) = button {
+                        return hooks.button(id, down);
+                    }
+                    if generation != 0 && matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+                        let units = i32::from(high as i16);
+                        let (x, y) = if msg == WM_MOUSEHWHEEL {
+                            (units, 0)
+                        } else {
+                            (0, units)
+                        };
+                        hooks
+                            .shared
+                            .push(Record::Input(generation, Input::Wheel { x, y }));
+                    }
+                    generation != 0
+                })
+            });
+            if blocked {
+                return 1;
+            }
+        }
+    }
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+unsafe extern "system" fn input_window(
+    window: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_INPUT {
+        let mut raw = RAWINPUT::default();
+        let mut size = size_of::<RAWINPUT>() as u32;
+        if unsafe {
+            GetRawInputData(
+                lparam as HRAWINPUT,
+                RID_INPUT,
+                (&mut raw as *mut RAWINPUT).cast(),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        } == size
+            && raw.header.dwType == RIM_TYPEMOUSE
+            && !raw.header.hDevice.is_null()
+        {
+            let data = unsafe { raw.data.mouse };
+            if data.usFlags & MOUSE_MOVE_ABSOLUTE == 0
+                && data.ulExtraInformation as usize != keyarc_windows::capture_model::EXTRA_INFO
+                && (data.lLastX != 0 || data.lLastY != 0)
+            {
+                HOOKS.with_borrow_mut(|state| {
+                    if let Some(hooks) = state.as_mut() {
+                        let generation = hooks.update_mode();
+                        let (dx, dy) = (data.lLastX, data.lLastY);
+                        hooks.shared.push(if generation == 0 {
+                            Record::Motion(dx, dy)
+                        } else {
+                            Record::Input(generation, Input::Move { dx, dy })
+                        });
+                    }
+                });
+            }
+        }
+    }
+    unsafe { DefWindowProcW(window, msg, wparam, lparam) }
+}
+
+fn run(shared: Arc<Shared>, emergency: (u16, u32), targets: Vec<(u16, u32)>) {
+    unsafe {
+        let module = GetModuleHandleW(ptr::null());
+        let name = windows_sys::w!("KeyArc.Capture");
+        let class = WNDCLASSW {
+            hInstance: module,
+            lpszClassName: name,
+            lpfnWndProc: Some(input_window),
+            ..WNDCLASSW::default()
+        };
+        RegisterClassW(&class);
+        let window = CreateWindowExW(
+            0,
+            name,
+            name,
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            ptr::null_mut(),
+            module,
+            ptr::null(),
+        );
+        if window.is_null() {
+            return;
+        }
+        let mut keys = [false; 256];
+        for (hid, down) in keys.iter_mut().enumerate() {
+            if let Some(scan) = hid_to_windows(hid as u16) {
+                let code = u32::from(scan.make) | if scan.is_extended { 0xe000 } else { 0 };
+                let vk = MapVirtualKeyW(code, MAPVK_VSC_TO_VK_EX);
+                *down = vk != 0 && GetAsyncKeyState(vk as i32) < 0;
+            }
+        }
+        let buttons = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+            .map(|vk| GetAsyncKeyState(i32::from(vk)) < 0);
+        HOOKS.with_borrow_mut(|slot| {
+            *slot = Some(Hooks {
+                shared: shared.clone(),
+                keys,
+                buttons,
+                isolated_keys: [false; 256],
+                isolated_buttons: [false; 5],
+                local_keys: keys,
+                local_buttons: buttons,
+                shortcuts: [false; 256],
+                generation: 0,
+                emergency,
+                targets,
+            })
+        });
+        let device = |flags, window| RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: 2,
+            dwFlags: flags,
+            hwndTarget: window,
+        };
+        let registered = RegisterRawInputDevices(
+            &device(RIDEV_INPUTSINK, window),
+            1,
+            size_of::<RAWINPUTDEVICE>() as u32,
+        ) != 0;
+        let key_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0);
+        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0);
+        if registered && !key_hook.is_null() && !mouse_hook.is_null() {
+            shared.ready.store(true, Ordering::Release);
+            while !shared.stop.load(Ordering::Acquire) {
+                let mut msg = MSG::default();
+                for _ in 0..128 {
+                    if PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                        break;
+                    }
+                    DispatchMessageW(&msg);
+                }
+                if shared
+                    .tick()
+                    .saturating_sub(shared.serviced.load(Ordering::Acquire))
+                    > 250
+                {
+                    if shared.capture.generation() != 0 {
+                        shared.lost();
+                    }
+                    let _ = shared.release();
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        shared.ready.store(false, Ordering::Release);
+        let _ = shared.release();
+        if !key_hook.is_null() {
+            UnhookWindowsHookEx(key_hook);
+        }
+        if !mouse_hook.is_null() {
+            UnhookWindowsHookEx(mouse_hook);
+        }
+        if registered {
+            RegisterRawInputDevices(
+                &device(RIDEV_REMOVE, ptr::null_mut()),
+                1,
+                size_of::<RAWINPUTDEVICE>() as u32,
+            );
+        }
+        DestroyWindow(window);
+        UnregisterClassW(name, module);
+    }
+}
+
+pub fn monitors() -> Vec<(String, HMONITOR, Monitor)> {
+    unsafe extern "system" fn collect(
+        handle: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let list = unsafe { &mut *(data as *mut Vec<(String, HMONITOR, Monitor)>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo) } == 0 {
+            return 1;
+        }
+        let mut dpi = 96;
+        let mut dpi_y = 96;
+        if unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) } < 0 {
+            dpi = 96;
+        }
+        let rect = info.monitorInfo.rcMonitor;
+        let end = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        list.push((
+            String::from_utf16_lossy(&info.szDevice[..end]),
+            handle,
+            Monitor {
+                rect: Rect {
+                    x: rect.left,
+                    y: rect.top,
+                    width: rect.right - rect.left,
+                    height: rect.bottom - rect.top,
+                },
+                dpi,
+            },
+        ));
+        1
+    }
+    let mut list: Vec<(String, HMONITOR, Monitor)> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            ptr::null_mut(),
+            ptr::null(),
+            Some(collect),
+            (&mut list as *mut _) as LPARAM,
+        );
+    }
+    list
+}

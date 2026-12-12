@@ -5,9 +5,8 @@ use super::{
     PlatformResult, Ticket,
 };
 use crate::{
-    config::Role,
     input::{InputQueue, Pressed, RELIABLE_LIMIT, RELIABLE_MAX_AGE},
-    wire::{Input, Message, Reason},
+    wire::{self, Input, Message, Reason},
 };
 use std::{
     collections::VecDeque,
@@ -77,6 +76,15 @@ impl Lease {
     }
 }
 
+pub(super) struct EpochRequest {
+    conn: u64,
+    token: u64,
+    request: u64,
+    edge: u8,
+    position: u16,
+    deadline: Instant,
+}
+
 pub(super) struct Debt {
     conn: u64,
     generation: u64,
@@ -88,6 +96,10 @@ pub(super) struct Debt {
 }
 
 impl Engine {
+    pub(super) fn receiver_input_pending(&self) -> bool {
+        self.debt.is_some() || self.lease.as_ref().is_some_and(|lease| !lease.controller())
+    }
+
     pub fn platform_changed(
         &mut self,
         ready: bool,
@@ -107,6 +119,16 @@ impl Engine {
         self.local_ready = ready;
         self.local_control = can_capture;
         self.screen_gen = screen_gen;
+        if display_changed
+            && self
+                .local_screen
+                .is_some_and(|info| info.screen_gen != screen_gen)
+        {
+            self.local_screen = None;
+        }
+        if display_changed || !can_capture {
+            self.cancel_epoch_request(None, Outcome::Platform);
+        }
         if should_return {
             self.end_lease(
                 if display_changed {
@@ -125,9 +147,25 @@ impl Engine {
         }
     }
 
+    pub fn screen_changed(&mut self, info: wire::ScreenInfo) {
+        if !info.valid() || info.screen_gen != self.screen_gen {
+            return;
+        }
+        self.local_screen = Some(info);
+        for connection in &self.links {
+            if connection.ready_since.is_some()
+                && connection.supports(wire::SCREEN_INFO)
+                && self.receive_allowed(connection)
+            {
+                let _ = connection.send(0, Message::ScreenInfo(info));
+            }
+        }
+    }
+
     pub(super) fn send_readiness(&self, connection: &Connection) -> Result<(), Failure> {
+        let can_receive = self.receive_allowed(connection);
         let available =
-            self.config.role == Role::Receiver && self.local_ready && self.debt.is_none();
+            can_receive && self.local_ready && self.debt.is_none() && self.restoring.is_none();
         connection.send(
             0,
             Message::ReadyState {
@@ -139,7 +177,36 @@ impl Engine {
                     Reason::Desktop as u8
                 },
             },
-        )
+        )?;
+        if can_receive
+            && connection.supports(wire::SCREEN_INFO)
+            && let Some(info) = self.local_screen
+        {
+            connection.send(0, Message::ScreenInfo(info))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn link_busy(&self, link: u64) -> bool {
+        self.lease.as_ref().is_some_and(|lease| lease.conn == link)
+            || self
+                .epoch_request
+                .as_ref()
+                .is_some_and(|pending| pending.conn == link)
+            || self.debt.as_ref().is_some_and(|debt| debt.conn == link)
+            || self.links.iter().any(|other| {
+                other.id == link
+                    && (other.granted_epoch.is_some() || other.awaiting_release.is_some())
+            })
+    }
+
+    pub(super) fn cancel_epoch_request(&mut self, id: Option<u64>, outcome: Outcome) {
+        if let Some(pending) = self
+            .epoch_request
+            .take_if(|pending| id.is_none_or(|id| pending.request == id))
+        {
+            self.complete(pending.request, outcome);
+        }
     }
 
     pub(super) fn switch(
@@ -153,7 +220,7 @@ impl Engine {
         if edge > 4 {
             return Outcome::Invalid;
         }
-        if self.config.role != Role::Controller || !self.local_control || self.restoring.is_some() {
+        if !self.config.role.controls() || !self.local_control || self.restoring.is_some() {
             return Outcome::Platform;
         }
         if let Some(lease) = &self.lease {
@@ -164,18 +231,48 @@ impl Engine {
                 Outcome::Busy
             };
         }
-        let Some(connection) = self
+        if self.epoch_request.is_some() || self.debt.is_some() {
+            return Outcome::Busy;
+        }
+        let Some(index) = self
             .links
-            .iter_mut()
-            .find(|link| link.peer() == Some(target) && link.ready_since.is_some())
+            .iter()
+            .position(|link| link.peer() == Some(target) && link.ready_since.is_some())
         else {
             return Outcome::Offline;
         };
+        let connection = &self.links[index];
+        if !self.capture_allowed(connection) {
+            return Outcome::Unauthorized;
+        }
         let Some(ready) = connection.ready.filter(|ready| ready.available) else {
             return Outcome::Platform;
         };
-        if connection.awaiting_release.is_some() {
+        if self.competing_link(connection.id, target)
+            || connection.awaiting_release.is_some()
+            || connection
+                .granted_epoch
+                .is_some_and(|(_, until)| now < until)
+        {
             return Outcome::Busy;
+        }
+        let conn = connection.id;
+        if !connection.dialer() {
+            let token = self.id();
+            let connection = &self.links[index];
+            if connection.send(0, Message::EpochRequest(token)).is_err() {
+                connection.transport.cancel();
+                return Outcome::Transport;
+            }
+            self.epoch_request = Some(EpochRequest {
+                conn,
+                token,
+                request,
+                edge,
+                position,
+                deadline: now + LEASE_TIMEOUT,
+            });
+            return Outcome::Ok;
         }
         let Some(epoch) = connection.max_epoch.checked_add(1) else {
             connection.transport.cancel();
@@ -195,25 +292,141 @@ impl Engine {
             connection.transport.cancel();
             return Outcome::Transport;
         }
-        connection.max_epoch = epoch;
-        let conn = connection.id;
+        self.links[index].max_epoch = epoch;
+        self.begin_capture(conn, target, epoch, request, edge, now + LEASE_TIMEOUT);
+        Outcome::Ok
+    }
+
+    fn begin_capture(
+        &mut self,
+        conn: u64,
+        peer: Uuid,
+        epoch: u32,
+        request: u64,
+        edge: u8,
+        deadline: Instant,
+    ) {
         let generation = self.id();
         self.remote_release = None;
         self.lease = Some(Lease {
-            peer: target,
+            peer,
             conn,
             generation,
             epoch,
             edge,
             phase: Phase::AwaitReady,
             request,
-            deadline: now + LEASE_TIMEOUT,
+            deadline,
             pressed: Pressed::default(),
             outbound: InputQueue::default(),
             incoming: VecDeque::new(),
             inflight: None,
         });
-        Outcome::Ok
+    }
+
+    fn grant_epoch(
+        &mut self,
+        connection: &mut Connection,
+        token: u64,
+        now: Instant,
+    ) -> Result<(), Failure> {
+        if token == 0 || !connection.dialer() || !connection.supports(wire::NON_DIALER_EPOCH) {
+            return Err(Failure::Protocol);
+        }
+        let peer = connection.peer().ok_or(Failure::Auth)?;
+        let can_grant = self.receive_allowed(connection)
+            && self.local_ready
+            && self.lease.is_none()
+            && self.restoring.is_none()
+            && self.debt.is_none()
+            && self.epoch_request.is_none()
+            && self.pending_pair.is_none()
+            && connection.awaiting_release.is_none()
+            && !connection
+                .granted_epoch
+                .is_some_and(|(_, until)| now < until)
+            && !self.competing_link(connection.id, peer);
+        let epoch = if can_grant {
+            connection
+                .max_epoch
+                .checked_add(1)
+                .ok_or(Failure::Protocol)?
+        } else {
+            0
+        };
+        connection.send(
+            0,
+            Message::EpochGrant {
+                request_id: token,
+                granted_epoch: epoch,
+            },
+        )?;
+        if epoch != 0 {
+            connection.max_epoch = epoch;
+            connection.granted_epoch = Some((epoch, now + LEASE_TIMEOUT));
+        }
+        Ok(())
+    }
+
+    fn accept_grant(
+        &mut self,
+        connection: &mut Connection,
+        token: u64,
+        epoch: u32,
+        now: Instant,
+    ) -> Result<(), Failure> {
+        if token == 0 || connection.dialer() || !connection.supports(wire::NON_DIALER_EPOCH) {
+            return Err(Failure::Protocol);
+        }
+        if epoch != 0 {
+            if connection.max_epoch.checked_add(1) != Some(epoch) {
+                return Err(Failure::Protocol);
+            }
+            connection.max_epoch = epoch;
+        }
+        let Some(pending) = self
+            .epoch_request
+            .take_if(|p| p.token == token && p.conn == connection.id)
+        else {
+            return Ok(());
+        };
+        let peer = connection.peer().ok_or(Failure::Auth)?;
+        if epoch == 0
+            || self.lease.is_some()
+            || self.debt.is_some()
+            || self.restoring.is_some()
+            || self.competing_link(connection.id, peer)
+        {
+            self.complete(pending.request, Outcome::Busy);
+        } else if now >= pending.deadline {
+            self.complete(pending.request, Outcome::TimedOut);
+        } else if let Some(ready) = connection.ready.filter(|ready| ready.available)
+            && self.local_control
+            && self.capture_allowed(connection)
+        {
+            if let Err(error) = connection.send(
+                epoch,
+                Message::Enter {
+                    edge: pending.edge,
+                    position: pending.position,
+                    screen_gen: ready.screen_gen,
+                },
+            ) {
+                self.complete(pending.request, Outcome::Transport);
+                return Err(error);
+            }
+            self.begin_capture(
+                connection.id,
+                peer,
+                epoch,
+                pending.request,
+                pending.edge,
+                pending.deadline,
+            );
+        } else {
+            self.complete(pending.request, Outcome::Platform);
+        }
+        Ok(())
     }
 
     pub(super) fn receive_session(
@@ -237,12 +450,14 @@ impl Engine {
                     available: state == 1,
                     screen_gen,
                 });
-                if self.config.role == Role::Controller
-                    && (state != 1 || changed)
+                if changed {
+                    connection.peer_screen = None;
+                }
+                if (state != 1 || changed)
                     && self
                         .lease
                         .as_ref()
-                        .is_some_and(|lease| lease.conn == connection.id)
+                        .is_some_and(|lease| lease.conn == connection.id && lease.controller())
                 {
                     let reason = if changed {
                         Reason::Display
@@ -264,15 +479,31 @@ impl Engine {
             } => {
                 return self.enter(connection, epoch, edge, position, screen_gen, now);
             }
-            // M1 neither emits nor advertises non-dialer epochs.
-            Message::EpochRequest(_) | Message::EpochGrant { .. } => return Err(Failure::Protocol),
+            Message::EpochRequest(token) => return self.grant_epoch(connection, token, now),
+            Message::EpochGrant {
+                request_id,
+                granted_epoch,
+            } => return self.accept_grant(connection, request_id, granted_epoch, now),
+            Message::ScreenInfo(info) => {
+                if !connection.supports(wire::SCREEN_INFO) {
+                    return Err(Failure::Protocol);
+                }
+                if self.capture_allowed(connection)
+                    && connection
+                        .ready
+                        .is_some_and(|ready| ready.screen_gen == info.screen_gen)
+                {
+                    connection.peer_screen = Some(info);
+                }
+                return Ok(());
+            }
             _ => {}
         }
         if epoch == 0 || epoch > connection.max_epoch {
             return Err(Failure::Protocol);
         }
         if let Message::Released(status) = message {
-            if self.config.role != Role::Controller {
+            if !self.capture_allowed(connection) {
                 return Err(Failure::Protocol);
             }
             if connection
@@ -295,9 +526,7 @@ impl Engine {
             .is_some_and(|lease| lease.conn == connection.id && lease.epoch == epoch);
         if !active {
             return match message {
-                Message::Leave(_) | Message::ReleaseAll(_)
-                    if self.config.role == Role::Receiver =>
-                {
+                Message::Leave(_) | Message::ReleaseAll(_) if self.receive_allowed(connection) => {
                     if !self
                         .debt
                         .as_ref()
@@ -307,23 +536,24 @@ impl Engine {
                     }
                     Ok(())
                 }
-                Message::Input(_) if self.config.role == Role::Receiver => Ok(()),
+                Message::Input(_) if self.receive_allowed(connection) => Ok(()),
                 Message::EnterReady(_) | Message::ActiveAck | Message::EdgeReturn { .. }
-                    if self.config.role == Role::Controller =>
+                    if self.capture_allowed(connection) =>
                 {
                     Ok(())
                 }
                 _ => Err(Failure::Protocol),
             };
         }
+        let controller = self.lease.as_ref().is_some_and(Lease::controller);
         match message {
-            Message::Leave(_) | Message::ReleaseAll(_) if self.config.role == Role::Receiver => {
+            Message::Leave(_) | Message::ReleaseAll(_) if !controller => {
                 self.end_lease(Reason::User, now, false);
                 // Keep the connection and emit RELEASED from the debt state,
                 // after the platform has acknowledged each key/button up.
                 Ok(())
             }
-            Message::EdgeReturn { edge, position } if self.config.role == Role::Controller => {
+            Message::EdgeReturn { edge, position } if controller => {
                 let lease = self.lease.as_ref().ok_or(Failure::Protocol)?;
                 if lease.phase != Phase::Remote || (lease.edge != 4 && lease.edge != edge) {
                     return Err(Failure::Protocol);
@@ -332,7 +562,7 @@ impl Engine {
                 connection.awaiting_release = Some((epoch, now + LEASE_TIMEOUT));
                 connection.send(epoch, Message::ReleaseAll(Reason::User as u8))
             }
-            Message::EnterReady(result) if self.config.role == Role::Controller => {
+            Message::EnterReady(result) if controller => {
                 let lease = self
                     .lease
                     .as_ref()
@@ -361,7 +591,7 @@ impl Engine {
                 }
                 Ok(())
             }
-            Message::Activate if self.config.role == Role::Receiver => {
+            Message::Activate if !controller => {
                 let lease = self
                     .lease
                     .as_mut()
@@ -373,7 +603,7 @@ impl Engine {
                 lease.phase = Phase::Receiving;
                 connection.send(epoch, Message::ActiveAck)
             }
-            Message::ActiveAck if self.config.role == Role::Controller => {
+            Message::ActiveAck if controller => {
                 let lease = self
                     .lease
                     .as_mut()
@@ -384,7 +614,7 @@ impl Engine {
                 self.complete(request, Outcome::Ok);
                 Ok(())
             }
-            Message::Input(input) if self.config.role == Role::Receiver => {
+            Message::Input(input) if !controller => {
                 let lease = self
                     .lease
                     .as_mut()
@@ -412,14 +642,44 @@ impl Engine {
         screen_gen: u32,
         now: Instant,
     ) -> Result<(), Failure> {
-        if self.config.role != Role::Receiver || connection.intent.is_some() {
-            return Err(Failure::Protocol);
+        if !self.receive_allowed(connection) {
+            return Err(Failure::Auth);
         }
-        if connection.max_epoch.checked_add(1) != Some(epoch) {
-            return Err(Failure::Protocol);
+        if connection.dialer() {
+            match connection.granted_epoch.take() {
+                Some((granted, until)) if granted == epoch && now < until => {}
+                Some((granted, _)) if granted == epoch => {
+                    return connection.send(epoch, Message::EnterReady(1));
+                }
+                previous => {
+                    connection.granted_epoch = previous;
+                    if epoch <= connection.max_epoch {
+                        return Ok(());
+                    }
+                    return Err(Failure::Protocol);
+                }
+            }
+        } else {
+            if connection.max_epoch.checked_add(1) != Some(epoch) {
+                return Err(Failure::Protocol);
+            }
+            connection.max_epoch = epoch;
+            if self
+                .epoch_request
+                .as_ref()
+                .is_some_and(|pending| pending.conn == connection.id)
+            {
+                self.cancel_epoch_request(None, Outcome::Busy);
+            }
         }
-        connection.max_epoch = epoch;
-        let result = if self.lease.is_some() || self.debt.is_some() {
+        let peer = connection.peer().ok_or(Failure::Auth)?;
+        let result = if self.lease.is_some()
+            || self.debt.is_some()
+            || self.restoring.is_some()
+            || self.epoch_request.is_some()
+            || self.pending_pair.is_some()
+            || self.competing_link(connection.id, peer)
+        {
             1
         } else if !self.local_ready {
             2
@@ -433,7 +693,6 @@ impl Engine {
         }
         let generation = self.id();
         let ticket = self.ticket(generation, epoch);
-        let peer = connection.peer().ok_or(Failure::Auth)?;
         self.emit(Event::Platform {
             ticket,
             action: PlatformAction::PrepareReceiver {
@@ -577,6 +836,13 @@ impl Engine {
     }
 
     pub(super) fn tick_lease(&mut self, now: Instant) {
+        if self
+            .epoch_request
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline)
+        {
+            self.cancel_epoch_request(None, Outcome::TimedOut);
+        }
         let waiters = std::mem::take(&mut self.return_waiters);
         for (request, deadline) in waiters {
             if now >= deadline {
@@ -740,6 +1006,13 @@ impl Engine {
 
     pub(super) fn close_lease_for(&mut self, connection: u64, now: Instant) {
         if self
+            .epoch_request
+            .as_ref()
+            .is_some_and(|pending| pending.conn == connection)
+        {
+            self.cancel_epoch_request(None, Outcome::Transport);
+        }
+        if self
             .lease
             .as_ref()
             .is_some_and(|lease| lease.conn == connection)
@@ -749,6 +1022,7 @@ impl Engine {
     }
 
     pub(super) fn end_lease(&mut self, reason: Reason, now: Instant, notify: bool) {
+        self.cancel_epoch_request(None, Outcome::Cancelled);
         self.end_lease_at(reason, now, notify, None);
     }
 
@@ -827,6 +1101,24 @@ impl Engine {
                 }
             }
         }
+    }
+
+    pub fn edge_return_for(
+        &mut self,
+        generation: u64,
+        epoch: u32,
+        edge: u8,
+        position: u16,
+        now: Instant,
+    ) -> Outcome {
+        if !self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.generation == generation && lease.epoch == epoch)
+        {
+            return Outcome::Offline;
+        }
+        self.edge_return(edge, position, now)
     }
 
     pub fn edge_return(&mut self, edge: u8, position: u16, now: Instant) -> Outcome {

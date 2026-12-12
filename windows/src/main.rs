@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod capture;
+#[cfg(windows)]
 mod editor;
 #[cfg(windows)]
 mod login;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::Role;
 
 struct TestMachine {
     engine: Engine,
@@ -33,12 +34,7 @@ impl TestMachine {
             Some("127.0.0.1:0".parse().unwrap()),
         )
         .unwrap();
-        engine.platform_changed(
-            role == Role::Receiver,
-            role == Role::Controller,
-            1,
-            Instant::now(),
-        );
+        engine.platform_changed(role.receives(), role.controls(), 1, Instant::now());
         Self {
             engine,
             id,
@@ -524,4 +520,367 @@ fn editor_settings_are_revisioned_and_invalid_hotkeys_do_not_replace_config() {
     assert_eq!(left.complete(302), Some(Outcome::Busy));
     assert_eq!(left.complete(303), Some(Outcome::Invalid));
     assert_eq!(left.engine.configuration(), &before);
+}
+
+fn pair_roles(left: &mut TestMachine, right: &mut TestMachine) {
+    if right.engine.config.role.controls() {
+        right
+            .engine
+            .config
+            .devices
+            .entry(left.id)
+            .or_default()
+            .manual_endpoints
+            .push(left.engine.listening().unwrap().to_string());
+    }
+    let id = begin_pair(left, right);
+    right
+        .engine
+        .command(2, Command::Approve { id, allow: true }, Instant::now());
+    pump_until(left, right, |left, right| {
+        left.complete(1) == Some(Outcome::Ok)
+            && right.complete(2) == Some(Outcome::Ok)
+            && left.engine.snapshot().peer_ready
+            && right.engine.snapshot().state == SessionState::Ready
+    });
+}
+
+fn test_switch(machine: &mut TestMachine, peer: Uuid, request: u64) {
+    machine.engine.command(
+        request,
+        Command::Switch {
+            target: peer,
+            edge: 2,
+            position: 0x8800,
+        },
+        Instant::now(),
+    );
+}
+
+fn check_lease(controller: &mut TestMachine, receiver: &mut TestMachine, request: u64, epoch: u32) {
+    pump_until(controller, receiver, |left, right| {
+        left.complete(request) == Some(Outcome::Ok)
+            && matches!(right.engine.snapshot().input, InputMode::Receiving { epoch: current, .. } if current == epoch)
+    });
+    let state = controller.engine.snapshot();
+    assert_eq!(
+        state.input,
+        InputMode::Remote {
+            peer: receiver.id,
+            epoch
+        }
+    );
+    let key = Input::Key {
+        page: wire::HID_KEYBOARD,
+        usage: 0xe0,
+        action: wire::KeyAction::Down,
+    };
+    controller
+        .engine
+        .accept_input(state.generation, epoch, key, Instant::now());
+    pump_until(controller, receiver, |_, right| {
+        right.injected.last() == Some(&key)
+    });
+    receiver.engine.emergency_return(Instant::now());
+    let up = Input::Key {
+        page: wire::HID_KEYBOARD,
+        usage: 0xe0,
+        action: wire::KeyAction::Up,
+    };
+    pump_until(controller, receiver, |left, right| {
+        left.engine.snapshot().input == InputMode::Local
+            && !left.engine.snapshot().release_pending
+            && right.engine.snapshot().input == InputMode::Local
+            && !right.engine.snapshot().release_pending
+            && right.released.last() == Some(&up)
+    });
+}
+
+#[test]
+fn both_roles_reuse_one_tls_session_for_either_direction_and_report_logical_screen() {
+    let mut a = TestMachine::new(Role::Both);
+    let mut b = TestMachine::new(Role::Both);
+    let screen = wire::ScreenInfo {
+        screen_gen: 1,
+        logical_width: 1920,
+        logical_height: 1080,
+        scale_percent: 200,
+        physical_width: 3840,
+        physical_height: 2160,
+        display_count: 2,
+    };
+    b.engine.screen_changed(screen);
+    pair_roles(&mut a, &mut b);
+    for (machine, peer) in [(&a, b.id), (&b, a.id)] {
+        let trust = &machine.engine.peers()[&peer];
+        assert!(trust.inbound_control && trust.outbound_control);
+    }
+    pump_until(&mut a, &mut b, |a, _| {
+        a.engine.snapshot().peer_screen == Some(screen)
+    });
+    let snapshot = serde_json::to_value(a.engine.snapshot()).unwrap();
+    assert_eq!(snapshot["peerScreen"]["logicalWidth"], 1920);
+    assert_eq!(snapshot["peerScreen"]["scalePercent"], 200);
+    assert_eq!(snapshot["peerScreen"]["physicalWidth"], 3840);
+    assert_eq!(snapshot["peerScreen"]["displayCount"], 2);
+
+    let a_id = a.id;
+    let b_id = b.id;
+    let a_dialer = a
+        .engine
+        .links
+        .iter()
+        .any(|l| l.ready_since.is_some() && l.dialer());
+    let (dialer, listener, caller_id, listener_id) = if a_dialer {
+        (&mut a, &mut b, a_id, b_id)
+    } else {
+        (&mut b, &mut a, b_id, a_id)
+    };
+    let link = dialer
+        .engine
+        .links
+        .iter()
+        .find(|l| l.ready_since.is_some())
+        .unwrap()
+        .id;
+    test_switch(dialer, listener_id, 3);
+    check_lease(dialer, listener, 3, 1);
+    test_switch(listener, caller_id, 4);
+    assert!(listener.engine.epoch_request.is_some());
+    check_lease(listener, dialer, 4, 2);
+    assert_eq!(
+        dialer
+            .engine
+            .links
+            .iter()
+            .find(|l| l.ready_since.is_some())
+            .unwrap()
+            .id,
+        link
+    );
+}
+
+#[test]
+fn simultaneous_dials_keep_small_uuid_and_simultaneous_switch_keeps_dialer_lease() {
+    let mut a = TestMachine::new(Role::Both);
+    let mut b = TestMachine::new(Role::Both);
+    TrustStore::new(a.trust.clone())
+        .allow(b.id, Peer::paired("B".into(), b.pin, true, true).unwrap())
+        .unwrap();
+    TrustStore::new(b.trust.clone())
+        .allow(a.id, Peer::paired("A".into(), a.pin, true, true).unwrap())
+        .unwrap();
+    let a_endpoint = a.endpoint();
+    let b_endpoint = b.endpoint();
+    let a_id = a.id;
+    let b_id = b.id;
+    let now = Instant::now();
+    a.engine.command(
+        10,
+        Command::Connect {
+            peer: b_id,
+            endpoint: Some(b_endpoint),
+        },
+        now,
+    );
+    b.engine.command(
+        20,
+        Command::Connect {
+            peer: a_id,
+            endpoint: Some(a_endpoint),
+        },
+        now,
+    );
+    // Start both outgoing transports before either service can accept a socket.
+    a.engine.service_reconnect(now);
+    b.engine.service_reconnect(now);
+    assert!(a.engine.links.iter().any(Connection::dialer));
+    assert!(b.engine.links.iter().any(Connection::dialer));
+    pump_until(&mut a, &mut b, |a, b| {
+        a.engine.links.len() == 1
+            && b.engine.links.len() == 1
+            && a.engine.snapshot().peer_ready
+            && b.engine.snapshot().peer_ready
+            && a.engine.links[0].dialer() == (a_id < b_id)
+            && b.engine.links[0].dialer() == (b_id < a_id)
+    });
+    let (dialer, listener, dialer_id, listener_id) = if a_id < b_id {
+        (&mut a, &mut b, a_id, b_id)
+    } else {
+        (&mut b, &mut a, b_id, a_id)
+    };
+    test_switch(listener, dialer_id, 22);
+    test_switch(dialer, listener_id, 11);
+    pump_until(dialer, listener, |dialer, listener| {
+        dialer.complete(11) == Some(Outcome::Ok) && listener.complete(22) == Some(Outcome::Busy)
+    });
+    test_switch(listener, dialer_id, 23);
+    assert_eq!(
+        listener.engine.snapshot().input,
+        InputMode::Receiving {
+            peer: dialer_id,
+            epoch: 1
+        }
+    );
+    check_lease(dialer, listener, 11, 1);
+}
+
+#[test]
+fn m1_receiver_negotiates_only_legacy_frames_and_m2_can_still_control_it() {
+    let mut controller = TestMachine::new(Role::Both);
+    let mut legacy = TestMachine::new(Role::Receiver);
+    legacy.engine.extensions = 0;
+    pair_roles(&mut controller, &mut legacy);
+    let remote = controller
+        .engine
+        .links
+        .iter()
+        .find(|l| l.ready_since.is_some())
+        .unwrap();
+    assert!(!remote.supports(wire::NON_DIALER_EPOCH | wire::SCREEN_INFO));
+    assert!(remote.dialer());
+    assert!(!controller.engine.peers()[&legacy.id].inbound_control);
+    controller.pump();
+    test_switch(&mut controller, legacy.id, 3);
+    check_lease(&mut controller, &mut legacy, 3, 1);
+    assert_eq!(controller.engine.snapshot().peer_screen, None);
+}
+
+#[test]
+fn controller_only_can_send_to_receiver_only_with_m2_caps() {
+    let (mut windows, mut mac) = pair_and_ready();
+    test_switch(&mut windows, mac.id, 3);
+    check_lease(&mut windows, &mut mac, 3, 1);
+    assert!(mac.engine.peers()[&windows.id].inbound_control);
+    assert!(!mac.engine.peers()[&windows.id].outbound_control);
+}
+
+#[test]
+fn receiving_and_pairing_confirmation_are_mutually_exclusive() {
+    let (mut controller, mut receiver) = pair_and_ready();
+    test_switch(&mut controller, receiver.id, 3);
+    pump_until(&mut controller, &mut receiver, |controller, receiver| {
+        controller.complete(3) == Some(Outcome::Ok)
+            && matches!(
+                receiver.engine.snapshot().input,
+                InputMode::Receiving { .. }
+            )
+    });
+
+    receiver.events.clear();
+    let mut newcomer = TestMachine::new(Role::Controller);
+    newcomer.engine.command(
+        40,
+        Command::Pair {
+            endpoint: receiver.endpoint(),
+            expected: Some(receiver.id),
+        },
+        Instant::now(),
+    );
+    pump_until(&mut newcomer, &mut receiver, |newcomer, _| {
+        newcomer.complete(40) == Some(Outcome::Busy)
+    });
+    assert!(receiver.pair_id().is_none());
+    assert!(matches!(
+        receiver.engine.snapshot().input,
+        InputMode::Receiving { .. }
+    ));
+    assert!(!receiver.engine.peers().contains_key(&newcomer.id));
+
+    controller.engine.emergency_return(Instant::now());
+    pump_until(&mut controller, &mut receiver, |controller, receiver| {
+        controller.engine.snapshot().peer_ready
+            && receiver.engine.snapshot().input == InputMode::Local
+            && !receiver.engine.snapshot().release_pending
+            && controller
+                .engine
+                .links
+                .iter()
+                .all(|link| link.awaiting_release.is_none())
+    });
+    pump_until(&mut newcomer, &mut receiver, |newcomer, receiver| {
+        [newcomer, receiver].into_iter().all(|machine| {
+            machine
+                .engine
+                .links
+                .iter()
+                .all(|link| link.channel() != Some(Channel::Pair))
+        })
+    });
+    let id = begin_pair(&mut newcomer, &mut receiver);
+    test_switch(&mut controller, receiver.id, 4);
+    pump_until(&mut controller, &mut receiver, |controller, _| {
+        controller.complete(4) == Some(Outcome::Busy)
+    });
+    assert_eq!(receiver.engine.snapshot().input, InputMode::Local);
+    assert_eq!(receiver.engine.pending_pair().unwrap().id, id);
+
+    receiver
+        .engine
+        .command(41, Command::Approve { id, allow: true }, Instant::now());
+    pump_until(&mut newcomer, &mut receiver, |newcomer, receiver| {
+        newcomer.complete(1) == Some(Outcome::Ok) && receiver.complete(41) == Some(Outcome::Ok)
+    });
+    assert!(receiver.engine.peers()[&newcomer.id].inbound_control);
+}
+
+#[test]
+fn epoch_request_timeout_clears_pending_and_late_grant_cannot_start_capture() {
+    let mut a = TestMachine::new(Role::Both);
+    let mut b = TestMachine::new(Role::Both);
+    pair_roles(&mut a, &mut b);
+    pump_until(&mut a, &mut b, |a, b| {
+        a.engine.snapshot().peer_ready && b.engine.snapshot().peer_ready
+    });
+    let (dialer, listener) = if a
+        .engine
+        .links
+        .iter()
+        .any(|link| link.ready_since.is_some() && link.dialer())
+    {
+        (&mut a, &mut b)
+    } else {
+        (&mut b, &mut a)
+    };
+    test_switch(listener, dialer.id, 10);
+    assert!(listener.engine.epoch_request.is_some());
+
+    // Do not pump the dialer until the originator's deadline has elapsed.
+    listener
+        .engine
+        .tick_lease(Instant::now() + Duration::from_secs(2));
+    assert!(listener.engine.epoch_request.is_none());
+    pump_until(dialer, listener, |dialer, listener| {
+        listener.complete(10) == Some(Outcome::TimedOut)
+            && listener
+                .engine
+                .links
+                .iter()
+                .any(|link| link.ready_since.is_some() && link.max_epoch == 1)
+            && dialer
+                .engine
+                .links
+                .iter()
+                .any(|link| link.granted_epoch.is_some())
+    });
+    assert_eq!(listener.engine.snapshot().input, InputMode::Local);
+    assert_eq!(dialer.engine.snapshot().input, InputMode::Local);
+    assert!(!listener.events.iter().any(|event| matches!(
+        event,
+        Event::Platform {
+            action: PlatformAction::AcquireCapture,
+            ..
+        }
+    )));
+
+    dialer.engine.tick(Instant::now() + Duration::from_secs(2));
+    assert!(
+        dialer
+            .engine
+            .links
+            .iter()
+            .all(|link| link.granted_epoch.is_none())
+    );
+    test_switch(listener, dialer.id, 11);
+    check_lease(listener, dialer, 11, 2);
 }

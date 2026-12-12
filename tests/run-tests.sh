@@ -55,6 +55,6 @@ xcrun --sdk macosx swiftc -swift-version 5 -O \
 "$scratch/KeyArcCoreSmoke"
 
 compile_swift_tests "$project/Sources/KVMIPC.swift" "$project/Sources/CursorCoordinator.swift" \
-    "$project/Sources/KVMController.swift" "$project/Sources/KVMHotKey.swift" \
+    "$project/Sources/KVMController.swift" "$project/Sources/KVMHotKey.swift" "$project/Sources/MacInputInjector.swift" \
     "$project/Sources/KeyArcCoreBridge.swift" "$project/tests/KVMTests.swift" -o "$scratch/KVMTests"
 "$scratch/KVMTests" "$scratch"

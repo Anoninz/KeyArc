@@ -77,6 +77,15 @@ fn all_wire_messages_round_trip() {
             reason: 0,
             screen_gen: 42,
         },
+        Message::ScreenInfo(wire::ScreenInfo {
+            screen_gen: 42,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale_percent: 200,
+            physical_width: 3840,
+            physical_height: 2160,
+            display_count: 2,
+        }),
         Message::Ping(9),
         Message::Pong(9),
         Message::Suspend(2),
@@ -133,6 +142,89 @@ fn all_wire_messages_round_trip() {
     .unwrap();
     invalid[20] = 5;
     assert_eq!(Frame::decode(&invalid), Err(Error::Value));
+}
+
+#[test]
+fn screen_info_rejects_invalid_dimensions_scale_and_truncation() {
+    let valid = wire::ScreenInfo {
+        screen_gen: 42,
+        logical_width: 1920,
+        logical_height: 1080,
+        scale_percent: 200,
+        physical_width: 3840,
+        physical_height: 2160,
+        display_count: 2,
+    };
+    let frame = |info| Frame {
+        seq: 1,
+        epoch: 0,
+        message: Message::ScreenInfo(info),
+    };
+    let bytes = frame(valid).encode().unwrap();
+    assert_eq!(Frame::decode(&bytes), Ok(frame(valid)));
+    let payload = 4 + wire::HEADER_LEN;
+    for (info, offset, invalid) in [
+        (
+            wire::ScreenInfo {
+                logical_width: 0,
+                ..valid
+            },
+            4,
+            &[0, 0, 0, 0][..],
+        ),
+        (
+            wire::ScreenInfo {
+                logical_height: 0,
+                ..valid
+            },
+            8,
+            &[0, 0, 0, 0][..],
+        ),
+        (
+            wire::ScreenInfo {
+                scale_percent: 24,
+                ..valid
+            },
+            12,
+            &[0, 24][..],
+        ),
+        (
+            wire::ScreenInfo {
+                scale_percent: 801,
+                ..valid
+            },
+            12,
+            &[3, 33][..],
+        ),
+        (
+            wire::ScreenInfo {
+                physical_width: 0,
+                ..valid
+            },
+            14,
+            &[0, 0, 0, 0][..],
+        ),
+        (
+            wire::ScreenInfo {
+                physical_height: 0,
+                ..valid
+            },
+            18,
+            &[0, 0, 0, 0][..],
+        ),
+    ] {
+        assert_eq!(frame(info).encode(), Err(Error::Value));
+        let mut corrupted = bytes.clone();
+        corrupted[payload + offset..payload + offset + invalid.len()].copy_from_slice(invalid);
+        assert_eq!(Frame::decode(&corrupted), Err(Error::Value));
+    }
+
+    let mut truncated = bytes.clone();
+    truncated.pop();
+    assert_eq!(Frame::decode(&truncated), Err(Error::Truncated));
+    let body_len = (truncated.len() - 4) as u32;
+    truncated[..4].copy_from_slice(&body_len.to_be_bytes());
+    assert_eq!(Frame::decode(&truncated), Err(Error::Truncated));
 }
 
 #[test]
@@ -489,6 +581,29 @@ fn ffi_hosted_options_use_real_config_and_trust_paths() {
             assert_eq!((record.tag, record.request_id), (expected_tag, id));
             serde_json::from_slice::<serde_json::Value>(&buffer[..required]).unwrap()
         };
+
+        // Both platform capabilities can be ready while this instance is
+        // configured for only one role. The host's values survive the C ABI.
+        let readiness = KvmPlatformResult {
+            tag: 1,
+            flags: 3,
+            screen_gen: 9,
+            ..KvmPlatformResult::default()
+        };
+        assert_eq!(keyarc_core_platform_result(handle, &readiness), 0);
+        let display = br#"{"cmd":"platform_screen","info":{"screenGen":9,"logicalWidth":1920,"logicalHeight":1080,"scalePercent":200,"physicalWidth":3840,"physicalHeight":2160,"displayCount":2}}"#;
+        assert_eq!(
+            keyarc_core_command(handle, 9, display.as_ptr(), display.len()),
+            0
+        );
+        let state = request(100, br#"{"cmd":"status"}"#, 103);
+        assert_eq!(state["localScreen"]["logicalWidth"], 1920);
+        assert_eq!(state["localScreen"]["scalePercent"], 200);
+        assert_eq!(state["localScreen"]["physicalWidth"], 3840);
+        assert_eq!(state["localScreen"]["displayCount"], 2);
+        assert!(state["localReady"].as_bool().unwrap());
+        assert_eq!(keyarc_core_hid_mac(0x04, 0), 0x00);
+        assert_eq!(keyarc_core_hid_mac(0xffff, 0), u16::MAX);
 
         let devices = request(10, br#"{"cmd":"devices"}"#, 103);
         assert_eq!(

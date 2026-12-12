@@ -106,6 +106,8 @@ int32_t keyarc_core_generate_identity(uint8_t *buffer, size_t capacity, size_t *
 
 /* Apple physical keyboard layouts: ANSI=0, ISO=1, JIS=2. Zero is unmapped. */
 uint16_t keyarc_core_mac_hid(uint16_t keycode, uint8_t layout);
+/* The reverse mapping returns UINT16_MAX for an unmapped usage. */
+uint16_t keyarc_core_hid_mac(uint16_t usage, uint8_t layout);
 
 /* An empty input creates a disabled ephemeral instance for smoke tests.
  * Production hosts supply UTF-8 JSON with config, configPath (optional),
@@ -125,6 +127,9 @@ int32_t keyarc_core_try_push_input(KeyArcCoreHandle *handle, const KeyArcKvmInpu
 
 /* Commands are UTF-8 JSON objects, e.g. {"cmd":"status"}. request_id is a
  * nonzero correlation ID. Submission acknowledges enqueueing only. */
+/* Host-only JSON commands supplement readiness: platform_screen carries the
+ * ScreenInfo for screen_gen, and platform_edge carries generation, epoch,
+ * edge and position for the currently receiving lease. */
 int32_t keyarc_core_command(KeyArcCoreHandle *handle, uint64_t request_id,
                             const uint8_t *data, size_t length);
 

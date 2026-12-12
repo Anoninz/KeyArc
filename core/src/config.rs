@@ -19,13 +19,22 @@ pub(crate) const MAX_JSON: usize = 256 * 1024;
 pub enum Role {
     Controller,
     Receiver,
+    Both,
 }
 
 impl Role {
+    pub fn controls(self) -> bool {
+        matches!(self, Self::Controller | Self::Both)
+    }
+    pub fn receives(self) -> bool {
+        matches!(self, Self::Receiver | Self::Both)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Controller => "controller",
             Self::Receiver => "receiver",
+            Self::Both => "both",
         }
     }
 }
@@ -120,6 +129,7 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsPatch {
+    pub role: Option<Role>,
     pub edge: Option<EdgeSettings>,
     pub hotkeys: Option<Hotkeys>,
     pub alias: Option<DeviceAlias>,

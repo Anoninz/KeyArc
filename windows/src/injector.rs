@@ -133,6 +133,10 @@ impl<B: Backend, J: Journal> Injector<B, J> {
         })
     }
 
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
     pub fn ready_geometry(&self) -> Option<Geometry> {
         self.backend
             .desktop_available()
@@ -179,8 +183,14 @@ impl<B: Backend, J: Journal> Injector<B, J> {
                 ready
             }
             PlatformAction::Inject(input) => self.inject(input),
-            PlatformAction::Release(input) => match press_edge(input) {
-                Some((press, KeyAction::Up)) => self.release(press),
+            PlatformAction::Release(input) => match input {
+                Input::Key {
+                    action: KeyAction::Up,
+                    ..
+                }
+                | Input::Button { down: false, .. } => {
+                    press_edge(input).is_none_or(|(press, _)| self.release(press))
+                }
                 _ => false,
             },
             PlatformAction::AcquireCapture | PlatformAction::RestoreCapture { .. } => false,
@@ -251,8 +261,8 @@ impl<B: Backend, J: Journal> Injector<B, J> {
                 (y == 0 || self.send(Packet::Vertical(y)))
                     && (x == 0 || self.send(Packet::Horizontal(x)))
             }
-            // The M1 map deliberately excludes unsupported HID usages.
-            Input::Key { .. } | Input::Button { .. } => false,
+            // A valid wire key may have no mapping on this platform.
+            Input::Key { .. } | Input::Button { .. } => true,
         }
     }
 
@@ -260,11 +270,11 @@ impl<B: Backend, J: Journal> Injector<B, J> {
         if self.held.contains(&key) {
             return true;
         }
-        if self.debt.contains(&key)
-            || !self.backend.desktop_available()
-            || self.backend.already_down(key)
-        {
+        if self.debt.contains(&key) || !self.backend.desktop_available() {
             return false;
+        }
+        if self.backend.already_down(key) {
+            return true;
         }
         let Some(packet) = key.packet(true) else {
             return false;

@@ -205,9 +205,16 @@ fn startup_recovers_uncertain_press_once_and_preserves_local_keys() {
     let desktop = FakeDesktop::new(journal.clone());
     let mut injector = Injector::new(desktop.clone(), journal.clone()).unwrap();
     desktop.0.borrow_mut().physical = Some(Press::Key(4));
-    assert!(!injector.apply(PlatformAction::Inject(key(4, KeyAction::Down)), 1));
+    assert!(injector.apply(PlatformAction::Inject(key(4, KeyAction::Down)), 1));
     assert!(injector.apply(PlatformAction::Release(key(4, KeyAction::Up)), 1));
     assert!(desktop.0.borrow().sent.is_empty());
+    desktop.0.borrow_mut().physical = Some(Press::Button(4));
+    for down in [true, false] {
+        assert!(injector.apply(PlatformAction::Inject(Input::Button { button: 4, down }), 1));
+    }
+    assert!(journal.load().unwrap().is_empty());
+    assert!(desktop.0.borrow().sent.is_empty());
+    desktop.0.borrow_mut().physical = None;
     desktop.0.borrow_mut().reject_next = true;
     assert!(!injector.apply(
         PlatformAction::Inject(Input::Button {
@@ -345,7 +352,14 @@ fn tls_to_windows_driver_releases_on_disconnect() {
     let InputMode::Remote { epoch, .. } = snap.input else {
         panic!("missing lease");
     };
+    desktop.0.borrow_mut().physical = Some(Press::Key(0x47));
     for input in [
+        key(0x47, KeyAction::Down),
+        key(0x47, KeyAction::Repeat),
+        key(0x47, KeyAction::Up),
+        key(0x01, KeyAction::Down),
+        key(0x01, KeyAction::Repeat),
+        key(0x01, KeyAction::Up),
         key(0xe3, KeyAction::Down),
         Input::Button {
             button: 5,
@@ -357,6 +371,9 @@ fn tls_to_windows_driver_releases_on_disconnect() {
     pump(&mut mac, &mut win, &mut injector, |_, _| {
         desktop.0.borrow().sent.len() == 2
     });
+    assert!(
+        matches!(win.snapshot().input, InputMode::Receiving { epoch: active, .. } if active == epoch)
+    );
     mac.command(3, Command::NetworkChanged, Instant::now());
     pump(&mut mac, &mut win, &mut injector, |mac, win| {
         mac.snapshot().state == SessionState::Ready

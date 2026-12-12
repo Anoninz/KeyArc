@@ -50,9 +50,9 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
-use windows_sys::core::BOOL;
 
-const EXTRA_INFO: usize = 0x4B41_4B56;
+use crate::capture::{Capture, Record};
+use keyarc_windows::capture_model::{self, EXTRA_INFO, Monitor, Seam};
 const TICK: Duration = Duration::from_millis(5);
 static INTERACTIVE: AtomicBool = AtomicBool::new(true);
 static SESSION_AVAILABLE: AtomicBool = AtomicBool::new(true);
@@ -60,6 +60,7 @@ static POWER_AVAILABLE: AtomicBool = AtomicBool::new(true);
 static TRAY_COMMAND: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 const SHOW_TRAY_MENU: u32 = 300;
+static EMERGENCY_RETURN: AtomicBool = AtomicBool::new(false);
 static PAIR_REPLY: AtomicI32 = AtomicI32::new(0);
 static DISPLAY_EPOCH: AtomicU32 = AtomicU32::new(0);
 
@@ -344,55 +345,29 @@ struct Win32Backend {
     preferred: Option<Vec<u16>>,
 }
 
+impl Win32Backend {
+    fn receive_monitor(&self) -> Option<(u16, HMONITOR, Monitor)> {
+        let monitors = crate::capture::monitors();
+        let count = u16::try_from(monitors.len()).ok()?;
+        let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        let preferred = self
+            .preferred
+            .as_ref()
+            .and_then(|name| monitors.iter().find(|(id, _, _)| wide(id) == *name));
+        let (_, handle, monitor) =
+            preferred.or_else(|| monitors.iter().find(|(_, handle, _)| *handle == primary))?;
+        Some((count, *handle, *monitor))
+    }
+}
+
 impl Backend for Win32Backend {
     fn desktop_available(&self) -> bool {
         INTERACTIVE.load(Ordering::Acquire) && default_input_desktop()
     }
 
     fn geometry(&self) -> Option<Geometry> {
-        struct Search<'a> {
-            name: &'a [u16],
-            monitor: HMONITOR,
-        }
-        unsafe extern "system" fn find(
-            monitor: HMONITOR,
-            _: HDC,
-            _: *mut RECT,
-            data: LPARAM,
-        ) -> BOOL {
-            let search = unsafe { &mut *(data as *mut Search<'_>) };
-            let mut info = MONITORINFOEXW::default();
-            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-            if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } != 0
-                && info.szDevice.starts_with(search.name)
-            {
-                search.monitor = monitor;
-                0
-            } else {
-                1
-            }
-        }
+        let (_, monitor, _) = self.receive_monitor()?;
         unsafe {
-            let preferred = if let Some(name) = &self.preferred {
-                let mut search = Search {
-                    name,
-                    monitor: ptr::null_mut(),
-                };
-                EnumDisplayMonitors(
-                    ptr::null_mut(),
-                    ptr::null(),
-                    Some(find),
-                    (&mut search as *mut Search<'_>) as LPARAM,
-                );
-                search.monitor
-            } else {
-                ptr::null_mut()
-            };
-            let monitor = if preferred.is_null() {
-                MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
-            } else {
-                preferred
-            };
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..MONITORINFO::default()
@@ -506,7 +481,11 @@ impl Backend for Win32Backend {
 }
 
 enum InjectionEvent {
-    Ready { ready: bool, generation: u32 },
+    Ready {
+        ready: bool,
+        generation: u32,
+        screen: Option<keyarc_core::wire::ScreenInfo>,
+    },
     Result(PlatformResult),
     EdgeReturn(Ticket, u8, u16),
 }
@@ -522,6 +501,7 @@ fn injector_thread(
         preferred: preferred.as_deref().map(wide),
     };
     let mut injector = Injector::new(backend, SessionJournal::open(&logon)?)?;
+    let mut screen = None;
     let mut recovering = true;
     let mut generation = 0u32;
     let mut previous_geometry = None;
@@ -541,15 +521,21 @@ fn injector_thread(
             let _ = results.try_send(InjectionEvent::Ready {
                 ready: false,
                 generation,
+                screen: None,
             });
         }
         if now >= next_sample {
             next_sample = now + Duration::from_millis(50);
             let geometry = injector.ready_geometry();
-            if previous_geometry != geometry {
+            let monitor = injector
+                .backend()
+                .receive_monitor()
+                .map(|(count, _, monitor)| (count, monitor));
+            if previous_geometry != geometry || screen != monitor {
                 recovering = true;
                 generation = generation.wrapping_add(1);
                 previous_geometry = geometry;
+                screen = monitor;
             }
             if recovering && geometry.is_some() && now >= retry_at {
                 recovering = !injector.clear_all();
@@ -561,6 +547,7 @@ fn injector_thread(
                     .try_send(InjectionEvent::Ready {
                         ready: state.0,
                         generation,
+                        screen: screen.map(|(count, monitor)| monitor.metadata(generation, count)),
                     })
                     .is_ok()
             {
@@ -588,6 +575,7 @@ fn injector_thread(
                     )
                 {
                     recovering = true;
+                    last_report = None;
                 }
                 if results
                     .send(InjectionEvent::Result(PlatformResult { ticket, ok }))
@@ -625,6 +613,10 @@ unsafe extern "system" fn window_proc(
             if lparam as u32 == WM_LBUTTONDBLCLK {
                 TRAY_COMMAND.store(tray::SETTINGS, Ordering::Release);
             }
+            0
+        }
+        WM_HOTKEY if Capture::emergency_message(wparam) => {
+            EMERGENCY_RETURN.store(true, Ordering::Release);
             0
         }
         WM_CLOSE => {
@@ -763,7 +755,7 @@ impl Window {
                 14,
                 12,
                 385,
-                75,
+                84,
                 window,
                 ptr::null_mut(),
                 instance,
@@ -814,8 +806,13 @@ impl Window {
 
     fn pair_prompt(&self, prompt: &PairPrompt) {
         PAIR_REPLY.store(0, Ordering::Release);
+        let direction = match prompt.direction {
+            "both" => "Both devices can control each other.",
+            "outbound" => "This PC can control the other device.",
+            _ => "The other device can control this PC.",
+        };
         let message = wide(&format!(
-            "Allow {} to pair?\r\nAddress: {}\r\nPeer fingerprint: {}\r\nThis PC: {}",
+            "Allow {} to pair?\r\n{direction}\r\nAddress: {}\r\nPeer fingerprint: {}\r\nThis PC: {}",
             prompt.peer_name, prompt.address, prompt.peer_fingerprint, prompt.local_fingerprint
         ));
         unsafe {
@@ -881,15 +878,47 @@ pub fn show_error(error: &str) {
     }
 }
 
+fn local_displays() -> Vec<Value> {
+    let monitors = crate::capture::monitors();
+    let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let primary_index = monitors
+        .iter()
+        .position(|(_, handle, _)| *handle == primary)
+        .unwrap_or(0);
+    let physical: Vec<_> = monitors.iter().map(|(_, _, monitor)| *monitor).collect();
+    let logical = capture_model::logical_rects(&physical, primary_index);
+    monitors
+        .into_iter()
+        .zip(logical)
+        .map(|((id, handle, monitor), logical)| {
+            let physical = monitor.rect;
+            let zoom = monitor.metadata(1, 1).scale_percent;
+            json!({
+                "id": id, "rect": [logical.x, logical.y, logical.width, logical.height],
+                "physicalRect": [physical.x, physical.y, physical.width, physical.height],
+                "scalePercent": zoom, "primary": handle == primary,
+            })
+        })
+        .collect()
+}
+
 fn receiver_status(engine: &Engine) -> Value {
     let state = engine.snapshot();
     let mut status = serde_json::to_value(&state).unwrap_or_else(|_| json!({}));
-    status["role"] = json!("receiver");
-    status["owner"] = json!("local");
+    status["role"] = json!(engine.configuration().role);
+    status["owner"] = json!(match state.input {
+        keyarc_core::session::InputMode::Remote { .. } => "remote",
+        keyarc_core::session::InputMode::Transitioning { .. } => "acquiring",
+        _ => "local",
+    });
     status["displayGeneration"] = json!(state.screen_generation);
-    status["topologyReady"] = json!(state.local_ready);
+    status["topologyReady"] = json!(
+        state.local_screen.is_some()
+            && (state.local_ready || CAPTURE_READY.load(Ordering::Acquire))
+    );
     status["activeDeviceId"] = match state.input {
-        keyarc_core::session::InputMode::Receiving { peer, .. } => json!(peer),
+        keyarc_core::session::InputMode::Receiving { peer, .. }
+        | keyarc_core::session::InputMode::Remote { peer, .. } => json!(peer),
         _ => Value::Null,
     };
     status
@@ -984,7 +1013,11 @@ fn start_request(
     let target = request.args.target.as_deref().unwrap_or("");
     let response = |code, data| Some(request.response(code, data));
     let action = match request.cmd.as_str() {
-        "status" => return response(0, receiver_status(engine)),
+        "status" => {
+            let mut status = receiver_status(engine);
+            status["displays"] = json!(local_displays());
+            return response(0, status);
+        }
         "devices" => {
             return response(
                 0,
@@ -995,7 +1028,24 @@ fn start_request(
             );
         }
         "doctor" => return response(0, json!({"checks": diagnostic_checks(engine)})),
-        "switch" if target != "local" => return response(7, json!({})),
+        "switch" if target != "local" => {
+            if !config.role.controls() || !CAPTURE_READY.load(Ordering::Acquire) {
+                return response(7, json!({}));
+            }
+            let id = match peer_target(engine, config, target) {
+                Ok((Some(id), _)) => id.parse().ok(),
+                Ok(_) => None,
+                Err(code) => return response(code, json!({})),
+            };
+            let Some(target) = id else {
+                return response(5, json!({}));
+            };
+            Command::Switch {
+                target,
+                edge: 4,
+                position: 0,
+            }
+        }
         "switch" | "return" => Command::Return,
         "enable" => Command::SetEnabled(true),
         "disable" => Command::SetEnabled(false),
@@ -1066,6 +1116,7 @@ impl SettingsUi {
 
     fn snapshot(&self, engine: &Engine) -> Value {
         let core = engine.snapshot();
+        let status = receiver_status(engine);
         let config = engine.configuration();
         let build = env!("KEYARC_BUILD");
         let notices = concat!(
@@ -1083,14 +1134,15 @@ impl SettingsUi {
             "about": {"version": env!("KEYARC_VERSION"), "build": build, "notices": if self.page == "about" { notices } else { "" }},
             "kvm": {
                 "configRevision": config.revision, "config": config, "localDevice": config.device_name,
-                "role": "receiver", "capabilities": ["pair", "receive", "return"],
-                "inputMode": core.input, "cursorOwner": "local",
-                "activeDeviceId": receiver_status(engine)["activeDeviceId"],
+                "role": config.role, "capabilities": ["pair", "receive", "return", "capture"],
+                "localScreen": core.local_screen, "peerScreen": core.peer_screen,
+                "inputMode": status["mode"], "cursorOwner": status["owner"],
+                "activeDeviceId": status["activeDeviceId"],
                 "phase": core.state, "reason": if INTERACTIVE.load(Ordering::Acquire) && default_input_desktop() { "" } else { "安全桌面或会话已暂停" },
                 "onlineDeviceId": core.peer_id,
                 "devices": {"trusted": engine.peers(), "discovered": engine.candidates()},
-                "pendingPair": engine.pending_pair(), "displays": [],
-                "topology": {"ready": core.local_ready, "generation": core.screen_generation},
+                "pendingPair": engine.pending_pair(), "displays": local_displays(),
+                "topology": {"ready": status["topologyReady"], "generation": core.screen_generation},
                 "diagnostics": diagnostic_checks(engine),
             }
         })
@@ -1156,7 +1208,6 @@ impl SettingsUi {
                 login::set(request.args["enabled"].as_bool().ok_or("请求参数无效")?)
                     .map_err(|_| "无法设置登录时打开")?
             }
-            "kvm.switch" if target("target")? != "local" => return Err("当前平台或权限不可用"),
             "kvm.enable" | "kvm.disable" | "kvm.return" | "kvm.switch" | "kvm.pair" => {
                 let command = keyarc_windows::ipc::Request {
                     v: 1,
@@ -1279,10 +1330,22 @@ impl SettingsUi {
         }
     }
 
-    fn complete(&mut self, id: u64, result: keyarc_core::session::Outcome, engine: &Engine) {
+    fn complete(
+        &mut self,
+        id: u64,
+        result: keyarc_core::session::Outcome,
+        engine: &Engine,
+        capture_active: bool,
+    ) {
         if let Some((request, _)) = self.pending.remove(&id) {
             use keyarc_core::session::Outcome::*;
             let response = match result {
+                Ok if request.action == "kvm.switch"
+                    && request.args["target"] != "local"
+                    && !capture_active =>
+                {
+                    request.reply(Err("当前平台或权限不可用"))
+                }
                 Ok => {
                     let state = self.state(engine);
                     request.reply(std::result::Result::Ok(state))
@@ -1322,13 +1385,297 @@ fn show_runtime_help(_: HWND) {
 
 fn diagnostic_checks(engine: &Engine) -> Value {
     json!({
-        "capture": "receiverOnly", "interactive": INTERACTIVE.load(Ordering::Acquire),
+        "capture": if engine.configuration().role.controls() { "controller" } else { "receiverOnly" },
+        "captureReady": CAPTURE_READY.load(Ordering::Acquire),
+        "emergencyHotkey": CAPTURE_READY.load(Ordering::Acquire), "interactive": INTERACTIVE.load(Ordering::Acquire),
         "defaultDesktop": default_input_desktop(), "injectionReady": engine.snapshot().local_ready,
         "listener": engine.listening(), "discovery": !engine.snapshot().discovery_error,
         "tlsPins": if engine.snapshot().trust_error {"invalid"} else {"available"},
         "firewall": "unknown", "webView2": evergreen_version(), "loginItem": login::status().0,
         "updateRecoveryError": crate::update_win::startup_recovery_error(),
     })
+}
+
+static CAPTURE_READY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct ControllerRuntime {
+    worker: Option<Capture>,
+    ticket: Option<Ticket>,
+    entry: Option<POINT>,
+    seam: Option<Seam>,
+    monitors: Vec<Monitor>,
+    topology: u32,
+    pressure: Option<(Seam, Instant, Instant, i32)>,
+    cooldown: Option<Instant>,
+    clip_debt: bool,
+    topology_after: Option<Instant>,
+    topology_sample: Option<Instant>,
+}
+
+impl ControllerRuntime {
+    fn pump(&mut self, engine: &mut Engine, window: HWND, now: Instant, running: bool) -> bool {
+        use keyarc_core::session::InputMode;
+
+        let config = engine.configuration();
+        let desktop = (config.role.controls() || self.clip_debt)
+            && INTERACTIVE.load(Ordering::Acquire)
+            && default_input_desktop();
+        if self.clip_debt && desktop {
+            self.clip_debt = !self
+                .worker
+                .as_ref()
+                .map_or_else(Capture::release_system_clip, Capture::restore);
+        }
+        let available = running && config.enabled && config.role.controls() && desktop;
+        let restart = self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.hotkeys != config.hotkeys);
+        if (!available || restart) && self.worker.is_some() {
+            self.restore(None);
+            self.worker = None;
+            engine.emergency_return(now);
+        }
+        if available && self.worker.is_none() {
+            self.worker = Capture::start(window, engine.configuration().hotkeys.clone()).ok();
+        }
+        let epoch = DISPLAY_EPOCH.load(Ordering::Acquire);
+        if self.topology != epoch || (available && self.topology_sample.is_none_or(|at| now >= at))
+        {
+            self.topology_sample = Some(now + Duration::from_millis(500));
+            let mut monitors: Vec<_> = crate::capture::monitors()
+                .into_iter()
+                .map(|(_, _, monitor)| monitor)
+                .collect();
+            monitors.sort_by_key(|monitor| {
+                (
+                    monitor.rect.x,
+                    monitor.rect.y,
+                    monitor.rect.width,
+                    monitor.rect.height,
+                    monitor.dpi,
+                )
+            });
+            if self.topology != epoch || self.monitors != monitors {
+                self.topology = if self.topology == epoch && !self.monitors.is_empty() {
+                    DISPLAY_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+                } else {
+                    epoch
+                };
+                self.topology_after = Some(now + Duration::from_millis(120));
+                self.monitors = monitors;
+                self.pressure = None;
+                if self.ticket.is_some() {
+                    self.restore(None);
+                    engine.emergency_return(now);
+                }
+            }
+        }
+        let ready = self.worker.as_ref().is_some_and(Capture::ready)
+            && !self.monitors.is_empty()
+            && !self.clip_debt
+            && self.topology_after.is_none_or(|at| now >= at);
+        CAPTURE_READY.store(ready, Ordering::Release);
+        let emergency = EMERGENCY_RETURN.swap(false, Ordering::AcqRel)
+            || self.worker.as_ref().is_some_and(Capture::lost);
+        if emergency || (!ready && self.ticket.is_some()) {
+            self.restore(None);
+            engine.emergency_return(now);
+        }
+
+        let state = engine.snapshot();
+        for _ in 0..256 {
+            let Some(record) = self.worker.as_ref().and_then(Capture::pop) else {
+                break;
+            };
+            match record {
+                Record::Input(generation, input)
+                    if let Some(ticket) = self.ticket
+                        && generation == ticket.generation =>
+                {
+                    engine.accept_input(generation, ticket.epoch, input, now)
+                }
+                Record::Switch(index) => {
+                    let target = self
+                        .worker
+                        .as_ref()
+                        .and_then(|worker| worker.target(index))
+                        .map(ToOwned::to_owned);
+                    if let Some(target) = target {
+                        if target == "local" {
+                            self.restore(None);
+                            engine.emergency_return(now);
+                        } else if let Ok(target) = target.parse() {
+                            engine.command(
+                                0,
+                                Command::Switch {
+                                    target,
+                                    edge: 4,
+                                    position: 0,
+                                },
+                                now,
+                            );
+                        }
+                    }
+                }
+                Record::Motion(dx, dy) if ready && state.input == InputMode::Local => {
+                    self.pressure(engine, dx, dy, now)
+                }
+                _ => {}
+            }
+        }
+        ready
+    }
+
+    fn activate(&mut self, engine: &mut Engine, now: Instant) -> bool {
+        let state = engine.snapshot();
+        let keyarc_core::session::InputMode::Remote { epoch, .. } = state.input else {
+            return false;
+        };
+        if let Some(ticket) = self.ticket
+            && (state.generation, epoch) == (ticket.generation, ticket.epoch)
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.activate(ticket))
+        {
+            return true;
+        }
+        self.restore(None);
+        engine.emergency_return(now);
+        false
+    }
+
+    fn pressure(&mut self, engine: &mut Engine, dx: i32, dy: i32, now: Instant) {
+        let state = engine.snapshot();
+        let Some(peer) = state
+            .peer_id
+            .filter(|_| state.peer_ready && state.input == keyarc_core::session::InputMode::Local)
+        else {
+            return;
+        };
+        let settings = &engine.configuration().edge;
+        let mut point = POINT::default();
+        let pressed = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+            .into_iter()
+            .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 });
+        if !settings.enabled
+            || pressed
+            || self.cooldown.is_some_and(|until| now < until)
+            || unsafe { GetCursorPos(&mut point) } == 0
+        {
+            self.pressure = None;
+            return;
+        }
+        let Some((seam, along)) =
+            capture_model::sample(&self.monitors, settings, (point.x, point.y))
+        else {
+            self.pressure = None;
+            return;
+        };
+        let side = capture_model::number(seam.side);
+        let delta = match side {
+            0 => dx.saturating_neg(),
+            1 => dx,
+            2 => dy.saturating_neg(),
+            _ => dy,
+        };
+        if delta <= 0 {
+            self.pressure = None;
+            return;
+        }
+        let (_, first, _, total) = match self.pressure {
+            Some((previous, first, last, total))
+                if previous == seam && now - last <= Duration::from_millis(300) =>
+            {
+                (seam, first, now, total.saturating_add(delta))
+            }
+            _ => (seam, now, now, delta),
+        };
+        self.pressure = Some((seam, first, now, total));
+        if settings.resistance
+            && (now - first < Duration::from_millis(u64::from(settings.dwell_ms))
+                || total < seam.monitor.pixels(settings.push_dp))
+        {
+            return;
+        }
+        self.seam = Some(seam);
+        self.pressure = None;
+        self.cooldown = Some(now + Duration::from_millis(250));
+        engine.command(
+            0,
+            Command::Switch {
+                target: peer,
+                edge: side ^ 1,
+                position: seam.encode(along),
+            },
+            now,
+        );
+    }
+
+    fn action(&mut self, ticket: Ticket, action: PlatformAction) -> bool {
+        match action {
+            PlatformAction::AcquireCapture => {
+                let mut point = POINT::default();
+                if unsafe { GetCursorPos(&mut point) } == 0
+                    || !self
+                        .worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.acquire(point))
+                {
+                    return false;
+                }
+                if self.seam.is_some_and(|seam| {
+                    let rect = seam.monitor.rect;
+                    point.x < rect.x
+                        || point.x >= rect.x + rect.width
+                        || point.y < rect.y
+                        || point.y >= rect.y + rect.height
+                }) {
+                    self.seam = None;
+                }
+                self.entry = Some(point);
+                self.ticket = Some(ticket);
+                true
+            }
+            PlatformAction::RestoreCapture { position } => {
+                if self.ticket.is_some_and(|active| {
+                    (active.generation, active.epoch) != (ticket.generation, ticket.epoch)
+                }) {
+                    return true;
+                }
+                self.restore(position)
+            }
+            _ => false,
+        }
+    }
+
+    fn restore(&mut self, position: Option<u16>) -> bool {
+        let released = match &self.worker {
+            Some(worker) => worker.restore(),
+            None => !self.clip_debt || Capture::release_system_clip(),
+        };
+        self.clip_debt = !released;
+        self.ticket = None;
+        let seam = self.seam.take();
+        if let Some(entry) = self.entry.take() {
+            self.cooldown = Some(Instant::now() + Duration::from_millis(250));
+            if released
+                && INTERACTIVE.load(Ordering::Acquire)
+                && default_input_desktop()
+                && let Some((x, y)) = position
+                    .zip(seam)
+                    .map(|(position, seam)| seam.restore(position))
+                && (x, y) != (entry.x, entry.y)
+            {
+                unsafe {
+                    SetCursorPos(x, y);
+                }
+            }
+        }
+        released
+    }
 }
 
 pub fn run(updated: Option<&Path>) -> io::Result<()> {
@@ -1351,8 +1698,8 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
         Err(e) => return Err(e),
     };
-    config.role = Role::Receiver;
     if !config_path.exists() {
+        config.role = Role::Receiver;
         config.enabled = true;
         config.device_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
     }
@@ -1383,6 +1730,10 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
     let mut updated = updated;
     let mut serial = 0u64;
     let mut pending = BTreeMap::<u64, Job>::new();
+    let mut capture = ControllerRuntime::default();
+    let mut receive_ready = false;
+    let mut screen_generation = 0;
+    let mut last_readiness = (false, false, 0);
     let mut recent = BTreeMap::<String, (Request, Value, Instant)>::new();
     let mut shutdown = None;
     let mut interactive = INTERACTIVE.load(Ordering::Acquire);
@@ -1392,6 +1743,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
             engine.shut_down(now);
             shutdown = Some(now + Duration::from_millis(750));
         }
+        let capture_ready = capture.pump(&mut engine, window.handle, now, shutdown.is_none());
         if shutdown.is_none() {
             let action = TRAY_COMMAND.swap(0, Ordering::AcqRel);
             match action {
@@ -1400,6 +1752,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                     matches!(
                         engine.snapshot().input,
                         keyarc_core::session::InputMode::Receiving { .. }
+                            | keyarc_core::session::InputMode::Remote { .. }
                     ),
                     &TRAY_COMMAND,
                 ),
@@ -1435,8 +1788,18 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
         }
         loop {
             match events.try_recv() {
-                Ok(InjectionEvent::Ready { ready, generation }) => {
-                    engine.platform_changed(ready, false, generation, now);
+                Ok(InjectionEvent::Ready {
+                    ready,
+                    generation,
+                    screen,
+                }) => {
+                    receive_ready = ready;
+                    screen_generation = generation;
+                    last_readiness = (receive_ready, capture_ready, generation);
+                    engine.platform_changed(last_readiness.0, capture_ready, generation, now);
+                    if let Some(screen) = screen {
+                        engine.screen_changed(screen);
+                    }
                     if let Some(folder) = updated.take()
                         && let Err(error) = crate::update_win::healthy(folder)
                     {
@@ -1461,6 +1824,11 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                         .map_err(|_| io::Error::other("Input worker failed"))?;
                 }
             }
+        }
+        let readiness = (receive_ready, capture_ready, screen_generation);
+        if last_readiness != readiness {
+            engine.platform_changed(readiness.0, readiness.1, readiness.2, now);
+            last_readiness = readiness;
         }
         let decision = PAIR_REPLY.swap(0, Ordering::AcqRel);
         if decision != 0
@@ -1516,10 +1884,17 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
             }
         }
         engine.tick(now);
+        let capture_active = capture.activate(&mut engine, now);
         while let Some(event) = engine.pop_event() {
             match event {
                 Event::Platform { ticket, action } => {
-                    if jobs.try_send((ticket, action)).is_err() {
+                    if matches!(
+                        action,
+                        PlatformAction::AcquireCapture | PlatformAction::RestoreCapture { .. }
+                    ) {
+                        let ok = capture.action(ticket, action);
+                        engine.platform_result(PlatformResult { ticket, ok }, now);
+                    } else if jobs.try_send((ticket, action)).is_err() {
                         engine.platform_result(PlatformResult { ticket, ok: false }, now);
                     }
                 }
@@ -1543,9 +1918,22 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                     window.close_prompt();
                 }
                 Event::Complete { request, outcome } => {
-                    ui.complete(request, outcome, &engine);
+                    ui.complete(request, outcome, &engine, capture_active);
                     if let Some(job) = pending.remove(&request) {
-                        let data = if matches!(
+                        let outcome = if outcome == keyarc_core::session::Outcome::Ok
+                            && job.request.cmd == "switch"
+                            && job.request.args.target.as_deref() != Some("local")
+                            && !capture_active
+                        {
+                            keyarc_core::session::Outcome::Platform
+                        } else {
+                            outcome
+                        };
+                        let data = if job.request.cmd == "switch"
+                            && job.request.args.target.as_deref() != Some("local")
+                        {
+                            receiver_status(&engine)
+                        } else if matches!(
                             job.request.cmd.as_str(),
                             "return" | "switch" | "disable"
                         ) {

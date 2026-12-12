@@ -15,6 +15,7 @@ enum KVMTests {
         try ipcStartup(URL(fileURLWithPath: CommandLine.arguments[1]))
         try ipc(URL(fileURLWithPath: CommandLine.arguments[1]))
         try editorActions()
+        try receiver()
     }
 
     struct Failure: Error { let message: String }
@@ -161,6 +162,92 @@ enum KVMTests {
                       intents.count == 1, "Unavailable sharing leaves configured target shortcuts alone")
         }
         print("PASS target shortcuts, disabled hotkey passthrough and remote Ctrl+Option emergency return")
+    }
+
+    static func receiver() throws {
+        var events: [CGEvent] = []
+        var localKey: UInt16?
+        var localButton: UInt32?
+        var location = CGPoint(x: 300, y: 200)
+        let display = KVMTopology.Display(id: 1, rect: CGRect(x: 0, y: 0, width: 800, height: 600))
+        let neighbor = KVMTopology.Display(id: 2, rect: CGRect(x: -500, y: 0, width: 500, height: 600))
+        let topology = KVMTopology(displays: [display, neighbor], side: .left, corners: 24)
+        let settings = KVMEdgePressure.Settings()
+        let backend = MacInputInjector.Backend(location: { location }, post: { event in
+            if [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged].contains(event.type) {
+                location = event.location
+            }
+            events.append(event)
+            return true
+        }, keyHeld: { localKey == $0 }, buttonHeld: { localButton == $0 }, layout: { 0 })
+        let injector = MacInputInjector(backend: backend)
+        let lease = InputRouter.Lease(generation: 7, epoch: 2)
+        func inject(_ tag: Int32, _ flags: UInt16, _ a: Int32, _ b: Int32, at: UInt64 = 0)
+            -> (Bool, (KVMSide, UInt16)?) {
+            let action = KeyArcKvmAction(generation: 7, action_id: 1, request_id: 0, epoch: 2,
+                                         tag: 4, flags: flags, a: a, b: b, c: tag, reserved: 0)
+            return injector.apply(action, topology: topology, settings: settings, at: at)
+        }
+
+        try check(injector.prepare(lease, edge: 0, position: 32768, display: display, settings: settings),
+                  "Receiver must place the cursor inside the selected edge")
+        try check(events.count == 1 && location.x == 8 && abs(location.y - 300) < 0.1,
+                  "Entry must emit exactly one mock move at the logical point")
+        let beforeIgnored = events.count
+        for usage in [Int32(0x47), 0x64] {
+            try check(inject(1, 1, 7, usage).0 && inject(1, 2, 7, usage).0 && inject(1, 0, 7, usage).0,
+                      "Scroll Lock and the ANSI-unmapped ISO key must keep the receiving lease usable")
+        }
+        localKey = 0
+        localButton = 0
+        try check(inject(1, 1, 7, 4).0 && inject(2, 1, 1, 0).0,
+                  "Physically held local inputs must be acknowledged without injection")
+        localKey = nil
+        localButton = nil
+        try check(inject(1, 2, 7, 4).0 && inject(1, 0, 7, 4).0 && inject(2, 0, 1, 0).0
+                  && events.count == beforeIgnored, "An ignored input must not emit its repeat or up")
+        try check(inject(1, 1, 7, 0xe0).0 && inject(1, 1, 7, 0xe4).0 && inject(1, 0, 7, 0xe0).0,
+                  "Receiver must accept left/right control and release them independently")
+        try check(events[1].type == .flagsChanged && events[1].getIntegerValueField(.keyboardEventKeycode) == 0x3b,
+                  "Left Ctrl must retain the macOS physical keycode")
+        try check(events[2].getIntegerValueField(.keyboardEventKeycode) == 0x3e
+                  && events[2].flags.rawValue & 0x2001 == 0x2001
+                  && events[3].flags.rawValue & 0x2001 == 0x2000
+                  && events[3].flags.contains(.maskControl), "Modifier flags must represent whichever sides remain pressed")
+        try check(inject(1, 1, 7, 4).0 && inject(1, 2, 7, 4).0
+                  && events.last?.getIntegerValueField(.keyboardEventAutorepeat) == 1,
+                  "Repeated physical keys must be posted as repeat")
+        try check(inject(4, 0, 120, -240).0
+                  && events.last?.getIntegerValueField(.scrollWheelEventDeltaAxis2) == -1
+                  && events.last?.getIntegerValueField(.scrollWheelEventDeltaAxis1) == -2,
+                  "Wire positive horizontal wheel must become a negative macOS delta")
+        try check(inject(2, 1, 5, 0).0 && inject(3, 0, -7, 0, at: 10).1 == nil
+                  && events.last?.type == .otherMouseDragged
+                  && events.last?.getIntegerValueField(.mouseEventButtonNumber) == 4,
+                  "X2 drag must retain its button and suppress edge return")
+        try check(inject(2, 0, 5, 0).0 && inject(3, 0, -4, 0, at: 20).1 == nil,
+                  "Edge return must honor the dwell and push thresholds")
+        let returned = inject(3, 0, -4, 0, at: 140).1
+        try check(location.x < 0 && returned?.0 == .left && abs(Int(returned?.1 ?? 0) - 32768) < 5,
+                  "Return must carry the original edge and normalized coordinate")
+
+        try check(inject(2, 1, 4, 0).0, "Second auxiliary button must be accepted")
+        let beforeRelease = events.count
+        try check(injector.releaseAll() && injector.releaseAll(), "Disconnect must release held inputs idempotently")
+        try check(events.count == beforeRelease + 3 && events.last?.flags.contains(.maskControl) == false,
+                  "Release must post the held button, regular key, and remaining modifier")
+        try check(events.allSatisfy { SyntheticEvent.contains($0)
+                  && $0.getIntegerValueField(.eventSourceUserData) == SyntheticEvent.kvmTag },
+                  "Every synthesized event must bypass the InputRouter")
+        location = CGPoint(x: 8, y: 300)
+        let beforeHotkeyEntry = events.count
+        try check(injector.prepare(lease, edge: 4, position: 0, display: display, settings: settings)
+                  && events.count == beforeHotkeyEntry, "Hotkey entry must leave the cursor in place")
+        try check(inject(3, 0, -7, 0, at: 200).1 == nil, "Default return edge must keep its dwell")
+        let hotkeyReturn = inject(3, 0, -4, 0, at: 320).1
+        try check(hotkeyReturn?.0 == .left && abs(Int(hotkeyReturn?.1 ?? 0) - 32768) < 5,
+                  "Hotkey entry must return through the same default left edge as Windows")
+        print("PASS macOS receiver injection, modifier sides, wheels, edge return and release")
     }
 
     static func ipcStartup(_ scratch: URL) throws {

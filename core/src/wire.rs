@@ -18,6 +18,7 @@ pub const CAN_CONTROL: u64 = 1 << 3;
 pub const CAN_RECEIVE: u64 = 1 << 4;
 pub const NON_DIALER_EPOCH: u64 = 1 << 8;
 pub const EDGE_REPORT: u64 = 1 << 9;
+pub const SCREEN_INFO: u64 = 1 << 10;
 pub const CLIPBOARD_RESERVED: u64 = 1 << 32;
 pub const REQUIRED: u64 = PHYSICAL_KEYS | RELATIVE_POINTER | LEASE_V1;
 
@@ -50,7 +51,9 @@ impl Hello {
         }
         Ok(Negotiated {
             minor: self.minor.min(peer.minor),
-            shared: self.caps & peer.caps & (REQUIRED | NON_DIALER_EPOCH | EDGE_REPORT),
+            shared: self.caps
+                & peer.caps
+                & (REQUIRED | NON_DIALER_EPOCH | EDGE_REPORT | SCREEN_INFO),
             max_frame,
         })
     }
@@ -137,6 +140,34 @@ pub enum Input {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScreenInfo {
+    pub screen_gen: u32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub scale_percent: u16,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub display_count: u16,
+}
+
+impl ScreenInfo {
+    pub fn valid(self) -> bool {
+        self.screen_gen != 0
+            && (1..=256).contains(&self.display_count)
+            && (25..=800).contains(&self.scale_percent)
+            && [
+                self.logical_width,
+                self.logical_height,
+                self.physical_width,
+                self.physical_height,
+            ]
+            .into_iter()
+            .all(|value| (1..=65_536).contains(&value))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     Hello(Hello),
@@ -150,6 +181,7 @@ pub enum Message {
         reason: u8,
         screen_gen: u32,
     },
+    ScreenInfo(ScreenInfo),
     Ping(u64),
     Pong(u64),
     Suspend(u8),
@@ -231,6 +263,18 @@ impl Message {
                 out.extend([*state, *reason]);
                 be!(screen_gen);
                 0x04
+            }
+            Self::ScreenInfo(info) if info.valid() => {
+                be!(
+                    info.screen_gen,
+                    info.logical_width,
+                    info.logical_height,
+                    info.scale_percent,
+                    info.physical_width,
+                    info.physical_height,
+                    info.display_count
+                );
+                0x0a
             }
             Self::Ping(n) => {
                 be!(n);
@@ -360,6 +404,21 @@ impl Message {
                 request_id: r.u64()?,
                 granted_epoch: r.u32()?,
             },
+            0x0a => {
+                let info = ScreenInfo {
+                    screen_gen: r.u32()?,
+                    logical_width: r.u32()?,
+                    logical_height: r.u32()?,
+                    scale_percent: r.u16()?,
+                    physical_width: r.u32()?,
+                    physical_height: r.u32()?,
+                    display_count: r.u16()?,
+                };
+                if !info.valid() {
+                    return Err(Error::Value);
+                }
+                Self::ScreenInfo(info)
+            }
             0x10 => Self::Enter {
                 edge: r.u8_max(4)?,
                 position: r.u16()?,

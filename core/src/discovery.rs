@@ -294,6 +294,7 @@ fn candidate(service: &ResolvedService) -> Option<Candidate> {
     let role = match service.get_property_val_str("role") {
         Some("controller") => "controller",
         Some("receiver") => "receiver",
+        Some("both") => "both",
         _ => "unknown",
     }
     .into();

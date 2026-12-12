@@ -1,4 +1,4 @@
-//! Coordinator for one M1 trusted session and bounded provisional connections.
+//! Coordinator for one trusted peer and bounded provisional connections.
 //! The host drives this module on a background thread. It owns platform actions
 //! and deadlines; socket/TLS workers never call the platform.
 
@@ -8,7 +8,7 @@ mod transport;
 pub use transport::Failure;
 
 use crate::{
-    config::{Config, Role},
+    config::Config,
     discovery::{Candidate, Candidates, Discovery, Endpoint},
     identity::{Fingerprint, Identity, Peer, TrustStore, random_bytes, random_id},
     tls::Channel,
@@ -146,6 +146,8 @@ pub struct Snapshot {
     pub peer_id: Option<Uuid>,
     pub local_ready: bool,
     pub screen_generation: u32,
+    pub local_screen: Option<wire::ScreenInfo>,
+    pub peer_screen: Option<wire::ScreenInfo>,
     pub release_pending: bool,
     pub remote_release: &'static str,
     pub enabled: bool,
@@ -220,6 +222,7 @@ struct Reconnect {
     explicit: Option<Endpoint>,
     sequence: usize,
     last_good: Option<SocketAddr>,
+    address_hint: Option<SocketAddr>,
     next: Instant,
     backoff: Backoff,
     blocked: bool,
@@ -247,6 +250,7 @@ struct PairPending {
     id: Uuid,
     prompt: PairPrompt,
     pin: Fingerprint,
+    directions: (bool, bool),
     deadline: Instant,
 }
 
@@ -273,10 +277,13 @@ struct Connection {
     negotiated: Option<Negotiated>,
     sequence: Sequence,
     ready: Option<RemoteReady>,
+    peer_screen: Option<wire::ScreenInfo>,
+    granted_epoch: Option<(u32, Instant)>,
     max_epoch: u32,
     heartbeat: Heartbeat,
     deadline: Instant,
     ready_since: Option<Instant>,
+    superseded: bool,
     pair_replied: bool,
     awaiting_release: Option<(u32, Instant)>,
     closing_since: Option<Instant>,
@@ -288,6 +295,14 @@ impl Connection {
     }
     fn peer(&self) -> Option<Uuid> {
         self.auth.as_ref().map(|auth| auth.id)
+    }
+
+    fn dialer(&self) -> bool {
+        self.intent.is_some()
+    }
+    fn supports(&self, capability: u64) -> bool {
+        self.negotiated
+            .is_some_and(|negotiated| negotiated.shared & capability != 0)
     }
 
     fn send(&self, epoch: u32, message: Message) -> Result<(), Failure> {
@@ -367,6 +382,7 @@ pub struct Engine {
     suspended: bool,
     blocked: bool,
     lease: Option<Lease>,
+    epoch_request: Option<lease::EpochRequest>,
     debt: Option<Debt>,
     restoring: Option<Ticket>,
     restore_position: Option<u16>,
@@ -376,6 +392,8 @@ pub struct Engine {
     local_ready: bool,
     local_control: bool,
     screen_gen: u32,
+    local_screen: Option<wire::ScreenInfo>,
+    extensions: u64,
     next_id: u64,
     events: VecDeque<Event>,
     safety_events: VecDeque<Event>,
@@ -419,6 +437,7 @@ impl Engine {
             suspended: false,
             blocked: false,
             lease: None,
+            epoch_request: None,
             debt: None,
             restoring: None,
             restore_position: None,
@@ -428,6 +447,8 @@ impl Engine {
             local_ready: false,
             local_control: false,
             screen_gen: 0,
+            local_screen: None,
+            extensions: wire::NON_DIALER_EPOCH | wire::SCREEN_INFO,
             next_id: (u64::from_le_bytes(random_bytes()?) & (u64::MAX >> 4)) + 1,
             events: VecDeque::new(),
             safety_events: VecDeque::new(),
@@ -479,11 +500,14 @@ impl Engine {
             input: self.lease.as_ref().map_or(InputMode::Local, Lease::mode),
             generation: self.lease.as_ref().map_or(0, |lease| lease.generation),
             peer_ready: connection
+                .filter(|conn| self.capture_allowed(conn))
                 .and_then(|conn| conn.ready)
                 .is_some_and(|ready| ready.available),
             peer_id: connection.and_then(Connection::peer),
             local_ready: self.local_ready,
             screen_generation: self.screen_gen,
+            local_screen: self.local_screen,
+            peer_screen: connection.and_then(|link| link.peer_screen),
             release_pending: self.debt.is_some() || self.restoring.is_some(),
             remote_release: match self.remote_release {
                 None => "n/a",
@@ -565,16 +589,19 @@ impl Engine {
     }
 
     fn hello(&self) -> io::Result<Hello> {
-        let role = match self.config.role {
-            Role::Controller => wire::CAN_CONTROL,
-            Role::Receiver => wire::CAN_RECEIVE,
-        };
+        let mut role = 0;
+        if self.config.role.controls() {
+            role |= wire::CAN_CONTROL;
+        }
+        if self.config.role.receives() {
+            role |= wire::CAN_RECEIVE;
+        }
         Ok(Hello {
             major: wire::MAJOR,
             minor: wire::MINOR,
             device_id: self.identity.id(),
             nonce: random_bytes()?,
-            caps: wire::REQUIRED | role,
+            caps: wire::REQUIRED | role | self.extensions,
             max_frame: wire::MAX_FRAME as u16,
             name: self.config.device_name.clone(),
         })
@@ -634,7 +661,7 @@ impl Engine {
     }
 
     fn select_configured_peer(&mut self, now: Instant) {
-        if self.config.role != Role::Controller || self.reconnect.is_some() {
+        if !self.config.role.controls() || self.reconnect.is_some() {
             return;
         }
         // M1 has a single active device. A remembered controller can reconnect
@@ -655,6 +682,7 @@ impl Engine {
             explicit,
             sequence: 0,
             last_good: None,
+            address_hint: None,
             next: now,
             backoff: Backoff::default(),
             blocked: false,
@@ -689,6 +717,8 @@ impl Engine {
             negotiated: None,
             sequence: Sequence::default(),
             ready: None,
+            peer_screen: None,
+            granted_epoch: None,
             max_epoch: 0,
             heartbeat: Heartbeat::new(
                 now,
@@ -696,6 +726,7 @@ impl Engine {
             ),
             deadline: now + Duration::from_secs(7),
             ready_since: None,
+            superseded: false,
             pair_replied: false,
             closing_since: None,
             awaiting_release: None,
@@ -893,6 +924,9 @@ impl Engine {
         {
             endpoints.extend(candidate.addresses.into_iter().map(Endpoint::Ip));
         }
+        if let Some(address) = target.address_hint {
+            endpoints.push(Endpoint::Ip(address));
+        }
         let mut unique = Vec::new();
         for endpoint in endpoints {
             if !unique.contains(&endpoint) {
@@ -942,6 +976,9 @@ impl Engine {
         connection: &mut Connection,
         now: Instant,
     ) -> Result<(), Failure> {
+        if connection.superseded {
+            return Err(Failure::Stopped);
+        }
         for _ in 0..64 {
             match connection.transport.events.try_recv() {
                 Ok(TransportEvent::Authenticated(auth)) => {
@@ -964,6 +1001,12 @@ impl Engine {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Err(Failure::Io),
             }
+        }
+        if connection
+            .granted_epoch
+            .is_some_and(|(_, deadline)| now >= deadline)
+        {
+            connection.granted_epoch = None;
         }
         if let Some(since) = connection.closing_since {
             return if now.duration_since(since) >= Duration::from_millis(100) {
@@ -1071,10 +1114,8 @@ impl Engine {
         if negotiated.shared & wire::REQUIRED != wire::REQUIRED {
             return Err(Failure::Protocol);
         }
-        let compatible = match self.config.role {
-            Role::Controller => hello.caps & wire::CAN_RECEIVE != 0,
-            Role::Receiver => hello.caps & wire::CAN_CONTROL != 0,
-        };
+        let compatible = (self.config.role.controls() && hello.caps & wire::CAN_RECEIVE != 0)
+            || (self.config.role.receives() && hello.caps & wire::CAN_CONTROL != 0);
         if !compatible {
             return Err(Failure::Protocol);
         }
@@ -1108,14 +1149,30 @@ impl Engine {
             }
             Channel::Session => {
                 self.authorize_session(connection)?;
-                if self.links.iter().any(|other| other.ready_since.is_some()) {
-                    return Err(Failure::Protocol);
+                let peer = connection.peer().ok_or(Failure::Auth)?;
+                if let Some(index) = self
+                    .links
+                    .iter()
+                    .position(|other| other.ready_since.is_some())
+                {
+                    let other = &self.links[index];
+                    if other.peer() != Some(peer)
+                        || self.link_busy(other.id)
+                        || self.link_rank(other) <= self.link_rank(connection)
+                    {
+                        return Err(Failure::Stopped);
+                    }
+                    // This callback runs inside indexed connection polling.
+                    // Leave the slot in place until the poller retires it.
+                    let loser = &mut self.links[index];
+                    loser.superseded = true;
+                    loser.ready_since = None;
+                    loser.transport.cancel();
                 }
                 connection.ready_since = Some(now);
-                if let Some(target) = self
-                    .reconnect
-                    .as_mut()
-                    .filter(|target| target.peer == auth.id)
+                if connection.dialer()
+                    && let Some(target) =
+                        self.reconnect.as_mut().filter(|target| target.peer == peer)
                 {
                     target.last_good = Some(connection.transport.address);
                     target.sequence = 0;
@@ -1126,20 +1183,63 @@ impl Engine {
         Ok(())
     }
 
+    fn pair_directions(&self, connection: &Connection) -> (bool, bool) {
+        let caps = connection
+            .remote_hello
+            .as_ref()
+            .map_or(0, |hello| hello.caps);
+        (
+            self.config.role.controls() && caps & wire::CAN_RECEIVE != 0,
+            self.config.role.receives() && caps & wire::CAN_CONTROL != 0,
+        )
+    }
+
+    fn capture_allowed(&self, connection: &Connection) -> bool {
+        let (outbound, _) = self.pair_directions(connection);
+        outbound
+            && (connection.dialer() || connection.supports(wire::NON_DIALER_EPOCH))
+            && connection
+                .peer()
+                .and_then(|id| self.pins.get(&id))
+                .is_some_and(|pin| pin.outbound_control)
+    }
+
+    fn receive_allowed(&self, connection: &Connection) -> bool {
+        let (_, inbound) = self.pair_directions(connection);
+        inbound
+            && (!connection.dialer() || connection.supports(wire::NON_DIALER_EPOCH))
+            && connection
+                .peer()
+                .and_then(|id| self.pins.get(&id))
+                .is_some_and(|pin| pin.inbound_control)
+    }
+
     fn authorize_session(&self, connection: &Connection) -> Result<(), Failure> {
         let auth = connection.auth.as_ref().ok_or(Failure::Auth)?;
-        let peer = self
+        if !self
             .pins
             .get(&auth.id)
-            .filter(|peer| peer.leaf_sha256 == auth.pin)
-            .ok_or(Failure::Auth)?;
-        let allowed = match self.config.role {
-            Role::Controller => {
-                peer.outbound_control && matches!(connection.intent, Some(Intent::Trust { .. }))
-            }
-            Role::Receiver => peer.inbound_control && connection.intent.is_none(),
+            .is_some_and(|peer| peer.leaf_sha256 == auth.pin)
+            || !(self.capture_allowed(connection) || self.receive_allowed(connection))
+        {
+            return Err(Failure::Auth);
+        }
+        Ok(())
+    }
+
+    fn link_rank(&self, link: &Connection) -> (Uuid, [u8; 16]) {
+        let dialer = if link.dialer() {
+            &link.local_hello
+        } else {
+            link.remote_hello.as_ref().unwrap_or(&link.local_hello)
         };
-        if allowed { Ok(()) } else { Err(Failure::Auth) }
+        (dialer.device_id, dialer.nonce)
+    }
+
+    fn competing_link(&self, link_id: u64, peer: Uuid) -> bool {
+        self.links.iter().any(|other| other.id != link_id && !other.superseded
+            && (other.peer() == Some(peer) || matches!(other.intent, Some(Intent::Trust { peer: target }) if target == peer))
+            && other.channel() != Some(Channel::Pair))
     }
 
     fn receive_pair(
@@ -1158,13 +1258,14 @@ impl Engine {
                     return Err(Failure::Protocol);
                 }
                 let auth = connection.auth.as_ref().ok_or(Failure::Auth)?;
-                if self.refresh_pins()
+                let directions = self.pair_directions(connection);
+                let receiving = self.receiver_input_pending();
+                if !receiving
+                    && self.refresh_pins()
                     && self.pins.get(&auth.id).is_some_and(|peer| {
                         peer.leaf_sha256 == auth.pin
-                            && match self.config.role {
-                                Role::Controller => peer.outbound_control,
-                                Role::Receiver => peer.inbound_control,
-                            }
+                            && (!directions.0 || peer.outbound_control)
+                            && (!directions.1 || peer.inbound_control)
                     })
                 {
                     connection.pair_replied = true;
@@ -1177,7 +1278,9 @@ impl Engine {
                         },
                     );
                 }
-                if self.pending_pair.is_some()
+                // Never offer or expand trust while injected input can reach the UI.
+                if receiving
+                    || self.pending_pair.is_some()
                     || self
                         .pair_cooldown
                         .contains_key(&connection.transport.address.ip().to_canonical())
@@ -1200,6 +1303,7 @@ impl Engine {
                     id,
                     prompt,
                     pin: auth.pin,
+                    directions,
                     deadline,
                 });
                 connection.deadline = deadline;
@@ -1223,8 +1327,10 @@ impl Engine {
                 let outcome = if result == PairResult::Allowed {
                     let hello = connection.remote_hello.as_ref().ok_or(Failure::Protocol)?;
                     let auth = connection.auth.as_ref().ok_or(Failure::Auth)?;
-                    let outcome = self.commit_pair(hello.device_id, hello.name.clone(), auth.pin);
-                    if outcome == Outcome::Ok && self.config.role == Role::Controller {
+                    let directions = self.pair_directions(connection);
+                    let outcome =
+                        self.commit_pair(hello.device_id, hello.name.clone(), auth.pin, directions);
+                    if outcome == Outcome::Ok && directions.0 {
                         self.set_reconnect(
                             auth.id,
                             Some(Endpoint::Ip(connection.transport.address)),
@@ -1257,23 +1363,24 @@ impl Engine {
             peer_name: remote.name.clone(),
             local_fingerprint: self.identity.fingerprint().short(),
             peer_fingerprint: auth.pin.short(),
-            direction: if self.config.role == Role::Controller {
-                "outbound"
-            } else {
-                "inbound"
+            direction: match self.pair_directions(connection) {
+                (true, true) => "both",
+                (true, false) => "outbound",
+                _ => "inbound",
             },
             incoming,
         })
     }
 
-    fn commit_pair(&mut self, peer: Uuid, name: String, pin: Fingerprint) -> Outcome {
-        let result = Peer::paired(
-            name,
-            pin,
-            self.config.role == Role::Controller,
-            self.config.role == Role::Receiver,
-        )
-        .and_then(|peer_record| self.trust.allow(peer, peer_record));
+    fn commit_pair(
+        &mut self,
+        peer: Uuid,
+        name: String,
+        pin: Fingerprint,
+        directions: (bool, bool),
+    ) -> Outcome {
+        let result = Peer::paired(name, pin, directions.0, directions.1)
+            .and_then(|peer_record| self.trust.allow(peer, peer_record));
         if result.is_ok() && self.refresh_pins() {
             Outcome::Ok
         } else if result.is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied) {
@@ -1284,6 +1391,9 @@ impl Engine {
     }
 
     fn approve(&mut self, id: Uuid, allow: bool, now: Instant) -> Outcome {
+        if allow && self.receiver_input_pending() {
+            return Outcome::Busy;
+        }
         let Some(pending) = self
             .pending_pair
             .take_if(|pending| pending.id == id && pending.deadline > now)
@@ -1295,6 +1405,7 @@ impl Engine {
                 pending.prompt.peer_id,
                 pending.prompt.peer_name,
                 pending.pin,
+                pending.directions,
             )
         } else {
             Outcome::Ok
@@ -1310,14 +1421,14 @@ impl Engine {
         } else {
             PairResult::Storage
         };
-        if result == PairResult::Allowed && self.config.role == Role::Controller {
+        if result == PairResult::Allowed && pending.directions.0 {
             // TCP source port is ephemeral. Prefer discovered/configured
             // endpoints, using the protocol default only as an address hint.
             self.set_reconnect(pending.prompt.peer_id, None, now);
             if let Some(target) = &mut self.reconnect {
                 let mut address = pending.prompt.address;
                 address.set_port(crate::config::DEFAULT_PORT);
-                target.explicit = Some(Endpoint::Ip(address));
+                target.address_hint = Some(address);
             }
         }
         let _ = self.emit(Event::PairClosed(id));
@@ -1337,6 +1448,9 @@ impl Engine {
     }
 
     fn connection_closed(&mut self, connection: Connection, now: Instant, reason: Failure) {
+        if connection.superseded {
+            return;
+        }
         self.close_lease_for(connection.id, now);
         if let Some(pending) = self
             .pending_pair
@@ -1394,7 +1508,7 @@ impl Engine {
             Command::Connect { peer, endpoint } => {
                 if !self.config.enabled || self.suspended {
                     Outcome::Offline
-                } else if self.config.role != Role::Controller {
+                } else if !self.config.role.controls() {
                     Outcome::Platform
                 } else if !self.refresh_pins()
                     || !self.pins.get(&peer).is_some_and(|pin| pin.outbound_control)
@@ -1412,7 +1526,8 @@ impl Engine {
             Command::Pair { endpoint, expected } => {
                 if !self.config.enabled || self.suspended {
                     Outcome::Offline
-                } else if self.pending_pair.is_some()
+                } else if self.receiver_input_pending()
+                    || self.pending_pair.is_some()
                     || self.pair_retry.is_some()
                     || self
                         .links
@@ -1474,6 +1589,7 @@ impl Engine {
                 outcome
             }
             Command::Cancel(id) => {
+                self.cancel_epoch_request(Some(id), Outcome::TimedOut);
                 if self.lease.as_ref().is_some_and(|lease| lease.request == id)
                     && !matches!(self.snapshot().input, InputMode::Remote { .. })
                 {
@@ -1546,6 +1662,9 @@ impl Engine {
             return Outcome::Busy;
         }
         let mut next = self.config.clone();
+        if let Some(role) = patch.role {
+            next.role = role;
+        }
         if let Some(edge) = patch.edge {
             next.edge = edge;
         }
@@ -1584,8 +1703,25 @@ impl Engine {
         {
             return Outcome::Storage;
         }
+        let role_changed = self.config.role != next.role;
         self.config = next;
-        self.end_lease(Reason::User, now, true);
+        if role_changed {
+            self.disconnect(Reason::User, now);
+            if self.config.role.controls() {
+                if let Some(target) = &mut self.reconnect {
+                    target.next = now;
+                    target.sequence = 0;
+                }
+                self.select_configured_peer(now);
+            } else {
+                self.reconnect = None;
+            }
+            if self.config.enabled && !self.suspended && self.open_listener().is_err() {
+                return Outcome::Transport;
+            }
+        } else {
+            self.end_lease(Reason::User, now, true);
+        }
         Outcome::Ok
     }
 

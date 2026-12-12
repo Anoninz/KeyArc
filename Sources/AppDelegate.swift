@@ -438,7 +438,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.representedObject = ["action": "kvm.return"]
             sharingMenu.addItem(item)
         }
-        if let id = sharingState["onlineDeviceId"] as? String,
+        if sharingEnabled, sharingState["role"] as? String != "receiver",
+           let id = sharingState["onlineDeviceId"] as? String,
            let devices = sharingState["devices"] as? [String: Any],
            let peers = devices["trusted"] as? [String: [String: Any]],
            let name = peers[id]?["displayName"] as? String {

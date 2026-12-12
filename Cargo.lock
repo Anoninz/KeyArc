@@ -312,6 +312,7 @@ dependencies = [
 name = "keyarc_windows"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-queue",
  "keyarc_core",
  "ring",
  "serde",

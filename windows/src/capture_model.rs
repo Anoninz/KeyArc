@@ -1,0 +1,341 @@
+use crate::injector::Rect;
+use keyarc_core::{
+    config::{EdgeSettings, Side},
+    input::{ScanCode, windows_to_hid},
+    wire::ScreenInfo,
+};
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const REVOKED: u64 = u64::MAX;
+
+/// An emergency raised by a hook must win over a concurrent activation.
+pub struct CaptureRoute(AtomicU64);
+
+impl Default for CaptureRoute {
+    fn default() -> Self {
+        Self(AtomicU64::new(REVOKED))
+    }
+}
+
+impl CaptureRoute {
+    pub fn generation(&self) -> u64 {
+        let value = self.0.load(Ordering::Acquire);
+        if value == REVOKED { 0 } else { value }
+    }
+
+    pub fn prepare(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+
+    pub fn revoke(&self) {
+        self.0.store(REVOKED, Ordering::Release);
+    }
+
+    pub fn activate(&self, generation: u64) -> bool {
+        generation != 0
+            && generation != REVOKED
+            && match self
+                .0
+                .compare_exchange(0, generation, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => true,
+                Err(current) => current == generation,
+            }
+    }
+}
+
+pub const EXTRA_INFO: usize = 0x4b41_4b56;
+
+pub fn accepts_event(flags: u32, injected_mask: u32, extra: usize) -> bool {
+    flags & injected_mask == 0 && extra != EXTRA_INFO
+}
+
+pub fn physical_key(scan: u32, extended: bool) -> Option<u16> {
+    windows_to_hid(ScanCode {
+        make: u8::try_from(scan).ok()?,
+        is_extended: extended,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Monitor {
+    pub rect: Rect,
+    pub dpi: u32,
+}
+
+impl Monitor {
+    pub fn metadata(self, generation: u32, count: u16) -> ScreenInfo {
+        let dpi = u64::from(self.dpi.max(1));
+        let dips = |px: i32| (u64::from(px.max(1) as u32) * 96 + dpi / 2) / dpi;
+        ScreenInfo {
+            screen_gen: generation,
+            logical_width: dips(self.rect.width) as u32,
+            logical_height: dips(self.rect.height) as u32,
+            scale_percent: ((dpi * 100 + 48) / 96).min(u64::from(u16::MAX)) as u16,
+            physical_width: self.rect.width.max(0) as u32,
+            physical_height: self.rect.height.max(0) as u32,
+            display_count: count,
+        }
+    }
+
+    pub fn pixels(self, dips: u16) -> i32 {
+        ((u64::from(dips) * u64::from(self.dpi) + 48) / 96).min(i32::MAX as u64) as i32
+    }
+}
+
+pub fn number(side: Side) -> u8 {
+    match side {
+        Side::Left => 0,
+        Side::Right => 1,
+        Side::Top => 2,
+        Side::Bottom => 3,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seam {
+    pub monitor: Monitor,
+    pub side: Side,
+    low: i32,
+    high: i32,
+}
+
+impl Seam {
+    pub fn encode(self, along: i32) -> u16 {
+        let span = i64::from(self.high - self.low);
+        (i64::from(along.clamp(self.low, self.high) - self.low) * 65535 / span) as u16
+    }
+
+    pub fn restore(self, position: u16) -> (i32, i32) {
+        let along = self.low
+            + ((i64::from(self.high - self.low) * i64::from(position) + 32767) / 65535) as i32;
+        let m = self.monitor.rect;
+        let inset = self.monitor.pixels(8).max(1);
+        match self.side {
+            Side::Left => (m.x + inset, along),
+            Side::Right => (m.x + m.width - 1 - inset, along),
+            Side::Top => (along, m.y + inset),
+            Side::Bottom => (along, m.y + m.height - 1 - inset),
+        }
+    }
+}
+
+fn axes(side: Side, r: Rect) -> (i32, i32, i32, i32) {
+    match side {
+        Side::Left | Side::Right => (r.x, r.x + r.width, r.y, r.y + r.height),
+        Side::Top | Side::Bottom => (r.y, r.y + r.height, r.x, r.x + r.width),
+    }
+}
+
+pub fn sample(
+    monitors: &[Monitor],
+    settings: &EdgeSettings,
+    point: (i32, i32),
+) -> Option<(Seam, i32)> {
+    let side = settings.side;
+    let low_side = matches!(side, Side::Left | Side::Top);
+    let (normal, along) = match side {
+        Side::Left | Side::Right => point,
+        Side::Top | Side::Bottom => (point.1, point.0),
+    };
+    monitors.iter().find_map(|&monitor| {
+        let (near, far, start, finish) = axes(side, monitor.rect);
+        let distance = if low_side {
+            normal - near
+        } else {
+            far - 1 - normal
+        };
+        let corner = monitor.pixels(settings.corner_dp);
+        let mut low = start + corner;
+        let mut high = finish - 1 - corner;
+        if !(0..=monitor.pixels(2)).contains(&distance) || along < low || along > high {
+            return None;
+        }
+        for other in monitors.iter().filter(|other| **other != monitor) {
+            let (a, b, c, d) = axes(side, other.rect);
+            let covers = if low_side {
+                a < near && near <= b
+            } else {
+                a <= far && far < b
+            };
+            if covers {
+                if (c..d).contains(&along) {
+                    return None;
+                }
+                if d <= along {
+                    low = low.max(d);
+                }
+                if c > along {
+                    high = high.min(c - 1);
+                }
+            }
+        }
+        (high > low).then_some((
+            Seam {
+                monitor,
+                side,
+                low,
+                high,
+            },
+            along,
+        ))
+    })
+}
+
+/// Windows supplies pixel rectangles in one desktop coordinate space. Anchor
+/// the DIP arrangement to the primary, then place touching neighbors along
+/// the same boundary. Each display keeps its own DIP dimensions.
+pub fn logical_rects(monitors: &[Monitor], primary: usize) -> Vec<Rect> {
+    let mut logical: Vec<_> = monitors
+        .iter()
+        .map(|monitor| {
+            let info = monitor.metadata(1, 1);
+            Rect {
+                x: monitor.rect.x,
+                y: monitor.rect.y,
+                width: info.logical_width as i32,
+                height: info.logical_height as i32,
+            }
+        })
+        .collect();
+    if primary >= monitors.len() {
+        return logical;
+    }
+    let mut placed = vec![false; monitors.len()];
+    placed[primary] = true;
+    let mut queue = vec![primary];
+    let scale = |px: i32, dpi: u32| (f64::from(px) * 96.0 / f64::from(dpi.max(1))).round() as i32;
+    while let Some(index) = queue.pop() {
+        let parent = monitors[index];
+        let a = parent.rect;
+        let origin = logical[index];
+        for (other, monitor) in monitors.iter().enumerate() {
+            if placed[other] {
+                continue;
+            }
+            let b = monitor.rect;
+            let child = logical[other];
+            let overlap_y = a.y.max(b.y);
+            let overlap_x = a.x.max(b.x);
+            let position = if overlap_y < (a.y + a.height).min(b.y + b.height)
+                && (a.x + a.width == b.x || b.x + b.width == a.x)
+            {
+                let x = if a.x + a.width == b.x {
+                    origin.x + origin.width
+                } else {
+                    origin.x - child.width
+                };
+                let y = origin.y + scale(overlap_y - a.y, parent.dpi)
+                    - scale(overlap_y - b.y, monitor.dpi);
+                Some((x, y))
+            } else if overlap_x < (a.x + a.width).min(b.x + b.width)
+                && (a.y + a.height == b.y || b.y + b.height == a.y)
+            {
+                let x = origin.x + scale(overlap_x - a.x, parent.dpi)
+                    - scale(overlap_x - b.x, monitor.dpi);
+                let y = if a.y + a.height == b.y {
+                    origin.y + origin.height
+                } else {
+                    origin.y - child.height
+                };
+                Some((x, y))
+            } else {
+                None
+            };
+            if let Some((x, y)) = position {
+                logical[other].x = x;
+                logical[other].y = y;
+                placed[other] = true;
+                queue.push(other);
+            }
+        }
+    }
+    for (index, monitor) in monitors
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !placed[*index])
+    {
+        let primary = monitors[primary];
+        logical[index].x = scale(monitor.rect.x - primary.rect.x, primary.dpi) + primary.rect.x;
+        logical[index].y = scale(monitor.rect.y - primary.rect.y, primary.dpi) + primary.rect.y;
+    }
+    logical
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keyarc_core::config::Config;
+
+    #[test]
+    fn monitor_metadata_and_seam_use_the_same_dpi() {
+        let left = Monitor {
+            rect: Rect {
+                x: -3840,
+                y: 0,
+                width: 3840,
+                height: 2160,
+            },
+            dpi: 192,
+        };
+        let right = Monitor {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            dpi: 96,
+        };
+        let info = left.metadata(7, 2);
+        assert_eq!(
+            (info.logical_width, info.logical_height, info.scale_percent),
+            (1920, 1080, 200)
+        );
+        assert_eq!(
+            (
+                info.physical_width,
+                info.physical_height,
+                info.display_count
+            ),
+            (3840, 2160, 2)
+        );
+        let logical = logical_rects(&[left, right], 1);
+        assert_eq!(
+            (logical[0].x, logical[0].width, logical[1].x),
+            (-1920, 1920, 0)
+        );
+        let settings = Config::default().edge;
+        assert!(sample(&[left, right], &settings, (-1, 100)).is_none());
+        assert!(sample(&[left, right], &settings, (-1, 2140)).is_none());
+        let (seam, along) = sample(&[left, right], &settings, (-3, 1500)).unwrap();
+        assert_eq!(seam.restore(seam.encode(along)), (-17, 1500));
+    }
+
+    #[test]
+    fn emergency_prevents_reactivation_until_a_new_acquisition() {
+        let route = CaptureRoute::default();
+        assert!(!route.activate(3));
+        route.prepare();
+        assert!(route.activate(3));
+        assert_eq!(route.generation(), 3);
+        route.revoke();
+        assert!(!route.activate(3));
+        assert!(!route.activate(4));
+        assert_eq!(route.generation(), 0);
+        route.prepare();
+        assert!(route.activate(4));
+        assert_eq!(route.generation(), 4);
+    }
+
+    #[test]
+    fn physical_sides_and_injected_events_are_distinct() {
+        assert_eq!(physical_key(0x1d, false), Some(0xe0));
+        assert_eq!(physical_key(0x1d, true), Some(0xe4));
+        assert_eq!(physical_key(0x138, false), None);
+        assert!(accepts_event(1, 0x10, 0));
+        assert!(!accepts_event(0x10, 0x10, 0));
+        assert!(!accepts_event(0, 0x10, EXTRA_INFO));
+    }
+}
