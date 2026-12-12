@@ -238,6 +238,8 @@ fn serve(pipe: Handle, principal: &Principal, jobs: &SyncSender<Job>, stop: &Ato
             let deadline = Instant::now()
                 + if request.cmd == "pair" {
                     Duration::from_millis(64_800)
+                } else if request.cmd == "switch" {
+                    Duration::from_millis(3350)
                 } else {
                     Duration::from_millis(1_950)
                 };
@@ -419,6 +421,8 @@ pub fn cli(args: &[String]) -> i32 {
         let deadline = Instant::now()
             + if request.cmd == "pair" {
                 Duration::from_secs(65)
+            } else if request.cmd == "switch" {
+                Duration::from_millis(3500)
             } else {
                 Duration::from_secs(2)
             };

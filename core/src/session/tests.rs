@@ -55,8 +55,8 @@ impl TestMachine {
         let now = Instant::now();
         self.engine.tick(now);
         while let Some(event) = self.engine.pop_event() {
-            if let Event::Platform { ticket, action } = event {
-                match action {
+            if let Event::Platform { ticket, ref action } = event {
+                match *action {
                     PlatformAction::Inject(input) => self.injected.push(input),
                     PlatformAction::Release(input) => self.released.push(input),
                     _ => {}
@@ -1171,4 +1171,164 @@ fn controller_caps_online_pool_at_eight_trusted_devices() {
         );
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+fn adjacent_layout(
+    host: &mut TestMachine,
+    a: &TestMachine,
+    b: &TestMachine,
+) -> crate::topology::Topology {
+    use crate::{
+        config::Side,
+        topology::{Link, RemoteNode, Topology},
+    };
+    let a_node = format!("peer:{}", a.id);
+    let b_node = format!("peer:{}", b.id);
+    let link = |from: &str, to: &str, from_span: [u16; 2], to_span: [u16; 2]| Link {
+        from: from.into(),
+        from_side: Side::Right,
+        from_span,
+        to: to.into(),
+        to_side: Side::Left,
+        to_span,
+        bidirectional: true,
+    };
+    host.engine.platform_displays(
+        vec!["display:start".into(), "display:end".into()],
+        Some("display:start".into()),
+    );
+    Topology {
+        remote_nodes: vec![
+            RemoteNode {
+                id: a_node.clone(),
+                rect: [1920, 0, 1920, 1080],
+            },
+            RemoteNode {
+                id: b_node.clone(),
+                rect: [3840, 0, 1600, 900],
+            },
+        ],
+        links: vec![
+            link("display:start", &a_node, [200, 60000], [300, 59000]),
+            link(&a_node, &b_node, [10000, 50000], [12000, 48000]),
+            link(&b_node, "display:end", [10000, 50000], [15000, 45000]),
+        ],
+    }
+}
+
+#[test]
+fn enhanced_edge_routes_a_to_b_and_returns_to_an_explicit_local_display() {
+    use crate::{config::Side, topology::Destination};
+    let (mut host, mut a, mut b) = online_pool();
+    let layout = adjacent_layout(&mut host, &a, &b);
+    host.engine.command(
+        40,
+        Command::SaveLayout {
+            config_revision: 0,
+            topology: layout.clone(),
+        },
+        Instant::now(),
+    );
+    host.engine.command(
+        41,
+        Command::SaveLayout {
+            config_revision: 0,
+            topology: layout.clone(),
+        },
+        Instant::now(),
+    );
+    host.pump();
+    assert_eq!(host.complete(40), Some(Outcome::Ok));
+    assert_eq!(host.complete(41), Some(Outcome::Busy));
+    assert_eq!(host.engine.configuration().revision, 1);
+    assert_eq!(host.engine.configuration().topology, layout);
+    test_switch(&mut host, a.id, 42);
+    pump_pool(&mut host, &mut a, &mut b, |host, a, _| {
+        host.complete(42) == Some(Outcome::Ok)
+            && matches!(a.engine.input_mode(), InputMode::Receiving { .. })
+    });
+    assert_eq!(
+        a.engine.edge_return(1, 5000, Instant::now()),
+        Outcome::Invalid
+    );
+    assert_eq!(a.engine.edge_return(1, 30000, Instant::now()), Outcome::Ok);
+    pump_pool(
+        &mut host,
+        &mut a,
+        &mut b,
+        |host, _, b| matches!(host.engine.input_mode(), InputMode::Remote { peer, .. } if peer == b.id),
+    );
+    assert!(b.events.iter().any(|event| matches!(
+        event,
+        Event::Platform {
+            action: PlatformAction::PrepareReceiver {
+                edge: 0,
+                position: 30000,
+                ..
+            },
+            ..
+        }
+    )));
+    assert_eq!(b.engine.edge_return(1, 20000, Instant::now()), Outcome::Ok);
+    pump_pool(&mut host, &mut a, &mut b, |host, _, b| {
+        host.engine.input_mode() == InputMode::Local && b.engine.input_mode() == InputMode::Local
+    });
+    assert!(host.events.iter().any(|event| matches!(event, Event::Platform {
+        action: PlatformAction::RestoreDisplay(Destination { node, side: Side::Left, position: 22500 }), ..
+    } if node == "display:end")));
+}
+
+#[test]
+fn slow_release_does_not_consume_destination_activation_time() {
+    let (mut host, mut a, mut b) = active_with_pressed_key();
+    let start = Instant::now();
+    host.engine.command(
+        32,
+        Command::Switch {
+            target: b.id,
+            edge: 4,
+            position: 0,
+        },
+        start,
+    );
+    let Some(Event::Platform {
+        ticket,
+        action: PlatformAction::RestoreCapture { .. },
+    }) = host.engine.pop_event()
+    else {
+        panic!("missing controller restore");
+    };
+    pump_pool(&mut host, &mut a, &mut b, |host, _, _| {
+        host.engine.snapshot().remote_release == "confirmed"
+    });
+    let nearly_expired = start + Duration::from_millis(1400);
+    host.engine
+        .platform_result(PlatformResult { ticket, ok: true }, nearly_expired);
+    host.engine.tick_handoff(nearly_expired);
+    host.engine.tick_lease(start + Duration::from_millis(1600));
+    pump_pool(&mut host, &mut a, &mut b, |host, _, _| {
+        host.complete(32) == Some(Outcome::Ok)
+    });
+    assert!(matches!(host.engine.input_mode(), InputMode::Remote { peer, .. } if peer == b.id));
+}
+
+#[test]
+fn migrated_primary_seam_is_bound_once_and_never_moves_to_a_replacement() {
+    let mut host = TestMachine::new(Role::Controller);
+    let peer = Uuid::from_u128(55);
+    host.engine.config.topology =
+        crate::topology::Topology::legacy(peer, crate::config::Side::Right);
+    host.engine
+        .platform_displays(vec!["display:a".into()], Some("display:a".into()));
+    assert_eq!(
+        host.engine.configuration().topology.links[0].from,
+        "display:a"
+    );
+    host.engine
+        .platform_displays(vec!["display:b".into()], Some("display:b".into()));
+    assert_eq!(
+        host.engine.configuration().topology.links[0].from,
+        "display:a"
+    );
+    assert!(!host.engine.displays.contains("display:a"));
 }

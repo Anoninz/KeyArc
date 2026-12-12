@@ -255,6 +255,15 @@ impl TrustStore {
     }
 
     /// Called only by the single session coordinator.
+    pub fn only_outbound_peer(&self) -> Option<Uuid> {
+        let peers = self.load().ok()?;
+        let mut outbound = peers
+            .into_iter()
+            .filter(|(_, record)| record.outbound_control);
+        let (peer, _) = outbound.next()?;
+        outbound.next().is_none().then_some(peer)
+    }
+
     pub fn allow(&self, id: Uuid, peer: Peer) -> io::Result<()> {
         let mut peers = self.load()?;
         if let Some(existing) = peers.get_mut(&id) {

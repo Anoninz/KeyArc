@@ -33,7 +33,7 @@ const SMALL: i32 = 5;
 const INVALID: i32 = -1;
 const STORAGE: i32 = -2;
 const PLATFORM: i32 = -3;
-const MAX_COMMAND: usize = 16 * 1024;
+const MAX_COMMAND: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
@@ -183,6 +183,14 @@ enum Request {
         revision: u64,
         patch: crate::config::SettingsPatch,
     },
+    SaveLayout {
+        config_revision: u64,
+        topology: crate::topology::Topology,
+    },
+    PlatformDisplays {
+        ids: Vec<String>,
+        primary: Option<String>,
+    },
     Suspend,
     Resume,
     NetworkChanged,
@@ -226,12 +234,20 @@ impl Request {
             Self::Cancel { request } => Command::Cancel(request),
             Self::Enable => Command::SetEnabled(true),
             Self::Disable => Command::SetEnabled(false),
+            Self::SaveLayout {
+                config_revision,
+                topology,
+            } => Command::SaveLayout {
+                config_revision,
+                topology,
+            },
             Self::Suspend => Command::Suspend,
             Self::Resume => Command::Resume,
             Self::NetworkChanged => Command::NetworkChanged,
             Self::Status
             | Self::Devices
             | Self::Settings
+            | Self::PlatformDisplays { .. }
             | Self::PlatformScreen { .. }
             | Self::PlatformEdge { .. } => {
                 return Err(config::invalid("snapshot is not a session command"));
@@ -356,7 +372,7 @@ impl Shared {
     }
 
     fn action_is_live(&self, action: &KvmAction) -> bool {
-        !matches!(action.tag, 1 | 2 | 4)
+        !matches!(action.tag, 1 | 2 | 4 | 6)
             || self.platform_generation.load(Ordering::Acquire) == action.generation
     }
 }
@@ -418,7 +434,10 @@ impl Handle {
         }
         let mut config = self.options.config.clone();
         if let Some(path) = &self.options.config_path {
-            match Config::load(path) {
+            match Config::load_with_legacy_peer(
+                path,
+                TrustStore::new(self.options.trust_path.clone()).only_outbound_peer(),
+            ) {
                 Ok(loaded) => config = loaded,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => return STORAGE,
@@ -584,6 +603,7 @@ fn execute(
 ) {
     match request {
         Request::PlatformScreen { info } => engine.screen_changed(info),
+        Request::PlatformDisplays { ids, primary } => engine.platform_displays(ids, primary),
         Request::PlatformEdge {
             generation,
             epoch,
@@ -633,7 +653,7 @@ fn pack(event: &Event) -> Envelope {
                 epoch: ticket.epoch,
                 ..KvmAction::default()
             };
-            match *action {
+            match action.clone() {
                 PlatformAction::PrepareReceiver {
                     edge,
                     position,
@@ -645,6 +665,19 @@ fn pack(event: &Event) -> Envelope {
                     record.c = screen_gen as i32;
                 }
                 PlatformAction::AcquireCapture => record.tag = 2,
+                PlatformAction::AcquireAdjacent { peer } => {
+                    record.tag = 2;
+                    return Envelope::json(record, &peer);
+                }
+                PlatformAction::ReceiveEdges(bands) => {
+                    record.tag = 6;
+                    return Envelope::json(record, &bands);
+                }
+                PlatformAction::RestoreDisplay(target) => {
+                    record.tag = 3;
+                    record.a = -1;
+                    return Envelope::json(record, &target);
+                }
                 PlatformAction::RestoreCapture { position } => {
                     record.tag = 3;
                     record.a = position.map_or(-1, i32::from);

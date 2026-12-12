@@ -101,6 +101,7 @@ final class InputRouter {
         var edge = KVMEdgePressure.Settings()
         var topology = KVMTopology(displays: [], side: .right, corners: 24)
         var edgePeer: String?
+        var routes: [KVMTopology.Route] = []
         var generation: UInt32 = 0
     }
 
@@ -380,13 +381,17 @@ final class InputRouter {
         case .local: break
         }
 
-        if type == .mouseMoved || draggedButton(event, type: type) != nil, let peer = switching.edgePeer {
+        if type == .mouseMoved || draggedButton(event, type: type) != nil {
             let delta = CGPoint(x: event.getDoubleValueField(.mouseEventDeltaX),
                                 y: event.getDoubleValueField(.mouseEventDeltaY))
             let dragging = (0..<5).contains { physical[Self.mouseOffset + $0] }
             if let seam = pressure.move(point: event.location, delta: delta, dragging: dragging,
                     at: event.timestamp / 1_000_000, topology: switching.topology, settings: switching.edge) {
-                requestSwitch(peer, seam: seam, position: seam.encode(event.location))
+                if let route = switching.routes.first(where: { $0.seam == seam }) {
+                    requestSwitch(route.target, seam: seam, position: route.position(event.location))
+                } else if let peer = switching.edgePeer {
+                    requestSwitch(peer, seam: seam, position: seam.encode(event.location))
+                }
             }
         }
 

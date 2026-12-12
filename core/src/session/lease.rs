@@ -43,6 +43,8 @@ pub(super) struct Lease {
     pub(super) epoch: u32,
     edge: u8,
     pub(super) request: u64,
+    adjacent: bool,
+    edge_bands: Vec<crate::topology::EdgeBand>,
     phase: Phase,
     deadline: Instant,
     pressed: Pressed,
@@ -79,10 +81,7 @@ impl Lease {
 pub(super) struct EpochRequest {
     conn: u64,
     token: u64,
-    request: u64,
-    edge: u8,
-    position: u16,
-    deadline: Instant,
+    intent: SwitchRequest,
 }
 
 struct SwitchRequest {
@@ -91,6 +90,7 @@ struct SwitchRequest {
     edge: u8,
     position: u16,
     deadline: Instant,
+    adjacent: bool,
 }
 
 pub(super) struct Handoff {
@@ -229,9 +229,9 @@ impl Engine {
     pub(super) fn cancel_epoch_request(&mut self, id: Option<u64>, outcome: Outcome) {
         if let Some(pending) = self
             .epoch_request
-            .take_if(|pending| id.is_none_or(|id| pending.request == id))
+            .take_if(|pending| id.is_none_or(|id| pending.intent.id == id))
         {
-            self.complete(pending.request, outcome);
+            self.complete(pending.intent.id, outcome);
         }
     }
 
@@ -271,6 +271,7 @@ impl Engine {
             edge,
             position,
             deadline: now + LEASE_TIMEOUT,
+            adjacent: false,
         };
         if let Some(source) = self.lease.as_ref().map(|lease| (lease.conn, lease.epoch)) {
             let destination = self.links[index].id;
@@ -335,13 +336,8 @@ impl Engine {
         index: usize,
         ready: super::RemoteReady,
     ) -> Outcome {
-        let SwitchRequest {
-            id: request,
-            target,
-            edge,
-            position,
-            deadline,
-        } = intent;
+        let edge = intent.edge;
+        let position = intent.position;
         let connection = &self.links[index];
         let conn = connection.id;
         if !connection.dialer() {
@@ -354,10 +350,7 @@ impl Engine {
             self.epoch_request = Some(EpochRequest {
                 conn,
                 token,
-                request,
-                edge,
-                position,
-                deadline,
+                intent,
             });
             return Outcome::Ok;
         }
@@ -380,7 +373,7 @@ impl Engine {
             return Outcome::Transport;
         }
         self.links[index].max_epoch = epoch;
-        self.begin_capture(conn, target, epoch, request, edge, deadline);
+        self.begin_capture(conn, epoch, intent);
         Outcome::Ok
     }
 
@@ -413,10 +406,11 @@ impl Engine {
         if !handoff.released || self.restoring.is_some() {
             return;
         }
-        let Some(handoff) = self.handoff.take() else {
+        let Some(mut handoff) = self.handoff.take() else {
             return;
         };
         let request = handoff.request.id;
+        handoff.request.deadline = now + LEASE_TIMEOUT;
         let outcome = match self.switch_link(handoff.request.target, now) {
             Ok((index, ready)) if self.links[index].id == handoff.destination => {
                 self.start_switch(handoff.request, index, ready)
@@ -429,26 +423,20 @@ impl Engine {
         }
     }
 
-    fn begin_capture(
-        &mut self,
-        conn: u64,
-        peer: Uuid,
-        epoch: u32,
-        request: u64,
-        edge: u8,
-        deadline: Instant,
-    ) {
+    fn begin_capture(&mut self, conn: u64, epoch: u32, intent: SwitchRequest) {
         let generation = self.id();
         self.remote_release = None;
         self.lease = Some(Lease {
-            peer,
+            peer: intent.target,
             conn,
             generation,
             epoch,
-            edge,
+            edge: intent.edge,
+            adjacent: intent.adjacent,
+            edge_bands: Vec::new(),
             phase: Phase::AwaitReady,
-            request,
-            deadline,
+            request: intent.id,
+            deadline: intent.deadline,
             pressed: Pressed::default(),
             outbound: InputQueue::default(),
             incoming: VecDeque::new(),
@@ -524,15 +512,16 @@ impl Engine {
             return Ok(());
         };
         let peer = connection.peer().ok_or(Failure::Auth)?;
+        let intent = pending.intent;
         if epoch == 0
             || self.lease.is_some()
             || self.debt.is_some()
             || self.restoring.is_some()
             || self.competing_link(connection.id, peer)
         {
-            self.complete(pending.request, Outcome::Busy);
-        } else if now >= pending.deadline {
-            self.complete(pending.request, Outcome::TimedOut);
+            self.complete(intent.id, Outcome::Busy);
+        } else if now >= intent.deadline {
+            self.complete(intent.id, Outcome::TimedOut);
         } else if let Some(ready) = connection.ready.filter(|ready| ready.available)
             && self.local_control
             && self.capture_allowed(connection)
@@ -540,24 +529,17 @@ impl Engine {
             if let Err(error) = connection.send(
                 epoch,
                 Message::Enter {
-                    edge: pending.edge,
-                    position: pending.position,
+                    edge: intent.edge,
+                    position: intent.position,
                     screen_gen: ready.screen_gen,
                 },
             ) {
-                self.complete(pending.request, Outcome::Transport);
+                self.complete(intent.id, Outcome::Transport);
                 return Err(error);
             }
-            self.begin_capture(
-                connection.id,
-                peer,
-                epoch,
-                pending.request,
-                pending.edge,
-                pending.deadline,
-            );
+            self.begin_capture(connection.id, epoch, intent);
         } else {
-            self.complete(pending.request, Outcome::Platform);
+            self.complete(intent.id, Outcome::Platform);
         }
         Ok(())
     }
@@ -696,13 +678,23 @@ impl Engine {
                 Ok(())
             }
             Message::EdgeReturn { edge, position } if controller => {
-                let lease = self.lease.as_ref().ok_or(Failure::Protocol)?;
-                if lease.phase != Phase::Remote || (lease.edge != 4 && lease.edge != edge) {
-                    return Err(Failure::Protocol);
-                }
-                self.end_lease_at(Reason::User, now, false, Some(position));
-                connection.awaiting_release = Some((epoch, now + LEASE_TIMEOUT));
-                connection.send(epoch, Message::ReleaseAll(Reason::User as u8))
+                self.handle_edge_return(connection, epoch, edge, position, now)
+            }
+            Message::EdgeSetup(bands) if !controller && connection.supports(wire::EDGE_REPORT) => {
+                let lease = self
+                    .lease
+                    .as_mut()
+                    .filter(|lease| {
+                        lease.phase == Phase::AwaitActivate && lease.edge_bands.is_empty()
+                    })
+                    .ok_or(Failure::Protocol)?;
+                lease.edge_bands.clone_from(&bands);
+                let generation = lease.generation;
+                let ticket = self.ticket(generation, epoch);
+                self.emit(Event::Platform {
+                    ticket,
+                    action: PlatformAction::ReceiveEdges(bands),
+                })
             }
             Message::EnterReady(result) if controller => {
                 let lease = self
@@ -723,11 +715,13 @@ impl Engine {
                     );
                     return Ok(());
                 }
+                let action = if lease.adjacent {
+                    PlatformAction::AcquireAdjacent { peer: lease.peer }
+                } else {
+                    PlatformAction::AcquireCapture
+                };
                 let ticket = self.ticket(lease.generation, epoch);
-                self.emit(Event::Platform {
-                    ticket,
-                    action: PlatformAction::AcquireCapture,
-                })?;
+                self.emit(Event::Platform { ticket, action })?;
                 if let Some(lease) = &mut self.lease {
                     lease.phase = Phase::Capturing(ticket);
                 }
@@ -773,6 +767,96 @@ impl Engine {
             }
             _ => Err(Failure::Protocol),
         }
+    }
+
+    fn handle_edge_return(
+        &mut self,
+        connection: &mut Connection,
+        epoch: u32,
+        edge: u8,
+        position: u16,
+        now: Instant,
+    ) -> Result<(), Failure> {
+        use crate::{
+            config::Side,
+            topology::{PRIMARY_DISPLAY, peer_id, valid_display},
+        };
+        let lease = self
+            .lease
+            .as_ref()
+            .filter(|lease| lease.phase == Phase::Remote)
+            .ok_or(Failure::Protocol)?;
+        let mut destination = None;
+        let mut handoff = None;
+        let legacy = lease.edge_bands.is_empty();
+        if legacy {
+            if lease.edge != 4 && lease.edge != edge {
+                return Err(Failure::Protocol);
+            }
+            // Legacy receivers still return on their entry edge. If that
+            // interval has a local destination, map it across the saved seam.
+            if let Some(side) = Side::from_edge(edge)
+                && let Some(mut mapped) =
+                    self.config
+                        .topology
+                        .route(&format!("peer:{}", lease.peer), side, position)
+                && valid_display(&mapped.node)
+            {
+                if mapped.node == PRIMARY_DISPLAY
+                    && let Some(primary) = &self.primary_display
+                {
+                    mapped.node.clone_from(primary);
+                }
+                if self.displays.contains(&mapped.node) {
+                    destination = Some(mapped);
+                }
+            }
+        } else {
+            let side = Side::from_edge(edge).ok_or(Failure::Protocol)?;
+            let node = format!("peer:{}", lease.peer);
+            let Some(mut mapped) = self.config.topology.route(&node, side, position) else {
+                return Ok(()); // A sample outside a configured interval cannot change ownership.
+            };
+            if let Some(target) = peer_id(&mapped.node) {
+                if let Ok((index, _)) = self.switch_link(target, now) {
+                    handoff = Some(Handoff {
+                        request: SwitchRequest {
+                            id: 0,
+                            target,
+                            edge: mapped.side.edge(),
+                            position: mapped.position,
+                            deadline: now + LEASE_TIMEOUT,
+                            adjacent: true,
+                        },
+                        source: (connection.id, epoch),
+                        destination: self.links[index].id,
+                        released: false,
+                    });
+                } else {
+                    return Ok(());
+                }
+            } else if valid_display(&mapped.node) {
+                if mapped.node == PRIMARY_DISPLAY
+                    && let Some(primary) = &self.primary_display
+                {
+                    mapped.node.clone_from(primary);
+                }
+                if !self.displays.contains(&mapped.node) {
+                    return Ok(());
+                }
+                destination = Some(mapped);
+            }
+        }
+        self.end_lease_at(
+            Reason::User,
+            now,
+            false,
+            legacy.then_some(position),
+            destination,
+        );
+        self.handoff = handoff;
+        connection.awaiting_release = Some((epoch, now + LEASE_TIMEOUT));
+        connection.send(epoch, Message::ReleaseAll(Reason::User as u8))
     }
 
     fn enter(
@@ -851,6 +935,8 @@ impl Engine {
             epoch,
             request: 0,
             edge,
+            adjacent: false,
+            edge_bands: Vec::new(),
             phase: Phase::Preparing(ticket),
             deadline: now + LEASE_TIMEOUT,
             pressed: Pressed::default(),
@@ -948,7 +1034,21 @@ impl Engine {
                     self.end_lease(Reason::Permission, now, true);
                 } else {
                     lease.phase = Phase::AwaitAck;
-                    self.send_or_close(conn, epoch, Message::Activate);
+                    let enhanced = self
+                        .links
+                        .iter()
+                        .any(|link| link.id == conn && link.supports(wire::EDGE_REPORT));
+                    let bands = if enhanced {
+                        self.config.topology.bands(&format!("peer:{}", lease.peer))
+                    } else {
+                        Vec::new()
+                    };
+                    lease.edge_bands.clone_from(&bands);
+                    if bands.is_empty()
+                        || self.send_or_close(conn, epoch, Message::EdgeSetup(bands))
+                    {
+                        self.send_or_close(conn, epoch, Message::Activate);
+                    }
                 }
             }
             Phase::Preparing(ticket) if ticket == result.ticket => {
@@ -983,7 +1083,7 @@ impl Engine {
         if self
             .epoch_request
             .as_ref()
-            .is_some_and(|pending| now >= pending.deadline)
+            .is_some_and(|pending| now >= pending.intent.deadline)
         {
             self.cancel_epoch_request(None, Outcome::TimedOut);
         }
@@ -1002,9 +1102,12 @@ impl Engine {
             if self
                 .emit(Event::Platform {
                     ticket: next,
-                    action: PlatformAction::RestoreCapture {
-                        position: self.restore_position,
-                    },
+                    action: self.restore_destination.clone().map_or(
+                        PlatformAction::RestoreCapture {
+                            position: self.restore_position,
+                        },
+                        PlatformAction::RestoreDisplay,
+                    ),
                 })
                 .is_ok()
             {
@@ -1168,10 +1271,17 @@ impl Engine {
     pub(super) fn end_lease(&mut self, reason: Reason, now: Instant, notify: bool) {
         self.cancel_handoff(None, Outcome::Cancelled);
         self.cancel_epoch_request(None, Outcome::Cancelled);
-        self.end_lease_at(reason, now, notify, None);
+        self.end_lease_at(reason, now, notify, None, None);
     }
 
-    fn end_lease_at(&mut self, reason: Reason, now: Instant, notify: bool, position: Option<u16>) {
+    fn end_lease_at(
+        &mut self,
+        reason: Reason,
+        now: Instant,
+        notify: bool,
+        position: Option<u16>,
+        destination: Option<crate::topology::Destination>,
+    ) {
         let Some(mut lease) = self.lease.take() else {
             return;
         };
@@ -1190,13 +1300,17 @@ impl Engine {
                 let ticket = self.ticket(lease.generation, lease.epoch);
                 self.restoring = Some(ticket);
                 self.restore_position = position;
+                self.restore_destination = destination;
                 self.restore_retry = Some(now + LEASE_TIMEOUT);
                 if self
                     .emit(Event::Platform {
                         ticket,
-                        action: PlatformAction::RestoreCapture {
-                            position: self.restore_position,
-                        },
+                        action: self.restore_destination.clone().map_or(
+                            PlatformAction::RestoreCapture {
+                                position: self.restore_position,
+                            },
+                            PlatformAction::RestoreDisplay,
+                        ),
                     })
                     .is_err()
                 {
@@ -1274,7 +1388,15 @@ impl Engine {
         else {
             return Outcome::Offline;
         };
-        if edge > 3 || (lease.edge != 4 && lease.edge != edge) {
+        if edge > 3
+            || if lease.edge_bands.is_empty() {
+                lease.edge != 4 && lease.edge != edge
+            } else {
+                !lease.edge_bands.iter().any(|band| {
+                    band.edge == edge && (band.span[0]..=band.span[1]).contains(&position)
+                })
+            }
+        {
             return Outcome::Invalid;
         }
         if self.send_or_close(

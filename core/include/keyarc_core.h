@@ -48,6 +48,7 @@ enum {
     KEYARC_ACTION_RESTORE_CAPTURE = 3,
     KEYARC_ACTION_INJECT = 4,
     KEYARC_ACTION_RELEASE = 5,
+    KEYARC_ACTION_RECEIVE_EDGES = 6,
     KEYARC_EVENT_PAIR_PROMPT = 100,
     KEYARC_EVENT_PAIR_CLOSED = 101,
     KEYARC_EVENT_COMPLETE = 102,
@@ -57,7 +58,10 @@ enum {
 /* Prepare receiver: a/b/c are edge, normalized position, screen generation
  * (read c as uint32_t). Inject/release: c is the input tag, a/b/flags are
  * the corresponding input fields. Restore capture: a is normalized return
- * position, or -1 for the saved entry point. Tags >= 100 carry UTF-8 JSON. */
+ * position, or -1 for the saved entry point. Tag 2 can carry a JSON peer UUID
+ * for an adjacent-device handoff. Tag 3 can carry a JSON display destination,
+ * and tag 6 carries the negotiated array of edge/span pairs. Tags >= 100
+ * carry UTF-8 JSON. */
 typedef struct {
     uint64_t generation;
     uint64_t action_id;

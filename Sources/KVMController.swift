@@ -20,6 +20,7 @@ final class KVMController {
         }
         var role = "controller"
         var preferredReceiveDisplayId: String?
+        var topology: KVMTopology.Layout?
         var controls: Bool { role != "receiver" }
         var receives: Bool { role != "controller" }
         var edge = KVMEdgePressure.Settings()
@@ -132,7 +133,7 @@ final class KVMController {
                 let target = (body["target"] as? String).map { ["target": $0] } ?? [:]
                 let request = KVMIPC.Request(v: 1, id: UUID().uuidString, cmd: command, args: target)
                 guard request.valid else { callback("请求参数无效"); return }
-                let connection = KVMIPC.Connection(deadline: KVMIPC.now() + (command == "pair" ? 65_000 : 2_000))
+                let connection = KVMIPC.Connection(deadline: KVMIPC.now() + (command == "pair" ? 65_000 : (command == "switch" ? 3500 : 2_000)))
                 self.command(request, connection: connection) { response in
                     self.publishKVM()
                     callback(Self.editorError(response))
@@ -151,6 +152,13 @@ final class KVMController {
                     return
                 }
                 submitEditor(["cmd": "forget", "peer": id.uuidString], callback)
+            case "saveLayout":
+                guard let revision = body["configRevision"] as? UInt64,
+                      let topology = body["topology"] as? [String: Any] else {
+                    callback("请求参数无效")
+                    return
+                }
+                submitEditor(["cmd": "save_layout", "config_revision": revision, "topology": topology], callback)
             case "saveSettings":
                 guard let revision = body["revision"] as? UInt64, let patch = body["patch"] as? [String: Any] else {
                     callback("请求参数无效")
@@ -203,6 +211,7 @@ final class KVMController {
         let state: [String: Any] = [
             "role": settings.role, "capabilities": ["pair", "return"] + (settings.controls ? ["capture"] : [])
                 + (settings.receives ? ["receive"] : []),
+            "receiveDisplayId": receiveDisplay?.stableID as Any? ?? NSNull(),
             "localScreen": snapshot["localScreen"] ?? NSNull(), "peerScreen": snapshot["peerScreen"] ?? NSNull(), "available": handle != nil,
             "configRevision": config["revision"] ?? 0, "config": config, "localDevice": config["deviceName"] ?? "KeyArc",
             "inputMode": status()["mode"] ?? "local", "cursorOwner": cursor.owner.rawValue,
@@ -312,6 +321,7 @@ final class KVMController {
             throw Error.core
         }
         handle = core
+        publishDisplayIDs()
         router.attach(send: { record in
             var input = record
             switch keyarc_core_try_push_input(core, &input) {
@@ -434,12 +444,19 @@ final class KVMController {
         _ = send(["cmd": "return"])
     }
 
-    private func restore(position: UInt16?, preservingSwitch: Bool = false) -> Bool {
+    private func restore(position: UInt16?, preservingSwitch: Bool = false, destination: KVMTopology.Destination? = nil) -> Bool {
         router.restoreAsync()
         if capture != nil { localReturnAt = KVMIPC.now() }
         let live = topologyGeneration == displayGeneration.load(ordering: .acquiring)
             ? topology : KVMTopology.read(side: settings.edge.side, corners: settings.edge.cornerDp)
-        let point = capture.flatMap { state -> CGPoint? in
+        let target = destination.flatMap { target in
+            live.displays.first(where: { $0.node == target.node }).map { display in
+                let rect = display.rect
+                let span = target.side.vertical ? rect.minY...rect.maxY : rect.minX...rect.maxX
+                return KVMTopology.Seam(display: display, side: target.side, span: span).decode(target.position)
+            }
+        }
+        let point = target.flatMap { live.project($0) } ?? capture.flatMap { state -> CGPoint? in
             if let position, let seam = state.seam, live.seams.contains(seam) { return live.project(seam.decode(position)) }
             return live.project(state.entry)
         }
@@ -483,7 +500,19 @@ final class KVMController {
         displayPixelSizes = Dictionary(uniqueKeysWithValues: topology.displays.map { display in
             (display.id, Self.panelPixels(display.id))
         })
+        publishDisplayIDs()
         updateSwitching()
+    }
+
+    private func publishDisplayIDs() {
+        let primary = topology.displays.first { $0.id == CGMainDisplayID() }
+        send(["cmd": "platform_displays", "ids": topology.displays.map(\.node),
+              "primary": primary.map { $0.node } as Any? ?? NSNull()])
+    }
+
+    private func readyPeers(_ state: [String: Any]) -> Set<String> {
+        let peers = state["devices"] as? [String: [String: Any]] ?? [:]
+        return Set(peers.compactMap { id, peer in peer["peerReady"] as? Bool == true ? id : nil })
     }
 
     static func targetShortcuts(_ configured: [String: InputRouter.Hotkey], enabled: Bool,
@@ -493,10 +522,16 @@ final class KVMController {
     }
 
     private func updateSwitching() {
-        let peer = snapshot["edgePeerId"] as? String
+        let layout = settings.topology ?? KVMTopology.Layout()
+        let legacy = layout.links.isEmpty
+        let peer = legacy ? snapshot["edgePeerId"] as? String : nil
+        let routes = enabled && lastReady && !legacy
+            ? topology.routes(layout, primary: CGMainDisplayID(), corners: settings.edge.cornerDp,
+                              ready: readyPeers(snapshot)) : []
+        let switchingTopology = legacy ? topology : KVMTopology(displays: topology.displays, seams: routes.map(\.seam))
         let config = InputRouter.Switching(emergency: settings.hotkeys.emergency,
             shortcuts: Self.targetShortcuts(settings.hotkeys.targets, enabled: enabled && settings.controls, coreAvailable: handle != nil),
-            edge: settings.edge, topology: topology, edgePeer: enabled && lastReady ? peer : nil,
+            edge: settings.edge, topology: switchingTopology, edgePeer: enabled && lastReady ? peer : nil, routes: routes,
             generation: topologyGeneration)
         router.setSwitching(config) { [weak self] intent in
             guard let self else { return }
@@ -512,7 +547,7 @@ final class KVMController {
     }
 
     private var receiveDisplay: KVMTopology.Display? {
-        topology.displays.first(where: { String($0.id) == settings.preferredReceiveDisplayId })
+        topology.displays.first(where: { $0.stableID == settings.preferredReceiveDisplayId || String($0.id) == settings.preferredReceiveDisplayId })
             ?? topology.displays.first(where: { $0.id == CGMainDisplayID() })
             ?? topology.displays.first
     }
@@ -539,7 +574,7 @@ final class KVMController {
         topology.displays.map { display in
             let physical = displayPixelSizes[display.id] ?? .zero
             let rect = display.rect
-            return ["id": display.id, "rect": [rect.minX, rect.minY, rect.width, rect.height],
+            return ["id": display.stableID, "rect": [rect.minX, rect.minY, rect.width, rect.height],
                     "physicalSize": [Int(physical.width), Int(physical.height)],
                     "scalePercent": Int(((backingScales[display.id] ?? 1) * 100).rounded()),
                     "primary": display.id == CGMainDisplayID(), "rotation": CGDisplayRotation(display.id)]
@@ -618,7 +653,7 @@ final class KVMController {
               intent.displayGeneration == topologyGeneration else { return nil }
         guard switchRequestID == 0, cursor.owner != .acquiring else { return nil }
         var target = intent
-        if intent.seam == nil, settings.edge.enabled,
+        if intent.seam == nil, settings.topology?.links.isEmpty != false, settings.edge.enabled,
            let point = CGEvent(source: nil)?.location,
            let seam = topology.seams.first(where: { $0.display.rect.contains(point) && $0.span.contains($0.side.axis(point)) })
                ?? topology.seams.first(where: { $0.display.rect.contains(point) }) {
@@ -629,6 +664,7 @@ final class KVMController {
         let id = send(["cmd": "switch", "target": target.target, "edge": side, "position": Int(target.position)])
         if let id {
             switchRequestID = id
+            switchDeadline = KVMIPC.now() + 3150
             requestedSwitch = (target, revocation.load(ordering: .acquiring))
         }
         return id
@@ -697,7 +733,7 @@ final class KVMController {
         }
         guard let coreID else { finish(5); return }
         pending[coreID] = Pending(request: request, connection: connection, reply: reply,
-                                  deadline: min(connection.deadline, now + (command == "pair" ? 64_500 : 1_500)), targetPeer: targetPeer)
+                                  deadline: min(connection.deadline, now + (command == "pair" ? 64_500 : (command == "switch" ? 3150 : 1500))), targetPeer: targetPeer)
     }
 
     private var discovered: [[String: Any]] { devices["discovered"] as? [[String: Any]] ?? [] }
@@ -747,6 +783,13 @@ final class KVMController {
                 updateReadiness()
             }
             if cursor.owner == .restoring && now >= retryRestore { _ = restore(position: nil, preservingSwitch: true) }
+            if switchRequestID != 0 && now >= switchDeadline {
+                let expired = switchRequestID
+                switchRequestID = 0
+                requestedSwitch = nil
+                send(["cmd": "cancel", "request": expired])
+                if cursor.owner == .acquiring { invalidate(); revoke(reason: "switchDeadline") }
+            }
             if now >= nextStatus {
                 nextStatus = now + (cursor.owner == .acquiring || switchRequestID != 0 ? 5 : 100)
                 _ = send(["cmd": "status"])
@@ -777,11 +820,19 @@ final class KVMController {
             }
             guard code == 0 else { return }
             switch action.tag {
-            case 2: acquire(action)
+            case 2:
+                let peer = try? JSONDecoder().decode(UUID.self, from: Data(pollBuffer.prefix(required)))
+                acquire(action, adjacent: peer?.uuidString.lowercased())
+            case 6:
+                if let bands = try? JSONDecoder().decode([KVMTopology.Band].self, from: Data(pollBuffer.prefix(required))) {
+                    injector.setEdges(bands, for: .init(generation: action.generation, epoch: action.epoch))
+                }
             case 3:
                 let lease = InputRouter.Lease(generation: action.generation, epoch: action.epoch)
                 let valid = capture?.lease == lease
-                let restored = !valid || restore(position: UInt16(exactly: action.a), preservingSwitch: true)
+                let destination = try? JSONDecoder().decode(KVMTopology.Destination.self, from: Data(pollBuffer.prefix(required)))
+                let restored = !valid || restore(position: UInt16(exactly: action.a), preservingSwitch: true,
+                                                 destination: destination)
                 // Once association and visibility are balanced the core may
                 // end rollback even if Quartz refused the single warp.
                 acknowledge(action, !valid || cursor.owner == .local)
@@ -870,6 +921,7 @@ final class KVMController {
     }
 
     private var switchRequestID: UInt64 = 0
+    private var switchDeadline: UInt64 = 0
     private var activating: InputRouter.Lease?
 
     private func setSharingEnabled(_ value: Bool) {
@@ -883,10 +935,11 @@ final class KVMController {
 
     private func updateSnapshot(_ state: [String: Any]) {
         let previousPeer = snapshot["edgePeerId"] as? String
+        let previousReady = readyPeers(snapshot)
         snapshot = state
         if let value = state["enabled"] as? Bool, enabled != value {
             setSharingEnabled(value)
-        } else if previousPeer != state["edgePeerId"] as? String {
+        } else if previousPeer != state["edgePeerId"] as? String || previousReady != readyPeers(state) {
             updateSwitching()
         }
         if state["mode"] as? String == "remote", let capture,
@@ -920,15 +973,18 @@ final class KVMController {
         }
     }
 
-    private func acquire(_ action: KeyArcKvmAction) {
-        guard !stopping, let request = requestedSwitch, captureReady,
-              request.revocation == revocation.load(ordering: .acquiring),
+    private func acquire(_ action: KeyArcKvmAction, adjacent: String?) {
+        let rev = revocation.load(ordering: .acquiring)
+        let target = adjacent ?? requestedSwitch?.intent.target
+        let seam = adjacent == nil ? requestedSwitch?.intent.seam : nil
+        guard !stopping, let target, captureReady,
+              adjacent != nil || requestedSwitch?.revocation == rev,
               let point = CGEvent(source: nil)?.location,
               let display = topology.displays.first(where: { $0.rect.contains(point) }) ?? topology.displays.first,
               cursor.owner == .local else { acknowledge(action, false); return }
         let lease = InputRouter.Lease(generation: action.generation, epoch: action.epoch)
-        capture = Capture(lease: lease, target: request.intent.target, entry: point, seam: request.intent.seam)
-        let token = request.revocation
+        capture = Capture(lease: lease, target: target, entry: point, seam: seam)
+        let token = rev
         router.prepareAsync(lease, ifCurrent: { [weak self] in
             self?.revocation.load(ordering: .acquiring) == token
         }, result: { [weak self] ok in

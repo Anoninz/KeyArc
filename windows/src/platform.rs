@@ -21,6 +21,7 @@ use std::{
     path::Path,
     ptr,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
         mpsc::{self, RecvTimeoutError, TryRecvError, sync_channel},
     },
@@ -341,8 +342,23 @@ fn default_input_desktop() -> bool {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ReceiveSettings {
+    preferred: Option<String>,
+    edge: keyarc_core::config::EdgeSettings,
+}
+
+impl ReceiveSettings {
+    fn from_config(config: &Config) -> Self {
+        Self {
+            preferred: config.preferred_receive_display_id.clone(),
+            edge: config.edge.clone(),
+        }
+    }
+}
+
 struct Win32Backend {
-    preferred: Option<Vec<u16>>,
+    settings: Arc<Mutex<ReceiveSettings>>,
 }
 
 impl Win32Backend {
@@ -350,12 +366,35 @@ impl Win32Backend {
         let monitors = crate::capture::monitors();
         let count = u16::try_from(monitors.len()).ok()?;
         let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
-        let preferred = self
-            .preferred
+        let preference = self.settings.lock().ok()?.preferred.clone();
+        let primary_id = monitors
+            .iter()
+            .find(|(_, handle, _)| *handle == primary)?
+            .0
+            .as_str();
+        let ids: Vec<_> = monitors
+            .iter()
+            .map(|(id, handle, monitor)| (id.clone(), (*handle, *monitor)))
+            .collect();
+        let legacy_index = preference
             .as_ref()
-            .and_then(|name| monitors.iter().find(|(id, _, _)| wide(id) == *name));
-        let (_, handle, monitor) =
-            preferred.or_else(|| monitors.iter().find(|(_, handle, _)| *handle == primary))?;
+            .filter(|name| name.starts_with(r"\\.\DISPLAY"))
+            .and_then(|name| {
+                monitors.iter().position(|(_, handle, _)| {
+                    let mut info = MONITORINFOEXW::default();
+                    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+                    let available = unsafe { GetMonitorInfoW(*handle, &mut info.monitorInfo) } != 0;
+                    let end = info
+                        .szDevice
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(info.szDevice.len());
+                    available && String::from_utf16_lossy(&info.szDevice[..end]) == *name
+                })
+            });
+        let selected = legacy_index
+            .or_else(|| capture_model::selected_monitor(&ids, preference.as_deref(), primary_id))?;
+        let (_, handle, monitor) = &monitors[selected];
         Some((count, *handle, *monitor))
     }
 }
@@ -492,14 +531,18 @@ enum InjectionEvent {
 
 fn injector_thread(
     logon: String,
-    preferred: Option<String>,
-    edge_settings: keyarc_core::config::EdgeSettings,
+    settings: Arc<Mutex<ReceiveSettings>>,
     jobs: mpsc::Receiver<(Ticket, PlatformAction)>,
     results: mpsc::SyncSender<InjectionEvent>,
 ) -> io::Result<()> {
     let backend = Win32Backend {
-        preferred: preferred.as_deref().map(wide),
+        settings: settings.clone(),
     };
+    let mut active_edge = settings
+        .lock()
+        .map_err(|_| io::Error::other("receive settings unavailable"))?
+        .edge
+        .clone();
     let mut injector = Injector::new(backend, SessionJournal::open(&logon)?)?;
     let mut screen = None;
     let mut recovering = true;
@@ -515,6 +558,11 @@ fn injector_thread(
         let epoch = DISPLAY_EPOCH.load(Ordering::Acquire);
         if epoch != display_epoch {
             display_epoch = epoch;
+            active_edge = settings
+                .lock()
+                .map_err(|_| io::Error::other("receive settings unavailable"))?
+                .edge
+                .clone();
             next_sample = now;
             recovering = true;
             generation = generation.wrapping_add(1);
@@ -562,10 +610,10 @@ fn injector_thread(
                     (false, None)
                 } else {
                     injector.apply_with_edge(
-                        action,
+                        action.clone(),
                         generation,
                         now.duration_since(started).as_millis() as u64,
-                        &edge_settings,
+                        &active_edge,
                     )
                 };
                 if !ok
@@ -1119,6 +1167,13 @@ impl SettingsUi {
         let status = receiver_status(engine);
         let config = engine.configuration();
         let build = env!("KEYARC_BUILD");
+        let displays = local_displays();
+        let receive_display = displays
+            .iter()
+            .find(|display| {
+                display["id"].as_str() == config.preferred_receive_display_id.as_deref()
+            })
+            .or_else(|| displays.iter().find(|display| display["primary"] == true));
         let notices = concat!(
             include_str!("../../THIRD-PARTY-NOTICES.txt"),
             "\n",
@@ -1141,7 +1196,8 @@ impl SettingsUi {
                 "phase": core.state, "reason": if INTERACTIVE.load(Ordering::Acquire) && default_input_desktop() { "" } else { "安全桌面或会话已暂停" },
                 "onlineDeviceId": core.peer_id, "handoffTarget": core.handoff_target,
                 "devices": {"trusted": engine.peers(), "discovered": engine.candidates()}, "deviceStates": core.devices,
-                "pendingPair": engine.pending_pair(), "displays": local_displays(),
+                "pendingPair": engine.pending_pair(), "displays": displays,
+                "receiveDisplayId": receive_display.map(|display| &display["id"]),
                 "topology": {"ready": status["topologyReady"], "generation": core.screen_generation},
                 "diagnostics": diagnostic_checks(engine),
             }
@@ -1256,6 +1312,22 @@ impl SettingsUi {
                 engine.command(id, Command::Forget(target), now);
                 return Ok(true);
             }
+            "kvm.saveLayout" => {
+                let config_revision = request.args["configRevision"]
+                    .as_u64()
+                    .ok_or("请求参数无效")?;
+                let topology = serde_json::from_value(request.args["topology"].clone())
+                    .map_err(|_| "请求参数无效")?;
+                engine.command(
+                    id,
+                    Command::SaveLayout {
+                        config_revision,
+                        topology,
+                    },
+                    now,
+                );
+                return Ok(true);
+            }
             "kvm.saveSettings" => {
                 let revision = request.args["revision"].as_u64().ok_or("请求参数无效")?;
                 let patch = serde_json::from_value(request.args["patch"].clone())
@@ -1355,6 +1427,9 @@ impl SettingsUi {
                 )),
                 Invalid => request.reply(Err("设置冲突或配对请求已结束")),
                 Unauthorized => request.reply(Err("设备未授权或配对被拒绝")),
+                Busy if request.action == "kvm.saveLayout" => {
+                    request.reply(Err("排布已在别处更新，请检查后重新保存。"))
+                }
                 Busy => request.reply(Err("设备离线、忙碌或设置已变化")),
                 TimedOut | Cancelled => request.reply(Err("请求已超时")),
                 _ => request.reply(Err("设备共享操作失败")),
@@ -1405,6 +1480,8 @@ struct ControllerRuntime {
     entry: Option<POINT>,
     seam: Option<Seam>,
     monitors: Vec<Monitor>,
+    display_nodes: Vec<(String, Monitor)>,
+    primary_node: Option<String>,
     topology: u32,
     pressure: Option<(Seam, Instant, Instant, i32)>,
     cooldown: Option<Instant>,
@@ -1441,23 +1518,31 @@ impl ControllerRuntime {
             self.worker = Capture::start(window, engine.configuration().hotkeys.clone()).ok();
         }
         let epoch = DISPLAY_EPOCH.load(Ordering::Acquire);
-        if self.topology != epoch || (available && self.topology_sample.is_none_or(|at| now >= at))
-        {
+        if self.topology != epoch || self.topology_sample.is_none_or(|at| now >= at) {
             self.topology_sample = Some(now + Duration::from_millis(500));
-            let mut monitors: Vec<_> = crate::capture::monitors()
+            let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+            let mut nodes: Vec<_> = crate::capture::monitors()
                 .into_iter()
-                .map(|(_, _, monitor)| monitor)
+                .map(|(id, handle, monitor)| {
+                    let node = format!("display:{id}");
+                    (node, monitor, handle == primary)
+                })
                 .collect();
-            monitors.sort_by_key(|monitor| {
-                (
-                    monitor.rect.x,
-                    monitor.rect.y,
-                    monitor.rect.width,
-                    monitor.rect.height,
-                    monitor.dpi,
-                )
-            });
-            if self.topology != epoch || self.monitors != monitors {
+            nodes.sort_by(|left, right| left.0.cmp(&right.0));
+            let monitors: Vec<_> = nodes.iter().map(|(_, monitor, _)| *monitor).collect();
+            let display_nodes: Vec<_> = nodes
+                .iter()
+                .map(|(id, monitor, _)| (id.clone(), *monitor))
+                .collect();
+            self.primary_node = nodes
+                .iter()
+                .find(|(_, _, primary)| *primary)
+                .map(|(node, _, _)| node.clone());
+            engine.platform_displays(
+                nodes.into_iter().map(|(node, _, _)| node).collect(),
+                self.primary_node.clone(),
+            );
+            if self.topology != epoch || self.display_nodes != display_nodes {
                 self.topology = if self.topology == epoch && !self.monitors.is_empty() {
                     DISPLAY_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
                 } else {
@@ -1465,6 +1550,7 @@ impl ControllerRuntime {
                 };
                 self.topology_after = Some(now + Duration::from_millis(120));
                 self.monitors = monitors;
+                self.display_nodes = display_nodes;
                 self.pressure = None;
                 if self.ticket.is_some() {
                     self.restore(None);
@@ -1555,13 +1641,12 @@ impl ControllerRuntime {
     }
 
     fn pressure(&mut self, engine: &mut Engine, dx: i32, dy: i32, now: Instant) {
-        let Some(peer) = engine
-            .edge_peer()
-            .filter(|_| engine.input_mode() == keyarc_core::session::InputMode::Local)
-        else {
+        if engine.input_mode() != keyarc_core::session::InputMode::Local {
             return;
-        };
-        let settings = &engine.configuration().edge;
+        }
+        let config = engine.configuration();
+        let settings = &config.edge;
+        let legacy = config.topology.links.is_empty();
         let mut point = POINT::default();
         let pressed = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
             .into_iter()
@@ -1574,9 +1659,39 @@ impl ControllerRuntime {
             self.pressure = None;
             return;
         }
-        let Some((seam, along)) =
-            capture_model::sample(&self.monitors, settings, (point.x, point.y))
-        else {
+        let point = (point.x, point.y);
+        let hit = if legacy {
+            engine
+                .edge_peer()
+                .zip(capture_model::sample(&self.monitors, settings, point))
+                .map(|(peer, (seam, along))| {
+                    (
+                        peer,
+                        seam,
+                        capture_model::number(seam.side) ^ 1,
+                        seam.encode(along),
+                    )
+                })
+        } else {
+            capture_model::arranged_seam(
+                &self.display_nodes,
+                &self.monitors,
+                self.primary_node.as_deref(),
+                settings,
+                &config.topology,
+                point,
+            )
+            .and_then(|(seam, destination)| {
+                let target = keyarc_core::topology::peer_id(&destination.node)?;
+                engine.peer_ready(target).then_some((
+                    target,
+                    seam,
+                    destination.side.edge(),
+                    destination.position,
+                ))
+            })
+        };
+        let Some((peer, seam, destination_edge, position)) = hit else {
             self.pressure = None;
             return;
         };
@@ -1613,8 +1728,8 @@ impl ControllerRuntime {
             0,
             Command::Switch {
                 target: peer,
-                edge: side ^ 1,
-                position: seam.encode(along),
+                edge: destination_edge,
+                position,
             },
             now,
         );
@@ -1622,7 +1737,7 @@ impl ControllerRuntime {
 
     fn action(&mut self, ticket: Ticket, action: PlatformAction) -> bool {
         match action {
-            PlatformAction::AcquireCapture => {
+            PlatformAction::AcquireCapture | PlatformAction::AcquireAdjacent { .. } => {
                 let mut point = POINT::default();
                 if unsafe { GetCursorPos(&mut point) } == 0
                     || !self
@@ -1644,6 +1759,34 @@ impl ControllerRuntime {
                 self.entry = Some(point);
                 self.ticket = Some(ticket);
                 true
+            }
+            PlatformAction::RestoreDisplay(destination) => {
+                if self.ticket.is_some_and(|active| {
+                    (active.generation, active.epoch) != (ticket.generation, ticket.epoch)
+                }) {
+                    return true;
+                }
+                if self.ticket.is_none() {
+                    return self.restore(None);
+                }
+                let point = self
+                    .display_nodes
+                    .iter()
+                    .find(|(node, _)| *node == destination.node)
+                    .map(|(_, monitor)| {
+                        Seam::display_position(*monitor, destination.side, destination.position)
+                    });
+                let released = self.restore(None);
+                if released
+                    && INTERACTIVE.load(Ordering::Acquire)
+                    && default_input_desktop()
+                    && let Some((x, y)) = point
+                {
+                    unsafe {
+                        SetCursorPos(x, y);
+                    }
+                }
+                released
             }
             PlatformAction::RestoreCapture { position } => {
                 if self.ticket.is_some_and(|active| {
@@ -1699,7 +1842,8 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
     let _instance = single_instance(&logon)?;
     let control = Server::start(principal)?;
     let config_path = directory.join("kvm.json");
-    let mut config = match Config::load(&config_path) {
+    let trust = TrustStore::new(directory.join("trust.json"));
+    let mut config = match Config::load_with_legacy_peer(&config_path, trust.only_outbound_peer()) {
         Ok(config) => config,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
         Err(e) => return Err(e),
@@ -1710,15 +1854,10 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
         config.device_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
     }
     let identity = load_identity(&directory)?;
-    let preferred = config.preferred_receive_display_id.clone();
-    let edge_settings = config.edge.clone();
-    let mut engine = Engine::new(
-        config.clone(),
-        identity,
-        TrustStore::new(directory.join("trust.json")),
-        Some(config_path),
-        None,
-    )?;
+    let mut receive_settings = ReceiveSettings::from_config(&config);
+    let shared_receive = Arc::new(Mutex::new(receive_settings.clone()));
+    let injector_settings = shared_receive.clone();
+    let mut engine = Engine::new(config.clone(), identity, trust, Some(config_path), None)?;
     SESSION_AVAILABLE.store(session_active(), Ordering::Release);
     publish_interactive();
     if !INTERACTIVE.load(Ordering::Acquire) {
@@ -1729,7 +1868,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
     let (results, events) = sync_channel(64);
     let injector = thread::Builder::new()
         .name("KeyArc SendInput".into())
-        .spawn(move || injector_thread(logon, preferred, edge_settings, work, results))?;
+        .spawn(move || injector_thread(logon, injector_settings, work, results))?;
     let mut dialog = None;
     let mut ui = SettingsUi::new();
     let mut view_at = Instant::now();
@@ -1748,6 +1887,15 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
         if shutdown.is_none() && !window.pump() {
             engine.shut_down(now);
             shutdown = Some(now + Duration::from_millis(750));
+        }
+        let current_receive = ReceiveSettings::from_config(engine.configuration());
+        if current_receive != receive_settings {
+            if let Ok(mut settings) = shared_receive.lock() {
+                *settings = current_receive.clone();
+            }
+            receive_settings = current_receive;
+            DISPLAY_EPOCH.fetch_add(1, Ordering::AcqRel);
+            receive_ready = false;
         }
         let capture_ready = capture.pump(&mut engine, window.handle, now, shutdown.is_none());
         if shutdown.is_none() {
@@ -1896,7 +2044,10 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                 Event::Platform { ticket, action } => {
                     if matches!(
                         action,
-                        PlatformAction::AcquireCapture | PlatformAction::RestoreCapture { .. }
+                        PlatformAction::AcquireCapture
+                            | PlatformAction::AcquireAdjacent { .. }
+                            | PlatformAction::RestoreCapture { .. }
+                            | PlatformAction::RestoreDisplay(_)
                     ) {
                         let ok = capture.action(ticket, action);
                         engine.platform_result(PlatformResult { ticket, ok }, now);

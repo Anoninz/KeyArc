@@ -205,6 +205,9 @@ pub enum Message {
         edge: u8,
         position: u16,
     },
+    // Sent before ACTIVATE only with negotiated EDGE_REPORT. The receiver
+    // samples these intervals against its selected display’s full edge.
+    EdgeSetup(Vec<crate::topology::EdgeBand>),
     Input(Input),
     Error(u16),
 }
@@ -221,6 +224,7 @@ impl Message {
                 | Self::ReleaseAll(_)
                 | Self::Released(_)
                 | Self::EdgeReturn { .. }
+                | Self::EdgeSetup(_)
                 | Self::Input(_)
         )
     }
@@ -331,6 +335,14 @@ impl Message {
                 be!(position);
                 0x17
             }
+            Self::EdgeSetup(bands) if valid_edge_bands(bands) => {
+                out.push(bands.len() as u8);
+                for band in bands {
+                    out.push(band.edge);
+                    be!(band.span[0], band.span[1]);
+                }
+                0x18
+            }
             Self::Input(Input::Key {
                 page,
                 usage,
@@ -434,6 +446,20 @@ impl Message {
                 edge: r.u8_max(3)?,
                 position: r.u16()?,
             },
+            0x18 => {
+                let count = usize::from(r.u8_max(crate::topology::MAX_LINKS as u8)?);
+                let mut bands = Vec::with_capacity(count);
+                for _ in 0..count {
+                    bands.push(crate::topology::EdgeBand {
+                        edge: r.u8_max(3)?,
+                        span: [r.u16()?, r.u16()?],
+                    });
+                }
+                if !valid_edge_bands(&bands) {
+                    return Err(Error::Value);
+                }
+                Self::EdgeSetup(bands)
+            }
             0x20 => {
                 let page = r.u16()?;
                 let usage = r.u16()?;
@@ -475,6 +501,20 @@ impl Message {
         };
         Ok(message)
     }
+}
+
+fn valid_edge_bands(bands: &[crate::topology::EdgeBand]) -> bool {
+    !bands.is_empty()
+        && bands.len() <= crate::topology::MAX_LINKS
+        && bands.iter().enumerate().all(|(index, band)| {
+            band.edge < 4
+                && band.span[0] < band.span[1]
+                && bands[..index].iter().all(|other| {
+                    other.edge != band.edge
+                        || other.span[1] < band.span[0]
+                        || band.span[1] < other.span[0]
+                })
+        })
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {

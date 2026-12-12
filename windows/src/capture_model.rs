@@ -107,6 +107,24 @@ impl Seam {
         (i64::from(along.clamp(self.low, self.high) - self.low) * 65535 / span) as u16
     }
 
+    pub fn full_position(self, along: i32) -> u16 {
+        let (_, _, start, end) = axes(self.side, self.monitor.rect);
+        let length = i64::from((end - start - 1).max(1));
+        let relative = i64::from(along - start).clamp(0, length);
+        ((relative * 65535 + length / 2) / length) as u16
+    }
+
+    pub fn display_position(monitor: Monitor, side: Side, position: u16) -> (i32, i32) {
+        let (_, _, low, end) = axes(side, monitor.rect);
+        Self {
+            monitor,
+            side,
+            low,
+            high: end - 1,
+        }
+        .restore(position)
+    }
+
     pub fn restore(self, position: u16) -> (i32, i32) {
         let along = self.low
             + ((i64::from(self.high - self.low) * i64::from(position) + 32767) / 65535) as i32;
@@ -126,6 +144,46 @@ fn axes(side: Side, r: Rect) -> (i32, i32, i32, i32) {
         Side::Left | Side::Right => (r.x, r.x + r.width, r.y, r.y + r.height),
         Side::Top | Side::Bottom => (r.y, r.y + r.height, r.x, r.x + r.width),
     }
+}
+
+pub fn selected_monitor<T>(
+    monitors: &[(String, T)],
+    preferred: Option<&str>,
+    primary: &str,
+) -> Option<usize> {
+    preferred
+        .and_then(|id| {
+            monitors
+                .iter()
+                .position(|(name, _)| name.eq_ignore_ascii_case(id))
+        })
+        .or_else(|| monitors.iter().position(|(name, _)| name == primary))
+}
+
+pub fn arranged_seam(
+    nodes: &[(String, Monitor)],
+    monitors: &[Monitor],
+    primary: Option<&str>,
+    settings: &EdgeSettings,
+    layout: &keyarc_core::topology::Topology,
+    point: (i32, i32),
+) -> Option<(Seam, keyarc_core::topology::Destination)> {
+    use keyarc_core::topology::PRIMARY_DISPLAY;
+    let mut edge = settings.clone();
+    [Side::Left, Side::Right, Side::Top, Side::Bottom]
+        .into_iter()
+        .find_map(|side| {
+            edge.side = side;
+            let (seam, along) = sample(monitors, &edge, point)?;
+            let (node, _) = nodes.iter().find(|(_, monitor)| *monitor == seam.monitor)?;
+            let position = seam.full_position(along);
+            let target = layout.route(node, side, position).or_else(|| {
+                (primary == Some(node.as_str()))
+                    .then(|| layout.route(PRIMARY_DISPLAY, side, position))
+                    .flatten()
+            })?;
+            Some((seam, target))
+        })
 }
 
 pub fn sample(
@@ -267,6 +325,99 @@ pub fn logical_rects(monitors: &[Monitor], primary: usize) -> Vec<Rect> {
 mod tests {
     use super::*;
     use keyarc_core::config::Config;
+
+    #[test]
+    fn arranged_windows_seams_use_pixels_and_survive_only_the_same_stable_monitor() {
+        use keyarc_core::topology::{Link, RemoteNode, Topology};
+        let high = Monitor {
+            rect: Rect {
+                x: -3840,
+                y: 0,
+                width: 3840,
+                height: 2160,
+            },
+            dpi: 192,
+        };
+        let main = Monitor {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            dpi: 96,
+        };
+        let monitors = [high, main];
+        let main_node = "display:main".to_owned();
+        let high_node = "display:hi-dpi".to_owned();
+        let original = [(high_node.clone(), high), (main_node.clone(), main)];
+        let unrecognized = [
+            ("display:different".into(), high),
+            (main_node.clone(), main),
+        ];
+        let nodes = (1..=2)
+            .map(|i| format!("peer:00000000-0000-0000-0000-{i:012}"))
+            .collect::<Vec<_>>();
+        let layout = Topology {
+            remote_nodes: nodes
+                .iter()
+                .enumerate()
+                .map(|(i, id)| RemoteNode {
+                    id: id.clone(),
+                    rect: [-3840, i as i32 * 800, 1920, 800],
+                })
+                .collect(),
+            links: nodes
+                .iter()
+                .enumerate()
+                .map(|(i, id)| Link {
+                    from: high_node.clone(),
+                    from_side: Side::Left,
+                    from_span: if i == 0 {
+                        [3000, 28000]
+                    } else {
+                        [32000, 60000]
+                    },
+                    to: id.clone(),
+                    to_side: Side::Right,
+                    to_span: [5000, 60000],
+                    bidirectional: true,
+                })
+                .collect(),
+        };
+        layout.validate().unwrap();
+        let settings = Config::default().edge;
+        let lookup = |nodes: &[(String, Monitor)], point| {
+            arranged_seam(
+                nodes,
+                &monitors,
+                Some(&main_node),
+                &settings,
+                &layout,
+                point,
+            )
+        };
+        assert_eq!(lookup(&original, (-3837, 500)).unwrap().1.node, nodes[0]);
+        assert_eq!(lookup(&original, (-3837, 1500)).unwrap().1.node, nodes[1]);
+        assert!(lookup(&unrecognized, (-3837, 500)).is_none());
+        assert_eq!(lookup(&original, (-3837, 500)).unwrap().1.node, nodes[0]);
+        assert_eq!(
+            Seam::display_position(high, Side::Left, 32768),
+            (-3824, 1080)
+        );
+
+        assert_eq!(
+            selected_monitor(&original, Some(&main_node), &main_node),
+            Some(1)
+        );
+        let switched = selected_monitor(&original, Some(&high_node), &main_node).unwrap();
+        assert_eq!(original[switched].1.metadata(8, 2).logical_width, 1920);
+        assert_eq!(original[switched].1.metadata(8, 2).scale_percent, 200);
+        assert_eq!(
+            selected_monitor(&unrecognized, Some(&high_node), &main_node),
+            Some(1)
+        );
+    }
 
     #[test]
     fn monitor_metadata_and_seam_use_the_same_dpi() {

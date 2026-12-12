@@ -437,6 +437,23 @@
     button.status-chip { border-color: var(--separator); }
     :focus-visible, .toggle input:focus-visible + .switch-track { outline-width: 3px; }
   }
+  .layout-panel { padding: 12px; display: grid; gap: 12px; }
+  .layout-viewport { position: relative; height: clamp(240px, 47vh, 370px); overflow: hidden;
+    border: 1px solid var(--line, rgba(128,128,128,.32)); border-radius: 10px;
+    background: radial-gradient(circle at center, rgba(128,128,128,.24) 1px, transparent 1.3px) 0 0 / 14px 14px; }
+  .layout-stage { position: absolute; inset: 0; }
+  .layout-screen { position: absolute; box-sizing: border-box; z-index: 1; display: flex; flex-direction: column;
+    justify-content: center; align-items: center; gap: 4px; min-width: 0; min-height: 0; overflow: hidden;
+    padding: 5px; border: 1px solid rgba(128,128,128,.55); border-radius: 7px;
+    background: rgba(128,128,128,.13); color: inherit; white-space: nowrap; font-size: 11px; user-select: none; }
+  .layout-screen[data-remote="true"] { background: color-mix(in srgb, #2885ff 14%, Canvas); cursor: grab; touch-action: none; }
+  .layout-screen[aria-pressed="true"] { box-shadow: inset 0 0 0 2px #2885ff; border-color: #2885ff; }
+  .layout-screen[data-dragging="true"] { cursor: grabbing; z-index: 3; }
+  .layout-seam { position: absolute; background: #32a879; border-radius: 2px; pointer-events: none; z-index: 2; }
+  .layout-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .layout-controls select { max-width: 100%; }
+  #layout-status[data-invalid="true"] { color: #bc4e35; }
+  @media (prefers-reduced-motion: reduce) { .layout-screen { transition: none; } }
 </style>
 </head>
 <body>
@@ -635,8 +652,25 @@
       </form>
     </section>
     <section class="settings-group"><h2>已信任设备</h2><div id="kvm-trusted" class="kvm-list"></div></section>
+    <section id="kvm-layout" class="settings-group" hidden>
+      <h2>屏幕排布</h2>
+      <div class="settings-card layout-panel">
+        <div id="layout-viewport" class="layout-viewport" aria-label="屏幕排布"><div id="layout-stage" class="layout-stage"></div></div>
+        <div class="layout-controls">
+          <select id="layout-device" aria-label="受控设备"></select>
+          <select id="layout-target" aria-label="吸附目标"></select>
+          <select id="layout-side" aria-label="切换边"><option value="left">左</option><option value="right">右</option><option value="top">上</option><option value="bottom">下</option></select>
+          <select id="layout-align" aria-label="对齐位置"><option value="0">靠前</option><option value="0.5" selected>居中</option><option value="1">靠后</option></select>
+          <button id="layout-dock" type="button">吸附</button>
+        </div>
+        <div class="layout-controls"><button id="layout-save" type="button" disabled>保存排布</button><span id="layout-status" class="hint" role="status"></span></div>
+      </div>
+    </section>
     <section class="settings-group"><h2>切换设置</h2>
       <p id="kvm-receive-display" class="hint" hidden></p>
+      <div id="kvm-receive-picker" class="settings-card setting-row" hidden>
+        <label for="kvm-preferred-display">接入屏</label><select id="kvm-preferred-display"></select>
+      </div>
       <form id="kvm-switch-settings" class="settings-card setting-row kvm-fields">
         <label>切换边<select id="kvm-side"><option value="left">左</option><option value="right">右</option><option value="top">上</option><option value="bottom">下</option></select></label>
         <label><span>边缘切换 <input id="kvm-edge-enabled" type="checkbox"></span></label>
@@ -907,6 +941,7 @@
 <p id="error-feedback" class="feedback problem" role="alert" hidden></p>
 
 <script src="bridge.js"></script>
+<script src="layout.js"></script>
 <script>
   const $ = (selector) => document.querySelector(selector);
   let editorLanguage = "zh-Hans";
@@ -2058,9 +2093,36 @@
       screen.physicalWidth, screen.physicalHeight, screen.displayCount);
   }
 
+  const screenLayout = window.keyArcLayout.create($("#kvm-layout"), t, (fields) => request(fields),
+    (state) => window.showAppState(state));
+  let receiveDisplayKey = "";
+  function drawReceivePicker(kvm, cfg) {
+    const picker = $("#kvm-preferred-display");
+    $("#kvm-receive-picker").hidden = !cfg.schemaVersion || kvm.role === "controller";
+    const displays = kvm.displays ?? [];
+    const key = JSON.stringify([displays, cfg.preferredReceiveDisplayId, editorLanguage]);
+    if (key === receiveDisplayKey) return;
+    receiveDisplayKey = key;
+    picker.replaceChildren(new Option(t("主显示器"), ""));
+    for (const display of displays) {
+      const [,, width, height] = display.rect;
+      picker.append(new Option(`${width}×${height} · ${display.scalePercent || 100}%`, display.id));
+    }
+    if (cfg.preferredReceiveDisplayId && ![...picker.options].some((option) => option.value === cfg.preferredReceiveDisplayId)) {
+      picker.append(new Option(t("已断开的接入屏"), cfg.preferredReceiveDisplayId));
+    }
+    picker.value = cfg.preferredReceiveDisplayId ?? "";
+  }
+  $("#kvm-preferred-display").onchange = (event) => {
+    const cfg = appState?.kvm?.config;
+    if (cfg) runKVM("kvm.saveSettings", { revision: cfg.revision, patch: { preferredReceiveDisplayId: event.target.value } });
+  };
+
   function renderKVM(kvm, refresh) {
     kvm ??= {};
     const cfg = kvm.config ?? {};
+    screenLayout.update(kvm, editorLanguage);
+    drawReceivePicker(kvm, cfg);
     const pending = kvm.pendingPair;
     const roles = { controller: "主控端", receiver: "受控端", both: "双向" };
     const controls = kvm.role === "controller" || kvm.role === "both";
@@ -2095,6 +2157,7 @@
     $("#kvm-diagnostics").textContent = JSON.stringify(kvm.diagnostics ?? {}, null, 2);
     $("#kvm-emergency-warning").hidden = kvm.diagnostics?.emergencyHotkey !== false;
     $("#kvm-switch-settings").hidden = !controls || !cfg.schemaVersion;
+    $("#kvm-side").disabled = Boolean(cfg.topology?.links?.length);
     $("#kvm-receive-display").hidden = !cfg.schemaVersion || kvm.role === "controller";
     $("#kvm-receive-display").textContent = [t("受控屏幕：{0}。向入场边外推可返回主控。",
       cfg.preferredReceiveDisplayId ?? t("主显示器")), screenSummary(kvm.localScreen)].filter(Boolean).join(" ");

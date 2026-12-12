@@ -1,7 +1,9 @@
+import ColorSync
+
 import CoreGraphics
 import Foundation
 
-enum KVMSide: UInt8, Decodable {
+enum KVMSide: UInt8, CaseIterable, Decodable {
     case left, right, top, bottom
 
     init(from decoder: Decoder) throws {
@@ -34,12 +36,81 @@ struct KVMTopology {
     struct Display: Equatable {
         let id: CGDirectDisplayID
         let rect: CGRect
+        let stableID: String
+
+        init(id: CGDirectDisplayID, rect: CGRect, stableID: String? = nil) {
+            self.id = id
+            self.rect = rect
+            self.stableID = stableID ?? String(id)
+        }
+
+        var node: String { "display:" + stableID }
+    }
+
+    struct Band: Decodable {
+        let edge: UInt8
+        let span: [UInt16]
+    }
+
+    struct Destination: Decodable {
+        let node: String
+        let side: KVMSide
+        let position: UInt16
+    }
+
+    struct Link: Decodable {
+        let from: String
+        let fromSide: KVMSide
+        let fromSpan: [UInt16]
+        let to: String
+        let toSide: KVMSide
+        let toSpan: [UInt16]
+        let bidirectional: Bool
+
+        var reversed: Self {
+            .init(from: to, fromSide: toSide, fromSpan: toSpan, to: from,
+                  toSide: fromSide, toSpan: fromSpan, bidirectional: bidirectional)
+        }
+    }
+
+    struct Layout: Decodable {
+        var links: [Link] = []
+    }
+
+    struct Route: Equatable {
+        let seam: Seam
+        let target: String
+        let fromSpan: [UInt16]
+        let toSpan: [UInt16]
+
+        func position(_ point: CGPoint) -> UInt16 {
+            let input = Int(seam.fullEdge.encode(point))
+            let first = Int(fromSpan[0])
+            let width = Int(fromSpan[1]) - first
+            let mapped = min(width, max(0, input - first)) * Int(toSpan[1] - toSpan[0])
+            return toSpan[0] + UInt16((mapped + width / 2) / width)
+        }
     }
 
     struct Seam: Equatable {
         let display: Display
         let side: KVMSide
         let span: ClosedRange<CGFloat>
+
+        var fullEdge: Self {
+            let rect = display.rect
+            return Self(display: display, side: side,
+                        span: side.vertical ? rect.minY...rect.maxY : rect.minX...rect.maxX)
+        }
+
+        func clipped(to normalized: [UInt16]) -> Self? {
+            guard normalized.count == 2, normalized[0] < normalized[1] else { return nil }
+            let full = fullEdge.span
+            let size = full.upperBound - full.lowerBound
+            let lower = max(span.lowerBound, full.lowerBound + size * CGFloat(normalized[0]) / 65535)
+            let upper = min(span.upperBound, full.lowerBound + size * CGFloat(normalized[1]) / 65535)
+            return lower < upper ? Self(display: display, side: side, span: lower...upper) : nil
+        }
 
         func contains(_ point: CGPoint) -> Bool {
             let distance = (side.normal(point) - side.fixed(display.rect)) * (side.low ? 1 : -1)
@@ -95,6 +166,27 @@ struct KVMTopology {
         }
     }
 
+    init(displays: [Display], seams: [Seam]) {
+        self.displays = displays
+        self.seams = seams
+    }
+
+    func routes(_ layout: Layout, primary: CGDirectDisplayID, corners: CGFloat,
+                ready: Set<String>) -> [Route] {
+        let outgoing = layout.links + layout.links.filter(\.bidirectional).map(\.reversed)
+        return outgoing.flatMap { link -> [Route] in
+            guard link.to.hasPrefix("peer:"), link.toSpan.count == 2, link.toSpan[0] < link.toSpan[1] else { return [] }
+            let target = String(link.to.dropFirst(5))
+            guard ready.contains(target) else { return [] }
+            return Self(displays: displays, side: link.fromSide, corners: corners).seams.compactMap { seam in
+                let display = seam.display
+                guard (display.node == link.from || (link.from == "display:primary" && primary == display.id)),
+                      let clipped = seam.clipped(to: link.fromSpan) else { return nil }
+                return Route(seam: clipped, target: target, fromSpan: link.fromSpan, toSpan: link.toSpan)
+            }
+        }
+    }
+
     static func read(side: KVMSide, corners: CGFloat) -> Self {
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0, count <= 256 else {
@@ -104,7 +196,12 @@ struct KVMTopology {
         guard CGGetActiveDisplayList(count, &ids, &count) == .success else {
             return Self(displays: [], side: side, corners: corners)
         }
-        return Self(displays: ids.prefix(Int(count)).map { Display(id: $0, rect: CGDisplayBounds($0)) },
+        return Self(displays: ids.prefix(Int(count)).map { id in
+            let stable = CGDisplayCreateUUIDFromDisplayID(id).map {
+                (CFUUIDCreateString(nil, $0.takeRetainedValue()) as String).lowercased()
+            }
+            return Display(id: id, rect: CGDisplayBounds(id), stableID: stable)
+        },
                     side: side, corners: corners)
     }
 

@@ -10,6 +10,7 @@ enum KVMTests {
             exit(KVMIPC.cli(Array(CommandLine.arguments.dropFirst(3)), directory: directory))
         }
         try topology()
+        try arrangedTopology()
         try cursor()
         try hotkeys()
         try ipcStartup(URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -64,6 +65,35 @@ enum KVMTests {
         func hide(_ display: CGDirectDisplayID) -> Bool { step("hide:\(display)") }
         func show(_ display: CGDirectDisplayID) -> Bool { step("show:\(display)") }
         func warp(_ point: CGPoint) -> Bool { step("warp") }
+    }
+
+    static func arrangedTopology() throws {
+        let laptop = KVMTopology.Display(id: 1, rect: CGRect(x: -1280, y: 0, width: 1280, height: 800), stableID: "laptop")
+        let main = KVMTopology.Display(id: 2, rect: CGRect(x: 0, y: 0, width: 2560, height: 1440), stableID: "main")
+        let backup = KVMTopology.Display(id: 9, rect: main.rect, stableID: "different")
+        let a = "aaaaaaaa-0000-4000-8000-000000000001"
+        let b = "aaaaaaaa-0000-4000-8000-000000000002"
+        let layout = KVMTopology.Layout(links: [
+            .init(from: main.node, fromSide: .right, fromSpan: [0, 28000], to: "peer:" + a,
+                  toSide: .left, toSpan: [6000, 59000], bidirectional: true),
+            .init(from: main.node, fromSide: .right, fromSpan: [32000, 65535], to: "peer:" + b,
+                  toSide: .left, toSpan: [0, 65535], bidirectional: true),
+        ])
+        func active(_ displays: [KVMTopology.Display]) -> [KVMTopology.Route] {
+            KVMTopology(displays: displays, side: .right, corners: 24)
+                .routes(layout, primary: 2, corners: 24, ready: [a, b])
+        }
+        let routes = active([laptop, main])
+        try check(routes.count == 2, "Two disjoint peers can share the same physical edge")
+        let sample = CGPoint(x: 2559, y: 1000)
+        try check(routes.first { $0.seam.contains(sample) }?.target == b, "Pointer enters the correct peer")
+        let expected = (Int((1000.0 / 1440 * 65535).rounded()) - 32000) * 65535 / (65535 - 32000)
+        try check(abs(Int(routes[1].position(sample)) - expected) <= 1, "Mapping uses the full physical edge")
+        try check(active([laptop]).isEmpty && active([laptop, backup]).isEmpty,
+                  "Unplugging must suspend a seam even at the same geometry")
+        let replugged = KVMTopology.Display(id: 21, rect: main.rect, stableID: "main")
+        try check(active([laptop, replugged]).count == 2, "The same stable ID restores both seams")
+        print("PASS multiple arranged seams, normalized coordinates and stable display reattachment")
     }
 
     static func cursor() throws {

@@ -118,7 +118,7 @@ pub struct Injector<B, J> {
     journal: J,
     held: BTreeSet<Press>,
     debt: BTreeSet<Press>,
-    return_edge: Option<ReturnEdge>,
+    return_edges: Vec<ReturnEdge>,
 }
 
 impl<B: Backend, J: Journal> Injector<B, J> {
@@ -129,7 +129,7 @@ impl<B: Backend, J: Journal> Injector<B, J> {
             journal,
             held: BTreeSet::new(),
             debt,
-            return_edge: None,
+            return_edges: Vec::new(),
         })
     }
 
@@ -147,7 +147,7 @@ impl<B: Backend, J: Journal> Injector<B, J> {
     /// The portable receiver performs this only at startup, after an input
     /// failure, or when its interactive desktop becomes unavailable.
     pub fn clear_all(&mut self) -> bool {
-        self.return_edge = None;
+        self.return_edges.clear();
         if self.debt.is_empty() {
             return true;
         }
@@ -168,7 +168,7 @@ impl<B: Backend, J: Journal> Injector<B, J> {
                 position,
                 screen_gen,
             } => {
-                self.return_edge = None;
+                self.return_edges.clear();
                 let ready = screen_gen == screen_generation
                     && self.debt.is_empty()
                     && self.ready_geometry().is_some_and(|geometry| {
@@ -178,7 +178,8 @@ impl<B: Backend, J: Journal> Injector<B, J> {
                                 .is_some_and(|packet| self.send(packet))
                     });
                 if ready {
-                    self.return_edge = Some(ReturnEdge::new(if edge == 4 { 0 } else { edge }));
+                    self.return_edges
+                        .push(ReturnEdge::new(if edge == 4 { 0 } else { edge }));
                 }
                 ready
             }
@@ -193,7 +194,20 @@ impl<B: Backend, J: Journal> Injector<B, J> {
                 }
                 _ => false,
             },
-            PlatformAction::AcquireCapture | PlatformAction::RestoreCapture { .. } => false,
+            PlatformAction::ReceiveEdges(bands) => {
+                self.return_edges = bands
+                    .into_iter()
+                    .map(|band| ReturnEdge {
+                        span: band.span,
+                        ..ReturnEdge::new(band.edge)
+                    })
+                    .collect();
+                true
+            }
+            PlatformAction::AcquireCapture
+            | PlatformAction::AcquireAdjacent { .. }
+            | PlatformAction::RestoreCapture { .. }
+            | PlatformAction::RestoreDisplay(_) => false,
         }
     }
 
@@ -207,10 +221,9 @@ impl<B: Backend, J: Journal> Injector<B, J> {
         let PlatformAction::Inject(Input::Move { dx, dy }) = action else {
             return (self.apply(action, generation), None);
         };
-        let before = self
-            .return_edge
-            .as_ref()
-            .and_then(|_| self.backend.cursor());
+        let before = (!self.return_edges.is_empty())
+            .then(|| self.backend.cursor())
+            .flatten();
         let ok = self.apply(action, generation);
         let edge = if ok && settings.enabled {
             let geometry = self.ready_geometry();
@@ -223,20 +236,21 @@ impl<B: Backend, J: Journal> Injector<B, J> {
                 .zip(after)
                 .zip(geometry)
                 .and_then(|((before, after), geometry)| {
-                    let state = self.return_edge.as_mut()?;
-                    state
-                        .sample(
-                            EdgeSample {
-                                monitor: geometry.monitor,
-                                before,
-                                after,
-                                delta: (dx, dy),
-                                dragging,
-                                now: elapsed_ms,
-                            },
-                            settings,
-                        )
-                        .map(|position| (state.edge, position))
+                    self.return_edges.iter_mut().find_map(|state| {
+                        state
+                            .sample(
+                                EdgeSample {
+                                    monitor: geometry.monitor,
+                                    before,
+                                    after,
+                                    delta: (dx, dy),
+                                    dragging,
+                                    now: elapsed_ms,
+                                },
+                                settings,
+                            )
+                            .map(|position| (state.edge, position))
+                    })
                 })
         } else {
             None
@@ -332,6 +346,7 @@ fn press_edge(input: Input) -> Option<(Press, KeyAction)> {
 
 pub struct ReturnEdge {
     edge: u8,
+    span: [u16; 2],
     locked: bool,
     pressure: Option<(u64, u64, u64)>,
 }
@@ -349,6 +364,7 @@ impl ReturnEdge {
     pub fn new(edge: u8) -> Self {
         Self {
             edge,
+            span: [0, u16::MAX],
             locked: false,
             pressure: None,
         }
@@ -378,9 +394,18 @@ impl ReturnEdge {
             _ => return None,
         };
         let corner = i64::from(settings.corner_dp);
+        let position = if length <= 0 {
+            return None;
+        } else {
+            ((along.clamp(0, length) * 65_535 + length / 2) / length) as u16
+        };
         // A neighboring display can carry the pointer past this edge while
         // the same outward gesture is still in progress.
-        if distance > 2 || along < corner || along > length - corner {
+        if distance > 2
+            || along < corner
+            || along > length - corner
+            || !(self.span[0]..=self.span[1]).contains(&position)
+        {
             self.locked = false;
             self.pressure = None;
             return None;
@@ -402,6 +427,6 @@ impl ReturnEdge {
             return None;
         }
         self.locked = true;
-        Some(((along * 65_535 + length / 2) / length) as u16)
+        Some(position)
     }
 }

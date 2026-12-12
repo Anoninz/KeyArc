@@ -189,7 +189,7 @@ enum KVMIPC {
                     defer { close(fd) }
                     prepare(fd)
                     if (try? address(path, { connect(fd, $0, $1) })) == 0, sameUser(fd) {
-                        let deadline = now() + (request.cmd == "pair" ? 65_000 : 2_000)
+                        let deadline = now() + (request.cmd == "pair" ? 65_000 : (request.cmd == "switch" ? 3500 : 2_000))
                         do {
                             try writeLine(fd, JSONEncoder().encode(request), until: deadline)
                             let data = try readLine(fd, until: deadline)

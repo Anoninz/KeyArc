@@ -609,8 +609,36 @@ pub fn monitors() -> Vec<(String, HMONITOR, Monitor)> {
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(info.szDevice.len());
+        let mut device = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..DISPLAY_DEVICEW::default()
+        };
+        let name = String::from_utf16_lossy(&info.szDevice[..end]);
+        let device_path = if unsafe {
+            EnumDisplayDevicesW(
+                info.szDevice.as_ptr(),
+                0,
+                &mut device,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        } != 0
+        {
+            let end = device
+                .DeviceID
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(device.DeviceID.len());
+            String::from_utf16_lossy(&device.DeviceID[..end])
+        } else {
+            String::new()
+        };
+        let stable_id = if device_path.is_empty() {
+            name
+        } else {
+            device_path.to_lowercase()
+        };
         list.push((
-            String::from_utf16_lossy(&info.szDevice[..end]),
+            stable_id,
             handle,
             Monitor {
                 rect: Rect {

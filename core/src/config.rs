@@ -124,6 +124,8 @@ pub struct Config {
     pub hotkeys: Hotkeys,
     pub edge: EdgeSettings,
     pub preferred_receive_display_id: Option<String>,
+    #[serde(default)]
+    pub topology: crate::topology::Topology,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -133,6 +135,7 @@ pub struct SettingsPatch {
     pub edge: Option<EdgeSettings>,
     pub hotkeys: Option<Hotkeys>,
     pub alias: Option<DeviceAlias>,
+    pub preferred_receive_display_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -145,7 +148,7 @@ pub struct DeviceAlias {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             revision: 0,
             enabled: false,
             device_name: String::from("KeyArc"),
@@ -169,13 +172,14 @@ impl Default for Config {
                 corner_dp: 24,
             },
             preferred_receive_display_id: None,
+            topology: Default::default(),
         }
     }
 }
 
 impl Config {
     pub fn validate(&self) -> io::Result<()> {
-        if self.schema_version != 1
+        if self.schema_version != 2
             || !wire::valid_name(&self.device_name)
             || self.listen_port == 0
             || self.devices.len() > 32
@@ -220,17 +224,46 @@ impl Config {
                 return Err(invalid("unknown device or conflicting hotkey"));
             }
         }
-        Ok(())
+        self.topology.validate()
+    }
+
+    fn decode_versioned(bytes: &[u8]) -> io::Result<(Self, bool)> {
+        let mut config: Self = decode_json(bytes)?;
+        let migrate = config.schema_version == 1;
+        if migrate {
+            if config.topology != Default::default() {
+                return Err(invalid("topology requires configuration v2"));
+            }
+            config.schema_version = 2;
+            if config.devices.len() == 1
+                && let Some(&peer) = config.devices.keys().next()
+            {
+                config.topology = crate::topology::Topology::legacy(peer, config.edge.side);
+            }
+        }
+        config.validate()?;
+        Ok((config, migrate))
     }
 
     pub fn from_json(bytes: &[u8]) -> io::Result<Self> {
-        let config: Self = decode_json(bytes)?;
-        config.validate()?;
-        Ok(config)
+        Self::decode_versioned(bytes).map(|(config, _)| config)
     }
 
     pub fn load(path: &Path) -> io::Result<Self> {
-        Self::from_json(&read_limited(path)?)
+        Self::load_with_legacy_peer(path, None)
+    }
+
+    pub fn load_with_legacy_peer(path: &Path, trusted_peer: Option<Uuid>) -> io::Result<Self> {
+        let (mut config, migrate) = Self::decode_versioned(&read_limited(path)?)?;
+        if migrate {
+            if config.devices.is_empty()
+                && let Some(peer) = trusted_peer
+            {
+                config.topology = crate::topology::Topology::legacy(peer, config.edge.side);
+            }
+            config.save(path)?;
+        }
+        Ok(config)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {

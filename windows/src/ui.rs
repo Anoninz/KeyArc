@@ -37,7 +37,8 @@ impl Request {
             "setLoginEnabled" => &["enabled"],
             "kvm.pair" | "kvm.forget" | "kvm.switch" => &["target"],
             "kvm.allow" | "kvm.deny" => &["pairId"],
-            "kvm.saveSettings" | "kvm.saveLayout" => &["revision", "patch"],
+            "kvm.saveSettings" => &["revision", "patch"],
+            "kvm.saveLayout" => &["configRevision", "topology"],
             _ => return None,
         };
         if request.args.len() != fields.len()
@@ -95,6 +96,10 @@ pub fn asset(url: &str) -> Option<(&'static [u8], &'static str)> {
         )),
         "https://keyarc.invalid/bridge.js" => Some((
             include_bytes!("../../Resources/bridge.js"),
+            "text/javascript; charset=utf-8",
+        )),
+        "https://keyarc.invalid/layout.js" => Some((
+            include_bytes!("../../Resources/layout.js"),
             "text/javascript; charset=utf-8",
         )),
         "https://keyarc.invalid/en.json" => Some((

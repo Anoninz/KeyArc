@@ -72,7 +72,7 @@ pub struct Ticket {
     pub epoch: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformAction {
     PrepareReceiver {
         edge: u8,
@@ -80,6 +80,11 @@ pub enum PlatformAction {
         screen_gen: u32,
     },
     AcquireCapture,
+    AcquireAdjacent {
+        peer: Uuid,
+    },
+    ReceiveEdges(Vec<crate::topology::EdgeBand>),
+    RestoreDisplay(crate::topology::Destination),
     RestoreCapture {
         position: Option<u16>,
     },
@@ -198,6 +203,10 @@ pub enum Command {
         patch: crate::config::SettingsPatch,
     },
     NetworkChanged,
+    SaveLayout {
+        config_revision: u64,
+        topology: crate::topology::Topology,
+    },
     Suspend,
     Resume,
 }
@@ -419,6 +428,9 @@ pub struct Engine {
     debt: Option<Debt>,
     restoring: Option<Ticket>,
     restore_position: Option<u16>,
+    restore_destination: Option<crate::topology::Destination>,
+    displays: std::collections::BTreeSet<String>,
+    primary_display: Option<String>,
     remote_release: Option<(u64, u32, bool)>,
     restore_retry: Option<Instant>,
     return_waiters: Vec<(u64, Instant)>,
@@ -474,6 +486,9 @@ impl Engine {
             debt: None,
             restoring: None,
             restore_position: None,
+            restore_destination: None,
+            displays: Default::default(),
+            primary_display: None,
             remote_release: None,
             restore_retry: None,
             return_waiters: Vec::new(),
@@ -481,7 +496,7 @@ impl Engine {
             local_control: false,
             screen_gen: 0,
             local_screen: None,
-            extensions: wire::NON_DIALER_EPOCH | wire::SCREEN_INFO,
+            extensions: wire::NON_DIALER_EPOCH | wire::SCREEN_INFO | wire::EDGE_REPORT,
             next_id: (u64::from_le_bytes(random_bytes()?) & (u64::MAX >> 4)) + 1,
             events: VecDeque::new(),
             safety_events: VecDeque::new(),
@@ -589,6 +604,15 @@ impl Engine {
         self.handoff.as_ref().map(lease::Handoff::target)
     }
 
+    pub fn peer_ready(&self, peer: Uuid) -> bool {
+        self.links.iter().any(|link| {
+            link.ready_since.is_some()
+                && link.peer() == Some(peer)
+                && self.capture_allowed(link)
+                && link.ready.is_some_and(|ready| ready.available)
+        })
+    }
+
     pub fn edge_peer(&self) -> Option<Uuid> {
         let mut peers = self
             .links
@@ -690,7 +714,10 @@ impl Engine {
     fn event_queue(&mut self, event: &Event) -> &mut VecDeque<Event> {
         match event {
             Event::Platform {
-                action: PlatformAction::RestoreCapture { .. } | PlatformAction::Release(_),
+                action:
+                    PlatformAction::RestoreCapture { .. }
+                    | PlatformAction::RestoreDisplay(_)
+                    | PlatformAction::Release(_),
                 ..
             } => &mut self.safety_events,
             _ => &mut self.events,
@@ -1806,6 +1833,10 @@ impl Engine {
             }
             Command::SetEnabled(value) => self.set_enabled(value, now),
             Command::SaveSettings { revision, patch } => self.apply_settings(revision, patch, now),
+            Command::SaveLayout {
+                config_revision,
+                topology,
+            } => self.save_layout(config_revision, topology, now),
             Command::Suspend => {
                 self.suspended = true;
                 self.disconnect(Reason::Sleep, now);
@@ -1828,6 +1859,101 @@ impl Engine {
         self.complete(request, outcome);
     }
 
+    pub fn platform_displays(&mut self, ids: Vec<String>, primary: Option<String>) {
+        let ids: std::collections::BTreeSet<_> = ids
+            .into_iter()
+            .filter(|id| {
+                crate::topology::valid_display(id) && id != crate::topology::PRIMARY_DISPLAY
+            })
+            .take(256)
+            .collect();
+        self.primary_display = primary.filter(|id| ids.contains(id));
+        self.displays = ids;
+        let Some(primary) = &self.primary_display else {
+            return;
+        };
+        let legacy = crate::topology::PRIMARY_DISPLAY;
+        if !self
+            .config
+            .topology
+            .links
+            .iter()
+            .any(|link| link.from == legacy || link.to == legacy)
+        {
+            return;
+        }
+        // v1 knew only the side of its primary display. Bind the migrated
+        // seam once so that a later primary-display change cannot move it.
+        let mut next = self.config.clone();
+        for link in &mut next.topology.links {
+            if link.from == legacy {
+                link.from.clone_from(primary);
+            }
+            if link.to == legacy {
+                link.to.clone_from(primary);
+            }
+        }
+        next.revision = next.revision.saturating_add(1);
+        if next.validate().is_ok()
+            && self
+                .config_path
+                .as_ref()
+                .is_none_or(|path| next.save(path).is_ok())
+        {
+            self.end_lease(Reason::Display, Instant::now(), true);
+            self.config = next;
+        }
+    }
+
+    fn save_layout(
+        &mut self,
+        revision: u64,
+        layout: crate::topology::Topology,
+        now: Instant,
+    ) -> Outcome {
+        use crate::topology::{peer_id, valid_display};
+        if revision != self.config.revision {
+            return Outcome::Busy;
+        }
+        let current = &self.config.topology;
+        let previously_known = |id: &str| {
+            current
+                .links
+                .iter()
+                .any(|link| link.from == id || link.to == id)
+        };
+        if layout.validate().is_err()
+            || layout.remote_nodes.iter().any(|node| {
+                !peer_id(&node.id)
+                    .and_then(|peer| self.pins.get(&peer))
+                    .is_some_and(|peer| peer.outbound_control)
+            })
+            || layout
+                .links
+                .iter()
+                .flat_map(|link| [&link.from, &link.to])
+                .any(|id| valid_display(id) && !self.displays.contains(id) && !previously_known(id))
+        {
+            return Outcome::Invalid;
+        }
+        if layout == *current {
+            return Outcome::Ok;
+        }
+        let mut next = self.config.clone();
+        next.topology = layout;
+        next.revision = next.revision.saturating_add(1);
+        if self
+            .config_path
+            .as_ref()
+            .is_some_and(|path| next.save(path).is_err())
+        {
+            return Outcome::Storage;
+        }
+        self.end_lease(Reason::Display, now, true);
+        self.config = next;
+        Outcome::Ok
+    }
+
     fn apply_settings(
         &mut self,
         revision: u64,
@@ -1840,6 +1966,9 @@ impl Engine {
         let mut next = self.config.clone();
         if let Some(role) = patch.role {
             next.role = role;
+        }
+        if let Some(display) = patch.preferred_receive_display_id {
+            next.preferred_receive_display_id = (!display.is_empty()).then_some(display);
         }
         if let Some(edge) = patch.edge {
             next.edge = edge;

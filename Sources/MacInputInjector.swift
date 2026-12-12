@@ -29,6 +29,7 @@ final class MacInputInjector {
     private var keys: [Int32: UInt16] = [:]
     private var buttons: Set<Int32> = []
     private var entry: KVMTopology.Seam?
+    private var bands: [KVMTopology.Band] = []
     private var pressure = KVMEdgePressure()
     private var lease: InputRouter.Lease?
     private var point: CGPoint?
@@ -54,19 +55,26 @@ final class MacInputInjector {
         lease = nil
         pressure = KVMEdgePressure()
         entry = nil
+        bands = []
         point = backend.location()
         guard let side = KVMSide(rawValue: edge == 4 ? 0 : edge), !display.rect.isEmpty else { return false }
         let topology = KVMTopology(displays: [display], side: side, corners: settings.cornerDp)
         entry = topology.seams.first
         if edge != 4 {
             guard let entry else { return false }
-            let target = entry.decode(position)
+            let target = entry.fullEdge.decode(position)
             guard display.rect.contains(target),
                   emit(mouse(.mouseMoved, at: target, button: 0)) else { return false }
             point = target
         }
         lease = ticket
         return true
+    }
+
+    func setEdges(_ bands: [KVMTopology.Band], for ticket: InputRouter.Lease) {
+        guard lease == ticket else { return }
+        self.bands = bands
+        pressure = KVMEdgePressure()
     }
 
     func apply(_ action: KeyArcKvmAction, topology: KVMTopology, settings: KVMEdgePressure.Settings,
@@ -162,15 +170,26 @@ final class MacInputInjector {
         guard emit(event) else { return (false, nil) }
         point = next
         guard let entry else { return (true, nil) }
-        let edgeTopology = KVMTopology(displays: [entry.display], side: entry.side, corners: settings.cornerDp)
-        let outside = (entry.side.normal(next) - entry.side.fixed(entry.display.rect)) * (entry.side.low ? 1 : -1) < 0
+        let seams: [KVMTopology.Seam] = bands.isEmpty
+            ? [entry]
+            : bands.compactMap { band in
+                guard let side = KVMSide(rawValue: band.edge) else { return nil }
+                return KVMTopology(displays: [entry.display], side: side, corners: settings.cornerDp)
+                    .seams.first?.clipped(to: band.span)
+            }
+        let edgeTopology = KVMTopology(displays: [entry.display], seams: seams)
         var sample = next
-        if outside && entry.side.outward(delta) > 0 {
-            if entry.side.vertical { sample.x = entry.side.fixed(entry.display.rect) }
-            else { sample.y = entry.side.fixed(entry.display.rect) }
+        for seam in seams where seam.span.contains(seam.side.axis(next)) {
+            let side = seam.side
+            let border = side.fixed(entry.display.rect)
+            let outside = (side.normal(next) - border) * (side.low ? 1 : -1) < 0
+            if outside && side.outward(delta) > 0 {
+                if side.vertical { sample.x = border } else { sample.y = border }
+                break
+            }
         }
         let seam = pressure.move(point: sample, delta: delta, dragging: held != nil,
                                  at: now, topology: edgeTopology, settings: settings)
-        return (true, seam.map { ($0.side, $0.encode(sample)) })
+        return (true, seam.map { ($0.side, (bands.isEmpty ? $0 : $0.fullEdge).encode(sample)) })
     }
 }

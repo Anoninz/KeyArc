@@ -123,6 +123,10 @@ fn all_wire_messages_round_trip() {
             dy: i32::MAX,
         }),
         Message::Input(Input::Wheel { x: 20, y: -120 }),
+        Message::EdgeSetup(vec![keyarc_core::topology::EdgeBand {
+            edge: 3,
+            span: [12000, 55000],
+        }]),
         Message::Error(4),
     ];
     for (i, message) in messages.into_iter().enumerate() {
@@ -637,4 +641,57 @@ fn ffi_hosted_options_use_real_config_and_trust_paths() {
             assert_eq!(mode & 0o777, 0o700, "{suffix}");
         }
     }
+}
+
+#[test]
+fn v1_configuration_migrates_and_persists_the_previous_edge_and_hotkey() {
+    use keyarc_core::config::Side;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kvm.json");
+    let peer = Uuid::from_u128(9);
+    let mut old = serde_json::to_value(Config::default()).unwrap();
+    old["schemaVersion"] = 1.into();
+    old.as_object_mut().unwrap().remove("topology");
+    old["edge"]["side"] = "bottom".into();
+    old["devices"][peer.to_string()] =
+        serde_json::json!({"alias":"desk", "manualEndpoints":["127.0.0.1"]});
+    old["hotkeys"]["switch"][peer.to_string()] = serde_json::json!({"mods":["control"], "hid":30});
+    std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    let config = Config::load(&path).unwrap();
+    assert_eq!(config.schema_version, 2);
+    assert_eq!(config.devices[&peer].alias, "desk");
+    assert_eq!(config.hotkeys.switch[&peer.to_string()].hid, 30);
+    let route = config
+        .topology
+        .route("display:primary", Side::Bottom, 16000)
+        .unwrap();
+    assert_eq!(route.node, format!("peer:{peer}"));
+    assert_eq!(route.side, Side::Top);
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(persisted["schemaVersion"], 2);
+    assert_eq!(Config::load(&path).unwrap(), config);
+}
+
+#[test]
+fn layout_validation_rejects_overlap_dangling_and_unreachable_nodes() {
+    use keyarc_core::topology::{RemoteNode, Topology};
+    let peer = Uuid::from_u128(9);
+    let original = Topology::legacy(peer, keyarc_core::config::Side::Right);
+    assert!(original.validate().is_ok());
+    let mut overlap = original.clone();
+    overlap.links.push(overlap.links[0].clone());
+    assert!(overlap.validate().is_err());
+    let mut dangling = original.clone();
+    dangling.remote_nodes.clear();
+    assert!(dangling.validate().is_err());
+    let mut reversed = original.clone();
+    reversed.links[0].from_span = [500, 499];
+    assert!(reversed.validate().is_err());
+    let mut isolated = original;
+    isolated.remote_nodes.push(RemoteNode {
+        id: format!("peer:{}", Uuid::from_u128(10)),
+        rect: [6000, 0, 1920, 1080],
+    });
+    assert!(isolated.validate().is_err());
 }
