@@ -35,7 +35,7 @@ macOS 将设备证书和私钥保存在 `~/Library/Application Support/KeyArc/KV
 
 在 Mac 的「设置 → 设备共享」启用共享。在 Windows 解压便携版 ZIP，运行 **KeyArc.exe**，从系统托盘打开设置。Mac 可从附近设备列表或输入游戏机 IP 和端口发起配对，对照双方短指纹后允许。默认端口为 47823。首版用于控制 Windows 桌面和启动器，进游戏后可切回 Windows 本地外设。
 
-可以从配置的屏幕边缘、设备快捷键或脚本切换。Mac 默认紧急拉回热键为 **Control + Option + F12**。Windows 设置使用系统 [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)，缺少运行时时仍可用托盘和原生配对提示。可按需启用普通用户权限的登录自启。
+可以从配置的屏幕边缘、设备快捷键或脚本切换。新安装时，Mac 默认用 **⌃⌥⌘⎋**（Control + Option + Command + Escape）拉回本机，Windows 默认用 **Ctrl + Alt + Shift + Esc**。升级时保留原快捷键。Windows 设置使用系统 [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)，缺少运行时时仍可用托盘和原生配对提示。可按需启用普通用户权限的登录自启。
 
 ```sh
 /Applications/KeyArc.app/Contents/MacOS/KeyArc kvm switch windows-pc --json

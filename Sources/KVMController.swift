@@ -25,7 +25,7 @@ final class KVMController {
         var controls: Bool { role != "receiver" }
         var receives: Bool { role != "controller" }
         var edge = KVMEdgePressure.Settings()
-        var hotkeys = Keys(emergency: .init(mods: ["control", "option"], hid: 69), targets: [:])
+        var hotkeys = Keys(emergency: .init(mods: ["control", "option", "command"], hid: 0x29), targets: [:])
         var devices: [String: Device] = [:]
         var listenPort: UInt16 = 47823
     }
@@ -65,6 +65,8 @@ final class KVMController {
     private let injector = MacInputInjector()
     private let cursor = CursorCoordinator(backend: QuartzCursor())
     private lazy var hotkey = KVMHotKey { [weak self] in self?.emergencyReturn() }
+    private let recordingShortcut = Atomic<Bool>(false)
+    private var registeredKey: InputRouter.Hotkey?
     private lazy var captureWindow = CaptureWindow { [weak self] in self?.emergencyReturn() }
     private var ipc: KVMIPC.Server?
     private var displayCallbackInstalled = false
@@ -262,7 +264,7 @@ final class KVMController {
             let key = next.hotkeys.emergency
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.emergencyCode.store(self.hotkey.register(key), ordering: .releasing)
+                self.registerEmergency(key)
                 self.queue.async { self.publishKVM() }
             }
         }
@@ -293,6 +295,24 @@ final class KVMController {
         }
     }
 
+    private func registerEmergency(_ key: InputRouter.Hotkey) {
+        registeredKey = key
+        if !recordingShortcut.load(ordering: .acquiring) {
+            emergencyCode.store(hotkey.register(key), ordering: .releasing)
+        }
+    }
+
+    func setShortcutRecording(_ active: Bool) {
+        guard let key = registeredKey, recordingShortcut.exchange(active, ordering: .acquiringAndReleasing) != active else { return }
+        if active {
+            emergencyCode.store(-1, ordering: .releasing)
+            hotkey.stop()
+        } else {
+            registerEmergency(key)
+        }
+        queue.async { [self] in updateReadiness() }
+    }
+
     func start() {
         guard ipc != nil else { return }
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -302,7 +322,7 @@ final class KVMController {
             try? JSONDecoder().decode(Settings.self, from: $0)
         } ?? Settings()
         capturePolicy = CapturePolicy(UserDefaults.standard.object(forKey: "kvmNativeCaptureWindow") as? Bool)
-        emergencyCode.store(hotkey.register(inputSettings.hotkeys.emergency), ordering: .releasing)
+        registerEmergency(inputSettings.hotkeys.emergency)
         displayCallbackInstalled = CGDisplayRegisterReconfigurationCallback(
             Self.displayChanged, Unmanaged.passUnretained(self).toOpaque()) == .success
         let scales = Self.readBackingScales()
@@ -651,7 +671,8 @@ final class KVMController {
         guard ready != lastReady || receiver != lastReceiveReady || advertisedGeneration != generation else { return }
         if (lastReady && !ready) || (lastReceiveReady && !receiver) {
             invalidate()
-            revoke(reason: secure ? "secureInput" : "platformUnavailable")
+            let recording = recordingShortcut.load(ordering: .acquiring)
+            revoke(reason: secure ? "secureInput" : recording ? nil : "platformUnavailable")
         }
         let flags: UInt16 = (ready ? 2 : 0) | (receiver ? 1 : 0)
         var result = KeyArcKvmPlatformResult(generation: 0, action_id: 0, epoch: 0,

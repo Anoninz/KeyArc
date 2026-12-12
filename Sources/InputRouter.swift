@@ -156,7 +156,7 @@ final class InputRouter {
             if edge.state == 0 { switchKeys[key] = false }
             return false
         }
-        guard edge.state == 1 else { return nil }
+        guard edge.state == 1, !settings.recordingShortcut || mode.lease != nil else { return nil }
         let kind = Int(event.getIntegerValueField(.keyboardEventKeyboardType))
         let layout = (0..<256).contains(kind) ? Self.keyboardLayouts[kind] : 0
         let hid = Self.hidTable[layout][key]
@@ -381,7 +381,7 @@ final class InputRouter {
         case .local: break
         }
 
-        if type == .mouseMoved || draggedButton(event, type: type) != nil {
+        if !settings.recordingShortcut && (type == .mouseMoved || draggedButton(event, type: type) != nil) {
             let delta = CGPoint(x: event.getDoubleValueField(.mouseEventDeltaX),
                                 y: event.getDoubleValueField(.mouseEventDeltaY))
             let dragging = (0..<5).contains { physical[Self.mouseOffset + $0] }

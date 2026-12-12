@@ -61,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var runningApps = RunningApps()
     private var activationObserver: NSObjectProtocol?
     private var recordingShortcut = false
+    private var recordingTimeout: Timer?
     private var editorPage: EditorPage = .settings
     private var permissionGuide: PermissionGuide?
     private var store: RuleStore!
@@ -489,7 +490,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 reply(nil, L("无法读取快捷键录制状态。"))
                 return
             }
+            if enabled && editorPage == .sharing {
+                guard NSApp.isActive, editor?.window?.isKeyWindow == true,
+                      sharingState["inputMode"] as? String == "local" else {
+                    reply(nil, L("无法开始录制，请重试。"))
+                    return
+                }
+            }
+            recordingTimeout?.invalidate()
+            if enabled && editorPage == .sharing {
+                recordingTimeout = Timer.scheduledTimer(withTimeInterval: 35, repeats: false) { [weak self] _ in
+                    self?.recordingShortcut = false
+                    self?.refreshListeners(checkNaturalScroll: false)
+                }
+            }
             recordingShortcut = enabled
+            refreshListeners(checkNaturalScroll: false)
             reply(nil, nil)
             return
         case "state":
@@ -896,6 +912,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.showOverlay = showsGestureOverlay
         settings.excludedFrontmostApp = excluded
         settings.recordingShortcut = recordingShortcut && NSApp.isActive && editor?.window?.isKeyWindow == true
+        kvm.setShortcutRecording(settings.recordingShortcut)
         settings.naturalScroll = systemNaturalScroll
         kvm.updateScrollSettings(natural: systemNaturalScroll == true, reverse: wantsMouseScrollReversal)
         let running = inputRouter.configure(settings, listen: wantsTap,

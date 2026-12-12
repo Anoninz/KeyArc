@@ -120,3 +120,65 @@ for (const source of ["设备共享尚未开启，开启后将自动搜索同一
   assert.ok(english[source], `The setup guide translation exists: ${source}`);
 }
 console.log("PASS setup guide markup, scenario copy, and complete English translations");
+
+const sharingSource = readFileSync(resolve(root, "Resources/sharing.js"), "utf8");
+const sharing = require("../Resources/sharing.js");
+const sharingMarkup = page.slice(page.indexOf('id="sharing-page"'), page.indexOf('id="settings-page"'));
+assert.match(page, /<script src="sharing\.js"><\/script>/);
+assert.doesNotMatch(page + sharingSource + readFileSync(resolve(root, "Resources/layout.js"), "utf8"), /innerHTML/);
+assert.doesNotMatch(sharingMarkup, /layout-(dock|align|side|target)|已信任设备|切换设置/);
+assert.equal(english["已配对设备"], "Paired Devices");
+for (const [, source] of [...sharingSource.matchAll(/\bt\("([^"]+)"\)/g),
+  ...sharingMarkup.matchAll(/(?:>|aria-label=")([^<>"\n]*[一-鿿][^<>"\n]*)(?=<|")/g)]) {
+  assert.ok(english[source.trim()], "Missing sharing translation: " + source);
+}
+const escapeKey = { mods: ["control", "option", "command"], hid: 41 };
+assert.equal(sharing.format(escapeKey, "macos"), "⌃⌥⌘⎋");
+assert.equal(sharing.format(escapeKey, "windows"), "Ctrl + Alt + Win + Esc");
+assert.equal(sharing.format({ mods: ["control", "option", "shift"], hid: 41 }, "windows"), "Ctrl + Alt + Shift + Esc");
+for (const [hid, label] of [[40, "↩"], [42, "⌫"], [43, "⇥"], [44, "␣"], [69, "F12"], [80, "←"], [255, "?"]]) {
+  assert.equal(sharing.format({ mods: ["control"], hid }, "macos"), "⌃" + label);
+}
+assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows"), "Ctrl + Alt + F12");
+
+(async () => {
+  const document = new EventTarget();
+  const window = new EventTarget();
+  const context = { document, window, setTimeout, clearTimeout };
+  runInNewContext(sharingSource, context);
+  const button = Object.assign(new EventTarget(), {
+    textContent: "录制", focus() { document.activeElement = this; }, setAttribute() {},
+  });
+  const field = { ownerDocument: document, dataset: {}, value: "draft" };
+  document.activeElement = field;
+  for (let i = 0; i < 4; i++) sharing.syncField(field, "old");
+  assert.equal(document.activeElement, field);
+  assert.equal(field.value, "draft");
+  field.dataset.dirty = "1";
+  const requests = [], errors = [], saves = [];
+  const recorder = context.keyArcSharing.createRecorder({
+    t: (s) => s, current: () => ({ platform: "macos", config: { hotkeys: { return: escapeKey } } }),
+    request: async (message) => requests.push(message.enabled),
+    feedback: (s) => errors.push(s), save: (target, binding) => saves.push([target, binding.hid]),
+  });
+  const press = (code, flags = {}) => document.dispatchEvent(Object.assign(new Event("keydown"), { code, ...flags }));
+  await recorder.start(button, "peer");
+  for (let i = 0; i < 4; i++) sharing.syncField(field, "old");
+  assert.equal(field.value, "draft");
+  assert.equal(document.activeElement, button);
+  press("KeyA");
+  press("Escape", { ctrlKey: true, altKey: true, metaKey: true });
+  assert.equal(errors.length, 2);
+  assert.equal(recorder.active(), button);
+  press("Escape", { ctrlKey: true });
+  assert.deepEqual(saves, [["peer", 41]]);
+  await recorder.start(button, "return");
+  window.dispatchEvent(new Event("blur"));
+  assert.equal(recorder.active(), undefined);
+  assert.deepEqual(requests, [true, false, true, false]);
+  assert.equal(button.textContent, "录制");
+  console.log("PASS shortcut symbols, recording, conflict, focus and draft preservation");
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

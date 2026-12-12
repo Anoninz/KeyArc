@@ -474,6 +474,7 @@ fn editor_settings_are_revisioned_and_invalid_hotkeys_do_not_replace_config() {
     let peer = right.id.to_string();
     let edit: crate::config::SettingsPatch = serde_json::from_value(serde_json::json!({
         "alias": {"id": peer, "value": "windows-game"},
+        "deviceName": "Desk Mac",
         "edge": {"enabled": true, "side": "left", "resistance": false, "dwellMs": 120, "pushDp": 8, "cornerDp": 24}
     })).unwrap();
     left.engine.command(
@@ -486,6 +487,7 @@ fn editor_settings_are_revisioned_and_invalid_hotkeys_do_not_replace_config() {
     );
     left.pump();
     assert_eq!(left.complete(301), Some(Outcome::Ok));
+    assert_eq!(left.engine.configuration().device_name, "Desk Mac");
     assert_eq!(
         left.engine.configuration().devices[&right.id].alias,
         "windows-game"
@@ -868,7 +870,12 @@ fn epoch_request_timeout_clears_pending_and_late_grant_cannot_start_capture() {
     let mut b = TestMachine::new(Role::Both);
     pair_roles(&mut a, &mut b);
     pump_until(&mut a, &mut b, |a, b| {
-        a.engine.snapshot().peer_ready && b.engine.snapshot().peer_ready
+        // Both outgoing links can be ready before duplicate-dial arbitration finishes.
+        a.engine.links.len() == 1
+            && b.engine.links.len() == 1
+            && a.engine.links[0].dialer() != b.engine.links[0].dialer()
+            && a.engine.snapshot().peer_ready
+            && b.engine.snapshot().peer_ready
     });
     let (dialer, listener) = if a
         .engine

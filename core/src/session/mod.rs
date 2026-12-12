@@ -1967,6 +1967,12 @@ impl Engine {
         if let Some(role) = patch.role {
             next.role = role;
         }
+        if let Some(name) = patch.device_name {
+            if name == "KeyArc" || name.trim() != name {
+                return Outcome::Invalid;
+            }
+            next.device_name = name;
+        }
         if let Some(display) = patch.preferred_receive_display_id {
             next.preferred_receive_display_id = (!display.is_empty()).then_some(display);
         }
@@ -2009,6 +2015,7 @@ impl Engine {
             return Outcome::Storage;
         }
         let role_changed = self.config.role != next.role;
+        let renamed = self.config.device_name != next.device_name;
         self.config = next;
         if role_changed {
             self.disconnect(Reason::User, now);
@@ -2026,6 +2033,9 @@ impl Engine {
             }
         } else {
             self.end_lease(Reason::User, now, true);
+            if renamed {
+                self.refresh_discovery();
+            }
         }
         Outcome::Ok
     }

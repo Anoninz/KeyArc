@@ -21,8 +21,8 @@ mod implementation {
                 Shell::SHCreateMemStream,
                 WindowsAndMessaging::{
                     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-                    IsWindow, IsWindowVisible, RegisterClassW, SW_RESTORE, SetForegroundWindow,
-                    ShowWindow, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                    GetForegroundWindow, IsWindow, IsWindowVisible, RegisterClassW, SW_RESTORE,
+                    SetForegroundWindow, ShowWindow, WNDCLASSW, WS_OVERLAPPEDWINDOW,
                 },
             },
         },
@@ -179,6 +179,9 @@ mod implementation {
         }
         pub fn visible(&self) -> bool {
             unsafe { IsWindowVisible(self.window).as_bool() }
+        }
+        pub fn focused(&self) -> bool {
+            unsafe { GetForegroundWindow() == self.window }
         }
         pub fn ready(&self) -> bool {
             self.navigation().is_some()
@@ -386,6 +389,9 @@ impl Editor {
     }
     pub fn focus(&self) {}
     pub fn visible(&self) -> bool {
+        false
+    }
+    pub fn focused(&self) -> bool {
         false
     }
     pub fn ready(&self) -> bool {

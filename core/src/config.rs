@@ -131,6 +131,7 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsPatch {
+    pub device_name: Option<String>,
     pub role: Option<Role>,
     pub edge: Option<EdgeSettings>,
     pub hotkeys: Option<Hotkeys>,
@@ -158,8 +159,16 @@ impl Default for Config {
             devices: BTreeMap::new(),
             hotkeys: Hotkeys {
                 emergency: Hotkey {
-                    mods: vec![Modifier::Control, Modifier::Option],
-                    hid: 0x45,
+                    mods: vec![
+                        Modifier::Control,
+                        Modifier::Option,
+                        if cfg!(windows) {
+                            Modifier::Shift
+                        } else {
+                            Modifier::Command
+                        },
+                    ],
+                    hid: 0x29,
                 },
                 switch: BTreeMap::new(),
             },

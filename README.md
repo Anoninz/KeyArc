@@ -35,7 +35,7 @@ On macOS, KeyArc stores the device certificate and private key in `~/Library/App
 
 On your Mac, open **Settings → Device Sharing** and enable sharing. On the Windows PC, extract the portable release ZIP, run **KeyArc.exe**, and open Settings from the tray. Pair from the nearby list or enter the PC's IP and port, then compare the short fingerprints before allowing the request. The default port is 47823. The first release controls the Windows desktop and launchers. Use the PC's local controls after entering a game.
 
-Move to the configured screen edge, use a device shortcut, or switch from a script. The default emergency shortcut on Mac is **Control + Option + F12**. Windows Settings uses the system [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The native tray and pairing prompt work when the Runtime is missing. Sign-in startup is optional and runs with the current user's permissions.
+Move to the configured screen edge, use a device shortcut, or switch from a script. New installations use **⌃⌥⌘⎋** (Control + Option + Command + Escape) on Mac and **Ctrl + Alt + Shift + Esc** on Windows. Existing shortcuts are preserved. Windows Settings uses the system [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The native tray and pairing prompt work when the Runtime is missing. Sign-in startup is optional and runs with the current user's permissions.
 
 ```sh
 /Applications/KeyArc.app/Contents/MacOS/KeyArc kvm switch windows-pc --json

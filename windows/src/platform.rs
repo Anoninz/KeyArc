@@ -1127,6 +1127,7 @@ fn start_request(
 }
 
 struct SettingsUi {
+    recording_until: Option<Instant>,
     editor: Option<Editor>,
     page: String,
     language: String,
@@ -1140,6 +1141,7 @@ impl SettingsUi {
     fn new() -> Self {
         Self {
             editor: None,
+            recording_until: None,
             page: "sharing".into(),
             language: registry_text(HKEY_CURRENT_USER, r"Software\KeyArc", "Language")
                 .filter(|value| matches!(value.as_str(), "en" | "zh-Hans" | "system"))
@@ -1249,6 +1251,16 @@ impl SettingsUi {
         };
         match request.action.as_str() {
             "state" | "kvm.state" | "kvm.doctor" => {}
+            "setShortcutRecording" => {
+                let enabled = request.args["enabled"].as_bool().ok_or("请求参数无效")?;
+                if enabled
+                    && (!self.editor.as_ref().is_some_and(Editor::focused)
+                        || engine.input_mode() != keyarc_core::session::InputMode::Local)
+                {
+                    return Err("设备忙碌，请稍后重试");
+                }
+                self.recording_until = enabled.then_some(now + Duration::from_secs(35));
+            }
             "navigate" => {
                 self.page = match target("page")? {
                     value @ ("sharing" | "settings" | "about") => value,
@@ -1988,8 +2000,6 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
             DISPLAY_EPOCH.fetch_add(1, Ordering::AcqRel);
             receive_ready = false;
         }
-        let capture_ready = capture.pump(&mut engine, window.handle, now, shutdown.is_none());
-        let escape_ready = EMERGENCY_REGISTERED.load(Ordering::Acquire);
         if shutdown.is_none() {
             let action = TRAY_COMMAND.swap(0, Ordering::AcqRel);
             match action {
@@ -2019,6 +2029,14 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
             }
             ui.pump(&mut engine, &mut serial, &directory, window.handle, now);
         }
+        if ui.recording_until.is_some_and(|deadline| {
+            now >= deadline || !ui.editor.as_ref().is_some_and(Editor::focused)
+        }) {
+            ui.recording_until = None;
+        }
+        let running = shutdown.is_none() && ui.recording_until.is_none();
+        let capture_ready = capture.pump(&mut engine, window.handle, now, running);
+        let escape_ready = EMERGENCY_REGISTERED.load(Ordering::Acquire);
         let current = INTERACTIVE.load(Ordering::Acquire);
         if shutdown.is_none() && current != interactive {
             interactive = current;

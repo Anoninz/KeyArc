@@ -245,13 +245,25 @@ enum KVMTests {
             intents.append($0)
         }
         let lease = InputRouter.Lease(generation: 8, epoch: 1)
-        try check(router.prepare(lease) && router.activate(lease, peer: peer), "Test lease did not activate")
         func key(_ spec: InputRouter.Hotkey, _ down: Bool, repeatKey: Bool = false) -> CGEvent {
             let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(spec.macKey!), keyDown: down)!
             event.flags = down ? spec.flags : []
             if repeatKey { event.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
             return event
         }
+        var settings = InputRouter.Settings()
+        settings.recordingShortcut = true
+        router.configure(settings, listen: false, canPost: false)
+        for binding in [device, emergency] {
+            for down in [true, false] {
+                let event = key(binding, down)
+                try check(router.route(event, type: event.type) === event, "Recording must pass shortcuts to the editor")
+            }
+        }
+        try check(intents.isEmpty && revocations == 0, "Recording cannot switch targets or trigger emergency return")
+        settings.recordingShortcut = false
+        router.configure(settings, listen: false, canPost: false)
+        try check(router.prepare(lease) && router.activate(lease, peer: peer), "Test lease did not activate")
         try check(router.route(key(device, true), type: .keyDown) == nil &&
                   router.route(key(device, true, repeatKey: true), type: .keyDown) == nil &&
                   router.route(key(device, false), type: .keyUp) == nil,

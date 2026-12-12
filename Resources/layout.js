@@ -121,10 +121,7 @@
     const find = (id) => section.querySelector("#" + id);
     const viewport = find("layout-viewport");
     const stage = find("layout-stage");
-    const deviceSelect = find("layout-device");
-    const targetSelect = find("layout-target");
-    const sideSelect = find("layout-side");
-    const alignSelect = find("layout-align");
+    const reset = find("layout-reset");
     const save = find("layout-save");
     const status = find("layout-status");
     const cards = new Map();
@@ -219,6 +216,7 @@
         : suspended.length ? "部分接缝正在等待屏幕重连" : ""));
       status.dataset.invalid = String(Boolean(dirty && result.error));
       save.disabled = saving || !dirty || Boolean(result.error) || drag !== undefined;
+      reset.disabled = saving || !dirty || drag !== undefined;
       stage.querySelectorAll(".layout-seam").forEach((line) => line.remove());
       for (const link of (dirty ? result.links : state.config.topology?.links) ?? []) {
         const from = sourceOf(link.from) ?? (link.from === "display:primary" ? primary : null);
@@ -239,10 +237,7 @@
 
     function choose(id) {
       selected = id;
-      deviceSelect.value = id;
       for (const [nodeID, card] of cards) card.setAttribute("aria-pressed", String(nodeID === id));
-      for (const option of targetSelect.options) option.disabled = option.value === id;
-      if (targetSelect.value === id) targetSelect.value = [...targetSelect.options].find((option) => !option.disabled)?.value ?? "";
     }
 
     function draw() {
@@ -254,11 +249,10 @@
     }
 
     function rebuild() {
+      const focused = cards.get(selected) === document.activeElement;
       fit();
       cards.clear();
       stage.replaceChildren();
-      deviceSelect.replaceChildren();
-      targetSelect.replaceChildren();
       for (const node of nodes) {
         const card = document.createElement(node.remote ? "button" : "div");
         card.className = "layout-screen";
@@ -273,10 +267,25 @@
           connection.textContent = t(node.online ? "在线" : "离线");
           card.append(connection);
           card.type = "button";
+          card.addEventListener("focus", () => choose(node.id));
           card.addEventListener("click", () => choose(node.id));
+          card.addEventListener("keydown", (event) => {
+            const direction = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
+            if (!direction || saving || drag) return;
+            event.preventDefault();
+            const step = event.shiftKey ? 10 : 1;
+            node.rect[0] += direction[0] * step;
+            node.rect[1] += direction[1] * step;
+            moved.add(node.id);
+            dirty = true;
+            feedback = "";
+            fit();
+            draw();
+          });
           card.addEventListener("pointerdown", (event) => {
             if (event.button !== 0 || saving || drag) return;
             choose(node.id);
+            card.focus({ preventScroll: true });
             drag = { id: event.pointerId, node, start: [event.clientX, event.clientY], original: [...node.rect], moved: false };
             card.setPointerCapture(event.pointerId);
             card.dataset.dragging = "true";
@@ -303,28 +312,23 @@
           };
           card.addEventListener("pointerup", finish);
           card.addEventListener("pointercancel", finish);
-          deviceSelect.append(new Option(node.name, node.id));
         }
-        targetSelect.append(new Option(node.name, node.id));
         cards.set(node.id, card);
         stage.append(card);
       }
-      choose(deviceSelect.querySelector(`option[value="${CSS.escape(selected ?? "")}"]`) ? selected : deviceSelect.value);
-      find("layout-dock").disabled = !deviceSelect.value;
+      choose(cards.has(selected) ? selected : undefined);
+      if (focused) cards.get(selected)?.focus({ preventScroll: true });
       draw();
     }
 
-    deviceSelect.addEventListener("change", () => choose(deviceSelect.value));
-    find("layout-dock").addEventListener("click", () => {
-      const node = sourceOf(deviceSelect.value);
-      const target = sourceOf(targetSelect.value);
-      if (!node || !target || node === target) return;
-      node.rect = dock(node.rect, target.rect, sideSelect.value, Number(alignSelect.value));
-      moved.add(node.id);
-      dirty = true;
+    reset.addEventListener("click", () => {
+      if (saving || drag) return;
+      moved.clear();
+      dirty = false;
       feedback = "";
-      fit();
-      draw();
+      revision = state.configRevision;
+      nodes = model(state);
+      rebuild();
     });
     save.addEventListener("click", async () => {
       if (saving || !dirty || result.error) return;
@@ -354,7 +358,8 @@
     return {
       update(kvm, language) {
         const config = kvm?.config ?? {};
-        section.hidden = !config.schemaVersion || kvm.role === "receiver";
+        section.hidden = !config.schemaVersion || kvm.role === "receiver" ||
+          !Object.values(kvm.devices?.trusted ?? {}).some((device) => device.outboundControl);
         if (section.hidden) return;
         const key = JSON.stringify([config.revision, kvm.displays, kvm.devices?.trusted,
           Object.entries(kvm.deviceStates ?? {}).map(([id, state]) => [id, state.session, state.peerScreen]), language]);

@@ -366,7 +366,15 @@ fn configuration_and_trust_are_validated_before_replace() {
         (120, 8, 24)
     );
     assert_eq!(std::hint::black_box(EDGE_COOLDOWN_MS), 250);
-    assert_eq!(config.hotkeys.emergency.hid, 69);
+    assert_eq!(config.hotkeys.emergency.hid, 0x29);
+    assert_eq!(
+        serde_json::to_value(&config.hotkeys.emergency.mods).unwrap(),
+        serde_json::json!([
+            "control",
+            "option",
+            if cfg!(windows) { "shift" } else { "command" }
+        ])
+    );
     config.save(&config_path).unwrap();
     assert_eq!(Config::load(&config_path).unwrap(), config);
     let invalid = Config {

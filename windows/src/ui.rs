@@ -34,7 +34,7 @@ impl Request {
             }
             "navigate" => &["page"],
             "setLanguage" => &["language"],
-            "setLoginEnabled" => &["enabled"],
+            "setLoginEnabled" | "setShortcutRecording" => &["enabled"],
             "kvm.pair" | "kvm.forget" | "kvm.switch" => &["target"],
             "kvm.allow" | "kvm.deny" => &["pairId"],
             "kvm.saveSettings" => &["revision", "patch"],
@@ -98,6 +98,10 @@ pub fn asset(url: &str) -> Option<(&'static [u8], &'static str)> {
             include_bytes!("../../Resources/bridge.js"),
             "text/javascript; charset=utf-8",
         )),
+        "https://keyarc.invalid/sharing.js" => Some((
+            include_bytes!("../../Resources/sharing.js"),
+            "text/javascript; charset=utf-8",
+        )),
         "https://keyarc.invalid/layout.js" => Some((
             include_bytes!("../../Resources/layout.js"),
             "text/javascript; charset=utf-8",
@@ -144,6 +148,9 @@ mod tests {
         );
         assert!(Request::parse(PAGE, br#"{"id":"a","action":"execute","args":{}}"#).is_none());
         assert!(asset("https://keyarc.invalid/bridge.js").is_some());
+        assert!(asset("https://keyarc.invalid/sharing.js").is_some());
+        let recording = br#"{"id":"r","action":"setShortcutRecording","args":{"enabled":true}}"#;
+        assert!(Request::parse(PAGE, recording).is_some());
         assert!(asset("https://keyarc.invalid/../bridge.js").is_none());
         assert!(asset("https://keyarc.invalid/en.json?x").is_none());
     }

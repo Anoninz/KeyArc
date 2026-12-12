@@ -484,7 +484,46 @@
   .layout-screen[data-dragging="true"] { cursor: grabbing; z-index: 3; }
   .layout-seam { position: absolute; background: #32a879; border-radius: 2px; pointer-events: none; z-index: 2; }
   .layout-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  .layout-controls select { max-width: 100%; }
+  .layout-controls .hint { margin-inline-end: auto; }
+  .layout-screen > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  #layout-status:empty, #kvm-active:empty, #sharing-page kbd:empty { display: none; }
+  #sharing-page { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+  #sharing-page .setting-row { min-height: 49px; padding: 10px 14px; gap: 10px; flex-wrap: wrap; }
+  #sharing-page .setting-copy { flex: 1 1 10em; }
+  #sharing-page .controls { min-width: 0; }
+  #sharing-page :is(input:not([type]), select) { min-width: 0; width: auto; max-width: 100%; }
+  #sharing-page input:not([type]) { flex: 1 1 8em; border: 1px solid var(--separator); background: var(--subtle); border-radius: 7px; padding: 6px 9px; }
+  #sharing-page .role-row { flex-wrap: nowrap; white-space: nowrap; }
+  #kvm-role { display: flex; padding: 2px; gap: 2px; background: var(--subtle); border-radius: 8px; }
+  #kvm-role button { min-height: 26px; padding: 3px 10px; font-size: 12px; background: transparent; border: 0; border-radius: 6px; }
+  #kvm-role button[aria-pressed="true"] { background: var(--surface); font-weight: 600; box-shadow: 0 1px 4px #0002; }
+  #kvm-role button:hover { color: var(--accent); }
+  #kvm-local-status { margin: 3px 0 0; }
+  #kvm-prompt { border-color: var(--accent); }
+  #kvm-prompt-data { white-space: pre-line; }
+  #kvm-manual { margin-top: 8px; }
+  .kvm-list { grid-template-columns: minmax(0, 1fr); }
+  .kvm-empty button { justify-self: start; }
+  .kvm-advanced > summary, .paired-details > summary { cursor: pointer; padding: 11px 14px; font-weight: 550; }
+  .kvm-advanced[open] > summary, .paired-details[open] > summary { border-bottom: 1px solid var(--separator); }
+  .kvm-diagnostics { padding: 0 14px; font-size: 11px; max-height: 16em; overflow: auto; }
+  .paired-details { border-top: 1px solid var(--separator); }
+  .paired-details > summary { font-size: 12px; padding-block: 7px; color: var(--muted); }
+  .paired-details .path { margin: 0; padding: 0 14px 12px; white-space: pre-line; color: var(--muted); }
+  .paired-state::before { display: inline-block; content: ""; width: 7px; height: 7px; border-radius: 50%; margin-inline-end: 6px; background: var(--muted); }
+  .paired-state[data-online="true"]::before { background: var(--success); }
+  #sharing-page kbd { letter-spacing: .03em; font-weight: 550; padding-inline: 7px; line-height: 24px; }
+  #sharing-page .record-key[aria-pressed="true"] { min-width: 88px; }
+  .paired-actions { margin-inline-start: auto; }
+  .paired-actions button { padding-inline: 9px; }
+  .paired-actions .forget { color: var(--error); border-color: transparent; }
+  .paired-warning { margin: 0; padding: 0 14px 10px; color: var(--attention); }
+  @media (max-width: 670px) {
+    #kvm-role button { padding-inline: 6px; }
+    #sharing-page .role-row { gap: 5px; font-size: 12px; }
+    .layout-controls .hint { width: 100%; }
+    .paired-actions { margin-inline-start: 0; }
+  }
   #layout-status[data-invalid="true"] { color: #bc4e35; }
   @media (prefers-reduced-motion: reduce) { .layout-screen { transition: none; } }
 </style>
@@ -662,69 +701,97 @@
 
   <section class="page" id="sharing-page" aria-labelledby="sharing-title" hidden>
     <header class="page-header"><div><h1 id="sharing-title" tabindex="-1">设备共享</h1><p id="kvm-local-status" class="hint" role="status"></p></div></header>
+    <section id="kvm-prompt" class="panel" hidden>
+      <h2>配对请求</h2><p id="kvm-prompt-data"></p>
+      <div class="controls"><button id="kvm-allow" type="button" class="primary">允许</button><button id="kvm-deny" type="button">拒绝</button></div>
+    </section>
+    <section class="settings-group" aria-label="本机与共享">
+      <div class="settings-card">
+        <div class="setting-row">
+          <div class="setting-copy">
+            <div class="field-title" id="kvm-local-name"></div>
+            <p id="kvm-active" class="hint"></p>
+          </div>
+          <div class="controls">
+            <button id="kvm-return" type="button" hidden>拉回本机</button>
+            <label class="toggle"><input id="kvm-enabled" type="checkbox" role="switch" aria-label="设备共享"><span class="switch-track"></span></label>
+          </div>
+        </div>
+        <div class="setting-row role-row">
+          <span id="role-label">设备角色</span>
+          <div id="kvm-role" role="group" aria-labelledby="role-label">
+            <button type="button" value="controller">主控端</button>
+            <button type="button" value="receiver">受控端</button>
+            <button type="button" value="both">双向</button>
+          </div>
+        </div>
+        <div id="kvm-receive-picker" class="setting-row" hidden>
+          <label for="kvm-preferred-display">接入屏</label><select id="kvm-preferred-display"></select>
+        </div>
+        <div class="setting-row">
+          <span>紧急拉回本机</span>
+          <div class="controls"><kbd id="kvm-emergency"></kbd><button type="button" class="record-key" id="record-emergency">录制</button></div>
+        </div>
+        <p id="kvm-emergency-warning" class="setting-approval" role="status" hidden>紧急热键注册失败，请更换组合键。</p>
+      </div>
+    </section>
     <section class="settings-group" aria-label="设备共享初始化引导">
       <div id="kvm-guide-card" class="settings-card kvm-guide"></div>
     </section>
-    <section class="settings-group">
-      <div class="settings-card setting-row">
-        <div class="setting-copy"><div id="kvm-local-name" class="field-title"></div><p id="kvm-active" class="hint"></p></div>
-        <div class="controls"><button id="kvm-return" type="button" hidden>拉回本机</button>
-          <label class="toggle"><input id="kvm-enabled" type="checkbox" role="switch" aria-label="设备共享"><span class="switch-track"></span></label>
+    <section id="kvm-layout" class="settings-group" hidden>
+      <h2>屏幕排布</h2>
+      <div class="settings-card layout-panel">
+        <div id="layout-viewport" class="layout-viewport" aria-label="屏幕排布"><div id="layout-stage" class="layout-stage"></div></div>
+        <div class="layout-controls">
+          <span class="hint">拖动屏幕贴边，按方向键微调。</span>
+          <button id="layout-reset" type="button" disabled>重置</button>
+          <button id="layout-save" class="primary" type="button" disabled>保存排布</button>
         </div>
+        <span id="layout-status" class="hint" role="status"></span>
       </div>
     </section>
-    <section class="settings-group"><div class="settings-card setting-row">
-      <label for="kvm-role">设备角色</label>
-      <select id="kvm-role"><option value="controller">主控端</option><option value="receiver">受控端</option><option value="both">双向</option></select>
-    </div></section>
-    <section id="kvm-prompt" class="panel" hidden><h2>配对请求</h2><p id="kvm-prompt-data"></p><div class="controls">
-      <button id="kvm-allow" type="button" class="primary">允许</button><button id="kvm-deny" type="button">拒绝</button>
-    </div></section>
-    <section class="settings-group"><h2>附近设备</h2><div id="kvm-discovered" class="kvm-list"></div>
+    <section class="settings-group"><h2>已配对设备</h2>
+      <div id="paired-empty" class="settings-card kvm-empty hint">尚未配对任何设备</div>
+      <div id="kvm-trusted" class="kvm-list"></div>
+    </section>
+    <section class="settings-group"><h2>附近设备</h2>
+      <div id="kvm-discovered" class="kvm-list"></div>
       <form id="kvm-manual" class="settings-card setting-row">
         <label for="kvm-endpoint">手动配对</label>
         <input id="kvm-endpoint" placeholder="IP[:port]" maxlength="512" required>
         <button type="submit">配对</button>
       </form>
     </section>
-    <section class="settings-group"><h2>已信任设备</h2><div id="kvm-trusted" class="kvm-list"></div></section>
-    <section id="kvm-layout" class="settings-group" hidden>
-      <h2>屏幕排布</h2>
-      <div class="settings-card layout-panel">
-        <div id="layout-viewport" class="layout-viewport" aria-label="屏幕排布"><div id="layout-stage" class="layout-stage"></div></div>
-        <div class="layout-controls">
-          <select id="layout-device" aria-label="受控设备"></select>
-          <select id="layout-target" aria-label="吸附目标"></select>
-          <select id="layout-side" aria-label="切换边"><option value="left">左</option><option value="right">右</option><option value="top">上</option><option value="bottom">下</option></select>
-          <select id="layout-align" aria-label="对齐位置"><option value="0">靠前</option><option value="0.5" selected>居中</option><option value="1">靠后</option></select>
-          <button id="layout-dock" type="button">吸附</button>
+    <section id="kvm-boundary" class="settings-group">
+      <h2>屏幕边缘</h2>
+      <div class="settings-card">
+        <label class="setting-row"><span>移到屏幕边缘时切换设备</span>
+          <span class="toggle"><input id="kvm-edge-enabled" type="checkbox" role="switch"><span class="switch-track"></span></span>
+        </label>
+        <div class="setting-row" id="side-row"><label for="kvm-side">切换边</label>
+          <select id="kvm-side"><option value="left">左</option><option value="right">右</option><option value="top">上</option><option value="bottom">下</option></select>
         </div>
-        <div class="layout-controls"><button id="layout-save" type="button" disabled>保存排布</button><span id="layout-status" class="hint" role="status"></span></div>
+        <label class="setting-row"><span>稍作停留再切换，避免误触</span>
+          <span class="toggle"><input id="kvm-resistance" type="checkbox" role="switch"><span class="switch-track"></span></span>
+        </label>
       </div>
     </section>
-    <section class="settings-group"><h2>切换设置</h2>
-      <p id="kvm-receive-display" class="hint" hidden></p>
-      <div id="kvm-receive-picker" class="settings-card setting-row" hidden>
-        <label for="kvm-preferred-display">接入屏</label><select id="kvm-preferred-display"></select>
-      </div>
-      <form id="kvm-switch-settings" class="settings-card setting-row kvm-fields">
-        <label>切换边<select id="kvm-side"><option value="left">左</option><option value="right">右</option><option value="top">上</option><option value="bottom">下</option></select></label>
-        <label><span>边缘切换 <input id="kvm-edge-enabled" type="checkbox"></span></label>
-        <label><span>边缘阻力 <input id="kvm-resistance" type="checkbox"></span></label>
+    <details class="settings-card kvm-advanced">
+      <summary>诊断与高级</summary>
+      <form id="kvm-rename" class="setting-row">
+        <label for="local-name-input">本机名称</label><input id="local-name-input" maxlength="64" required>
+        <button type="submit">保存</button>
+      </form>
+      <form id="kvm-tuning" class="setting-row kvm-fields">
         <label>停顿（毫秒）<input id="kvm-dwell" type="number" min="0" max="1000" required></label>
         <label>外推距离（点）<input id="kvm-push" type="number" min="0" max="256" required></label>
-        <label>紧急热键<input id="kvm-emergency" maxlength="100" required></label>
-        <p class="hint">快捷键格式：control+option+69（69 代表 F12）</p>
-        <p id="kvm-emergency-warning" class="hint" role="status" hidden>紧急热键注册失败，请更换组合键。</p>
+        <label>避开四角（点）<input id="kvm-corner" type="number" min="0" max="256" required></label>
         <button type="submit">保存设置</button>
       </form>
-    </section>
-    <section class="settings-group"><h2>诊断</h2><div class="settings-card">
-      <div class="setting-row"><button id="kvm-doctor" type="button">刷新诊断</button></div>
+      <div class="setting-row"><span id="kvm-receive-display" class="hint"></span><button id="kvm-doctor" type="button">刷新诊断</button></div>
       <pre id="kvm-diagnostics" class="kvm-diagnostics"></pre>
-    </div></section>
+    </details>
   </section>
-
   <section class="page" id="settings-page" aria-labelledby="settings-title" hidden>
     <header class="page-header"><h1 id="settings-title" tabindex="-1">通用</h1></header>
 
@@ -978,6 +1045,7 @@
 
 <script src="bridge.js"></script>
 <script src="layout.js"></script>
+<script src="sharing.js"></script>
 <script>
   const $ = (selector) => document.querySelector(selector);
   let editorLanguage = "zh-Hans";
@@ -2058,19 +2126,28 @@
     versionButton.disabled = busy;
   }
 
-  let kvmRevision;
-  let kvmLists = "";
-  const keyString = (key) => key ? [...key.mods, key.hid].join("+") : "";
-  function readKVMKey(value) {
-    const pieces = value.toLowerCase().trim().split("+").map((part) => part.trim());
-    const raw = pieces.pop();
-    const hid = Number(raw);
-    if (!/^[0-9]+$/.test(raw) || !Number.isInteger(hid) || hid < 1 || hid > 255 ||
-        !pieces.length || pieces.some((p) => !["control", "option", "command", "shift"].includes(p))) {
-      throw new Error(t("快捷键格式无效"));
-    }
-    return { mods: pieces, hid };
+  const sharing = window.keyArcSharing;
+  const pairedRows = new Map();
+  let nearbyKey;
+  function saveSharing(patch) {
+    const cfg = appState?.kvm?.config;
+    if (cfg?.schemaVersion) return runKVM("kvm.saveSettings", { revision: cfg.revision, patch });
   }
+
+  function saveBinding(target, binding) {
+    const hotkeys = appState.kvm.config.hotkeys;
+    if (target === "return") return saveSharing({ hotkeys: { ...hotkeys, return: binding } });
+    const bindings = { ...hotkeys.switch };
+    if (binding) bindings[target] = binding;
+    else delete bindings[target];
+    return saveSharing({ hotkeys: { ...hotkeys, switch: bindings } });
+  }
+
+  const recorder = sharing.createRecorder({ t, current: () => appState.kvm, request, save: saveBinding, feedback: showFeedback });
+  $("#record-emergency").onclick = (event) => recorder.start(event.currentTarget, "return");
+  $("#sharing-page").addEventListener("input", ({ target }) => {
+    if (target.matches("input:not([type]), input[type=number]")) target.dataset.dirty = "true";
+  });
 
   async function runKVM(action, fields = {}) {
     try {
@@ -2113,20 +2190,106 @@
     return { card, copy };
   }
 
-  function kvmEdit(label, value, save) {
+  function createPairedRow(id) {
+    const card = document.createElement("article");
+    card.className = "settings-card";
+    const header = document.createElement("div");
+    header.className = "setting-row";
+    const copy = document.createElement("div");
+    copy.className = "setting-copy";
+    const name = document.createElement("div");
+    name.className = "field-title";
+    const status = kvmHint("");
+    status.classList.add("paired-state");
+    copy.append(name, status);
+    const actions = document.createElement("div");
+    actions.className = "controls paired-actions";
+    const binding = document.createElement("kbd");
+    const record = document.createElement("button");
+    record.className = "record-key";
+    record.onclick = () => recorder.start(record, id);
+    const grant = kvmButton("更新控制授权", "kvm.pair", { target: id });
+    const control = kvmButton("切换控制", "kvm.switch", { target: id });
+    const forget = kvmButton("忘记设备", "kvm.forget", { target: id });
+    forget.className = "forget";
+    actions.append(binding, record, grant, control, forget);
+    header.append(copy, actions);
+    const warning = document.createElement("p");
+    warning.className = "paired-warning";
+    const details = document.createElement("details");
+    details.className = "paired-details";
+    const summary = document.createElement("summary");
     const form = document.createElement("form");
-    form.className = "controls";
-    const input = document.createElement("input");
-    input.setAttribute("aria-label", t(label));
-    input.placeholder = t(label);
-    input.maxLength = 100;
-    input.value = value;
-    const button = document.createElement("button");
-    button.type = "submit";
-    button.textContent = t("保存");
-    form.append(input, button);
-    form.onsubmit = (event) => { event.preventDefault(); save(input.value.trim()); };
-    return form;
+    form.className = "setting-row";
+    const alias = document.createElement("input");
+    alias.maxLength = 64;
+    const save = document.createElement("button");
+    save.type = "submit";
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.onclick = () => saveBinding(id, null);
+    form.append(alias, save, clear);
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      alias.value = alias.value.trim();
+      saveSharing({ alias: { id, value: alias.value } });
+    };
+    const technical = document.createElement("p");
+    technical.className = "path";
+    details.append(summary, form, technical);
+    card.append(header, warning, details);
+    return { card, name, status, alias, save, record, binding, control, grant, forget, warning, summary, clear, technical };
+  }
+
+  function drawPaired(kvm, known, controls, statusNames) {
+    const container = $("#kvm-trusted");
+    for (const [id, row] of pairedRows) {
+      if (Object.hasOwn(known, id)) continue;
+      if (recorder.active() === row.record) recorder.end();
+      row.card.remove();
+      pairedRows.delete(id);
+    }
+    const cfg = kvm.config ?? {};
+    for (const [id, device] of Object.entries(known)) {
+      if (!pairedRows.has(id)) {
+        const row = createPairedRow(id);
+        pairedRows.set(id, row);
+        container.append(row.card);
+      }
+      const row = pairedRows.get(id);
+      const state = kvm.deviceStates?.[id];
+      const online = state?.session === "ready";
+      const alias = cfg.devices?.[id]?.alias ?? "";
+      row.name.textContent = alias || device.displayName;
+      row.status.dataset.online = String(online);
+      row.status.textContent = t(state?.active ? "当前设备" : online ? "在线" : statusNames[state?.session] ?? "离线");
+      row.summary.textContent = t("详情");
+      row.alias.placeholder = t("设备别名");
+      row.alias.setAttribute("aria-label", t("设备别名"));
+      sharing.syncField(row.alias, alias);
+      row.save.textContent = t("保存");
+      row.clear.textContent = t("清除快捷键");
+      const key = cfg.hotkeys?.switch?.[id];
+      const canSwitch = controls && device.outboundControl;
+      row.clear.hidden = !key || !canSwitch;
+      row.binding.textContent = canSwitch ? sharing.format(key, kvm.platform) : "";
+      row.record.hidden = row.control.hidden = !canSwitch;
+      if (recorder.active() !== row.record) row.record.textContent = t("录制");
+      row.record.setAttribute("aria-label", t("录制 {0}", row.name.textContent));
+      row.control.textContent = t("切换控制");
+      row.control.disabled = !state?.peerReady || !cfg.enabled || state.active;
+      row.forget.textContent = t("忘记设备");
+      const candidate = kvm.devices?.discovered?.find((entry) => entry.id === id);
+      row.grant.hidden = !candidate || !((controls && candidate.role !== "controller" && !device.outboundControl)
+        || (kvm.role !== "controller" && candidate.role !== "receiver" && !device.inboundControl));
+      row.grant.disabled = !cfg.enabled;
+      row.grant.textContent = t("更新控制授权");
+      row.warning.hidden = state?.session !== "blocked";
+      row.warning.textContent = t("连接被拒绝。请核对设备指纹，必要时忘记设备并重新配对。");
+      row.technical.textContent = [device.displayName, "UUID · " + id, "SHA-256 · " + device.leafSha256,
+        screenSummary(state?.peerScreen), state?.rttMs != null ? state.rttMs + " ms" : ""].filter(Boolean).join("\n");
+    }
+    $("#paired-empty").hidden = pairedRows.size > 0;
   }
 
   function screenSummary(screen) {
@@ -2211,7 +2374,7 @@
     const permission = windows ? true : Boolean(kvm.permissionGranted);
     const enabled = Boolean(cfg.enabled);
     const trusted = Object.keys(kvm.devices?.trusted ?? {}).length;
-    const hotkey = cfg.hotkeys?.return ? keyString(cfg.hotkeys.return) : "";
+    const hotkey = sharing.format(cfg.hotkeys?.return, kvm.platform);
     const screen = kvm.localScreen ?? {};
     const displays = Array.isArray(kvm.displays) ? kvm.displays : [];
     const receive = displays.find((display) => display.id === kvm.receiveDisplayId)
@@ -2219,7 +2382,7 @@
     const size = receive?.rect?.length === 4
       ? [receive.rect[2], receive.rect[3]]
       : [screen.logicalWidth ?? 0, screen.logicalHeight ?? 0];
-    const abnormal = kvm.diagnostics?.emergencyHotkey === false || kvm.diagnostics?.discovery === false;
+    const abnormal = (!recorder.active() && kvm.diagnostics?.emergencyHotkey === false) || kvm.diagnostics?.discovery === false;
     const ready = enabled && permission && trusted > 0 && !abnormal;
     const signature = JSON.stringify([windows, permission, enabled, trusted, hotkey, size, abnormal,
       kvm.role, kvmGuideExpanded, editorLanguage]);
@@ -2266,7 +2429,7 @@
       dot.className = "dot";
       const copy = document.createElement("span");
       copy.className = "hint";
-      copy.textContent = t("设备共享已开启 · 已信任 {0} 台设备", trusted);
+      copy.textContent = t("已配对 {0} 台设备", trusted);
       const expand = document.createElement("button");
       expand.type = "button";
       expand.textContent = t("查看引导");
@@ -2324,12 +2487,17 @@
         screenSleep: "屏幕已休眠", displayChanged: "正在重新识别显示器",
         networkChanged: "网络连接已变化", platformUnavailable: "当前平台或权限不可用" })[kvm.reason] ?? kvm.reason ?? ""),
     ].filter(Boolean).join(" · ");
-    $("#kvm-role").disabled = !cfg.schemaVersion || runningAction;
-    $("#kvm-role").value = cfg.role ?? kvm.role ?? "controller";
+    for (const button of $("#kvm-role").children) {
+      button.disabled = !cfg.schemaVersion || runningAction;
+      button.setAttribute("aria-pressed", String(button.value === (cfg.role ?? kvm.role)));
+    }
     $("#kvm-enabled").checked = Boolean(cfg.enabled);
     $("#kvm-enabled").disabled = !cfg.schemaVersion || runningAction;
-    $("#kvm-active").textContent = [kvm.activeDeviceId && t("当前设备：{0}", kvm.devices?.trusted?.[kvm.activeDeviceId]?.displayName ?? kvm.activeDeviceId),
-      cfg.hotkeys?.return && t("紧急热键：{0}", keyString(cfg.hotkeys.return))].filter(Boolean).join(" · ");
+    const active = kvm.activeDeviceId;
+    const activeName = cfg.devices?.[active]?.alias || kvm.devices?.trusted?.[active]?.displayName;
+    $("#kvm-active").textContent = active && activeName ? t("当前设备：{0}", activeName) : "";
+    $("#kvm-emergency").textContent = sharing.format(cfg.hotkeys?.return, kvm.platform);
+    $("#record-emergency").disabled = !cfg.schemaVersion;
     $("#kvm-return").hidden = !kvm.activeDeviceId && !kvm.handoffTarget;
     $("#kvm-prompt").hidden = !pending?.incoming;
     if (pending?.incoming) {
@@ -2343,77 +2511,32 @@
       $("#kvm-deny").onclick = () => runKVM("kvm.deny", { pairId: pending.id });
     }
     $("#kvm-diagnostics").textContent = JSON.stringify(kvm.diagnostics ?? {}, null, 2);
-    $("#kvm-emergency-warning").hidden = !cfg.enabled || kvm.diagnostics?.emergencyHotkey !== false;
-    $("#kvm-switch-settings").hidden = !cfg.schemaVersion;
-    for (const id of ["side", "edge-enabled", "resistance", "dwell", "push"]) {
-      const field = $("#kvm-" + id);
-      field.closest("label").hidden = !controls;
-      field.disabled = !controls;
-    }
-    $("#kvm-side").disabled = !controls || Boolean(cfg.topology?.links?.length);
-    $("#kvm-receive-display").hidden = !cfg.schemaVersion || kvm.role === "controller";
-    $("#kvm-receive-display").textContent = [t("受控屏幕：{0}。向入场边外推可返回主控。",
-      cfg.preferredReceiveDisplayId ?? t("主显示器")), screenSummary(kvm.localScreen)].filter(Boolean).join(" ");
-    if (refresh || kvmRevision !== cfg.revision) {
-      kvmRevision = cfg.revision;
-      const edge = cfg.edge ?? {};
-      $("#kvm-side").value = edge.side ?? "right";
-      $("#kvm-edge-enabled").checked = edge.enabled ?? true;
-      $("#kvm-resistance").checked = edge.resistance ?? true;
-      $("#kvm-dwell").value = edge.dwellMs ?? 120;
-      $("#kvm-push").value = edge.pushDp ?? 8;
-      $("#kvm-emergency").value = keyString(cfg.hotkeys?.return);
-    }
-    const states = kvm.deviceStates ?? {};
-    const displayedStates = Object.entries(states).map(([id, state]) =>
-      [id, state.session, state.peerReady, state.active, state.peerScreen]);
-    const lists = JSON.stringify([kvm.devices, cfg.revision, cfg.enabled, kvm.role, displayedStates, editorLanguage]);
-    if (lists === kvmLists) return;
-    kvmLists = lists;
-    const nearby = $("#kvm-discovered");
-    const trusted = $("#kvm-trusted");
-    nearby.replaceChildren();
-    trusted.replaceChildren();
+    $("#kvm-emergency-warning").hidden = !!recorder.active() || !cfg.enabled || kvm.diagnostics?.emergencyHotkey !== false;
+    $("#kvm-boundary").hidden = !controls || !cfg.schemaVersion;
+    $("#side-row").hidden = Boolean(cfg.topology?.links?.length);
+    $("#kvm-tuning").hidden = !controls || !cfg.schemaVersion;
+    $("#kvm-rename").hidden = !cfg.schemaVersion;
+    $("#kvm-receive-display").textContent = screenSummary(kvm.localScreen);
+    const edge = cfg.edge ?? {};
+    if (refresh || document.activeElement !== $("#kvm-side")) $("#kvm-side").value = edge.side ?? "right";
+    $("#kvm-edge-enabled").checked = edge.enabled ?? true;
+    $("#kvm-resistance").checked = edge.resistance ?? true;
+    sharing.syncField($("#local-name-input"), cfg.deviceName ?? "");
+    sharing.syncField($("#kvm-dwell"), String(edge.dwellMs ?? 120));
+    sharing.syncField($("#kvm-push"), String(edge.pushDp ?? 8));
+    sharing.syncField($("#kvm-corner"), String(edge.cornerDp ?? 24));
     const known = kvm.devices?.trusted ?? {};
+    drawPaired(kvm, known, controls, statusNames);
+    const next = JSON.stringify([kvm.devices?.discovered, Object.keys(known), cfg.enabled, editorLanguage]);
+    if (next === nearbyKey) return;
+    nearbyKey = next;
+    const nearby = $("#kvm-discovered");
+    nearby.replaceChildren();
     for (const device of kvm.devices?.discovered ?? []) {
       if (known[device.id]) continue;
       const row = kvmDeviceRow(device.name, [t(roles[device.role] ?? "主控端"), ...device.addresses].join(" · "));
       row.card.append(kvmButton("配对", "kvm.pair", { target: device.id }, !cfg.enabled));
       nearby.append(row.card);
-    }
-    for (const [id, device] of Object.entries(known)) {
-      const state = states[id];
-      const online = state?.session === "ready";
-      const availability = state?.active ? "当前设备" : (online ? "在线" : statusNames[state?.session] ?? "离线");
-      const row = kvmDeviceRow(device.displayName, [id, t(availability), screenSummary(state?.peerScreen)].filter(Boolean).join(" · "));
-      const fingerprint = document.createElement("details");
-      fingerprint.className = "kvm-fingerprint";
-      const summary = document.createElement("summary");
-      summary.textContent = t("指纹 {0}", device.leafSha256.slice(0, 12));
-      fingerprint.append(summary, document.createTextNode(device.leafSha256));
-      row.copy.append(fingerprint);
-      row.copy.append(kvmEdit("设备别名", cfg.devices?.[id]?.alias ?? "", (value) => {
-        runKVM("kvm.saveSettings", { revision: cfg.revision, patch: { alias: { id, value } } });
-      }));
-      if (controls) {
-        row.copy.append(kvmEdit("设备快捷键", keyString(cfg.hotkeys?.switch?.[id]), (value) => {
-          try {
-            const bindings = { ...cfg.hotkeys?.switch };
-            if (value) bindings[id] = readKVMKey(value);
-            else delete bindings[id];
-            runKVM("kvm.saveSettings", { revision: cfg.revision, patch: { hotkeys: { ...cfg.hotkeys, switch: bindings } } });
-          } catch (error) { showFeedback(error.message, true); }
-        }));
-        row.card.append(kvmButton("切换控制", "kvm.switch", { target: id }, !state?.peerReady || !cfg.enabled || !device.outboundControl));
-      }
-      const candidate = kvm.devices?.discovered?.find((entry) => entry.id === id);
-      const missingGrant = candidate && (
-        (controls && candidate.role !== "controller" && !device.outboundControl)
-        || (kvm.role !== "controller" && candidate.role !== "receiver" && !device.inboundControl)
-      );
-      if (missingGrant) row.card.append(kvmButton("更新控制授权", "kvm.pair", { target: id }, !cfg.enabled));
-      row.card.append(kvmButton("忘记设备", "kvm.forget", { target: id }));
-      trusted.append(row.card);
     }
     if (!nearby.childElementCount) {
       const empty = document.createElement("div");
@@ -2422,13 +2545,12 @@
         empty.append(kvmHint(t("设备共享尚未开启，开启后将自动搜索同一局域网内已开启共享的设备。")));
         empty.append(kvmButton("开启设备共享", "kvm.enable"));
       } else if (kvm.devices?.discovered?.length) {
-        empty.append(kvmHint(t("已发现的设备都在“已信任设备”中。")));
+        empty.append(kvmHint(t("附近的设备均已配对。")));
       } else {
         empty.append(kvmHint(t("正在搜索同一局域网内已开启“设备共享”的设备……若未出现，请确认对方也已开启共享且允许本地网络/专用网络防火墙，或直接用下方手动 IP 配对。")));
       }
       nearby.append(empty);
     }
-    if (!trusted.childElementCount) trusted.textContent = t("尚未信任任何设备");
   }
 
   function renderReceiverSettings(state) {
@@ -2452,9 +2574,18 @@
     $("#app-version").disabled = false;
   }
 
-  $("#kvm-role").onchange = (event) => {
-    const cfg = appState?.kvm?.config;
-    if (cfg?.schemaVersion) runKVM("kvm.saveSettings", { revision: cfg.revision, patch: { role: event.target.value } });
+  for (const button of $("#kvm-role").children) {
+    button.onclick = () => saveSharing({ role: button.value });
+  }
+  $("#kvm-rename").onsubmit = (event) => {
+    event.preventDefault();
+    const input = $("#local-name-input");
+    input.value = input.value.trim();
+    if (!input.value || input.value === "KeyArc" || new TextEncoder().encode(input.value).length > 64) {
+      showFeedback(t("请使用有效的本机名称，最多 64 字节。"), true);
+      return;
+    }
+    saveSharing({ deviceName: input.value });
   };
   $("#kvm-enabled").onchange = (event) => runKVM(event.target.checked ? "kvm.enable" : "kvm.disable");
   $("#kvm-return").onclick = () => runKVM("kvm.return");
@@ -2463,17 +2594,15 @@
     event.preventDefault();
     return runKVM("kvm.pair", { target: $("#kvm-endpoint").value.trim() });
   };
-  $("#kvm-switch-settings").onsubmit = (event) => {
+  function saveEdge(changes) {
+    saveSharing({ edge: { ...appState.kvm.config.edge, ...changes } });
+  }
+  $("#kvm-side").onchange = (event) => saveEdge({ side: event.target.value });
+  $("#kvm-edge-enabled").onchange = (event) => saveEdge({ enabled: event.target.checked });
+  $("#kvm-resistance").onchange = (event) => saveEdge({ resistance: event.target.checked });
+  $("#kvm-tuning").onsubmit = (event) => {
     event.preventDefault();
-    const cfg = appState?.kvm?.config;
-    if (!cfg) return;
-    try {
-      runKVM("kvm.saveSettings", { revision: cfg.revision, patch: {
-        edge: cfg.role === "receiver" ? undefined : { ...cfg.edge, side: $("#kvm-side").value, enabled: $("#kvm-edge-enabled").checked,
-          resistance: $("#kvm-resistance").checked, dwellMs: +$("#kvm-dwell").value, pushDp: +$("#kvm-push").value },
-        hotkeys: { ...cfg.hotkeys, return: readKVMKey($("#kvm-emergency").value) },
-      } });
-    } catch (error) { showFeedback(error.message, true); }
+    saveEdge({ dwellMs: +$("#kvm-dwell").value, pushDp: +$("#kvm-push").value, cornerDp: +$("#kvm-corner").value });
   };
 
   window.showAppState = (state) => {
@@ -2486,6 +2615,7 @@
     const pages = state.capabilities?.pages ?? ["rules", "mouse", "settings", "about", "sharing"];
     for (const button of document.querySelectorAll(".nav-button")) button.hidden = !pages.includes(button.dataset.page);
     if (pageChanged) {
+      recorder.end();
       for (const page of ["rules", "settings", "mouse", "about", "sharing"]) $(`#${page}-page`).hidden = state.page !== page;
       for (const button of document.querySelectorAll(".nav-button")) {
         if (button.dataset.page === state.page) button.setAttribute("aria-current", "page");
