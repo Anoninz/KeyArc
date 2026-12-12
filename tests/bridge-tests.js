@@ -109,6 +109,16 @@ assert.match(page, /id="sharing-badge" class="nav-badge" hidden/);
 assert.match(page, /function drawKVMGuide\(/);
 assert.match(page, /function kvmGuideStep\(/);
 assert.match(page, /drawKVMGuide\(kvm, cfg\);/);
+const winHost = readFileSync(resolve(root, "windows/src/platform.rs"), "utf8");
+const allowlist = readFileSync(resolve(root, "windows/src/ui.rs"), "utf8");
+for (const name of ["rules","mouse","sharing","settings","about"]) {
+  assert.ok(page.includes('id="' + name + '-page"'));
+  assert.ok(winHost.match(/"pages":\s*\[([^\]]+)\]/)[1].includes('"' + name + '"'));
+}
+for (const action of ["save", "moveRule", "saveGesture", "setMouseGestures", "setGestureOverlay", "setReverseMouseScroll", "setShortcutRecording", "addExcludedApp", "listRunningApps", "chooseFolder", "setMenuBarVisible", "importRules", "importGestures"]) {
+  assert.ok(page.includes('"' + action + '"') && allowlist.includes('"' + action + '"'), action);
+}
+console.log("PASS Windows five-page settings and action whitelist");
 const english = JSON.parse(readFileSync(resolve(root, "Resources/en.json"), "utf8"));
 const copy = [...new Set([...page.matchAll(/\bt\(\s*"([^"]*[一-鿿][^"]*)"/g)].map((match) => match[1]))];
 assert.ok(copy.length > 100, "The editor keeps its authored copy translated");

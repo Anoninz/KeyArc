@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
 mod editor;
 #[cfg(windows)]
 mod login;
@@ -10,6 +12,8 @@ mod login;
 mod pipe;
 #[cfg(windows)]
 mod platform;
+#[cfg(windows)]
+mod routing;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]

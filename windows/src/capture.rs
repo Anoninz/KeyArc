@@ -122,6 +122,8 @@ pub struct Capture {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     pub hotkeys: Hotkeys,
+    pub control: bool,
+    pub version: u64,
     targets: Vec<String>,
     emergency_window: HWND,
     hotkey_registered: bool,
@@ -137,7 +139,12 @@ fn modifier_mask(modifier: Modifier) -> u32 {
 }
 
 impl Capture {
-    pub fn start(window: HWND, hotkeys: Hotkeys) -> io::Result<Self> {
+    pub fn start(
+        window: HWND,
+        mut hotkeys: Hotkeys,
+        control: bool,
+        store: &keyarc_windows::local::Store,
+    ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             started: Instant::now(),
             serviced: AtomicU64::new(0),
@@ -148,17 +155,29 @@ impl Capture {
             queue: ArrayQueue::new(512),
             clip: Mutex::new(false),
         });
+        if !control {
+            hotkeys.switch.clear()
+        }
+        let local = store.bindings.clone();
         let emergency = shortcut(&hotkeys.emergency);
         let targets = hotkeys.switch.keys().cloned().collect();
         let bindings = hotkeys.switch.values().map(shortcut).collect();
-        let hotkey_registered = register_hotkey(window, EMERGENCY_ID, &hotkeys.emergency);
+        let hotkey_registered =
+            control && register_hotkey(window, EMERGENCY_ID, &hotkeys.emergency);
         let mut thread = None;
-        if hotkey_registered {
+        if hotkey_registered || local.active() {
             let worker = shared.clone();
             thread = match thread::Builder::new()
                 .name("KeyArc capture".into())
-                .spawn(move || run(worker, emergency, bindings))
-            {
+                .spawn(move || {
+                    run(
+                        worker,
+                        emergency,
+                        bindings,
+                        control && hotkey_registered,
+                        local,
+                    )
+                }) {
                 Ok(thread) => Some(thread),
                 Err(error) => {
                     unsafe {
@@ -172,6 +191,8 @@ impl Capture {
             shared,
             thread,
             hotkeys,
+            control,
+            version: store.version,
             targets,
             emergency_window: window,
             hotkey_registered,
@@ -190,7 +211,13 @@ impl Capture {
         self.shared
             .serviced
             .store(self.shared.tick(), Ordering::Release);
-        self.hotkey_registered && self.shared.ready.load(Ordering::Acquire)
+        self.hotkey_registered && self.hooks_ready()
+    }
+    pub fn owns_raw_mouse(&self) -> bool {
+        self.thread.is_some()
+    }
+    pub fn hooks_ready(&self) -> bool {
+        self.shared.ready.load(Ordering::Acquire)
     }
 
     pub fn pop(&self) -> Option<Record> {
@@ -267,6 +294,8 @@ impl Drop for Capture {
 }
 
 struct Hooks {
+    router: crate::routing::Router,
+    control: bool,
     shared: Arc<Shared>,
     generation: u64,
     keys: [bool; 256],
@@ -284,6 +313,7 @@ impl Hooks {
     fn update_mode(&mut self) -> u64 {
         let generation = self.shared.capture.generation();
         if generation != self.generation {
+            self.router.cancel();
             self.isolated_keys = self.keys;
             self.isolated_buttons = self.buttons;
             self.generation = generation;
@@ -322,7 +352,8 @@ impl Hooks {
                 self.shortcuts[index] = true;
                 return true;
             }
-            if RECEIVING.load(Ordering::Acquire) == 0
+            if self.control
+                && RECEIVING.load(Ordering::Acquire) == 0
                 && let Some(i) = self
                     .targets
                     .iter()
@@ -359,6 +390,11 @@ impl Hooks {
             ));
             return true;
         }
+        if (up || old || (usage, modifiers) != self.emergency)
+            && self.router.key(index, up, old, &self.keys)
+        {
+            return true;
+        }
         self.local_keys[index] = !up;
         false
     }
@@ -390,7 +426,10 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code == HC_ACTION as i32 {
         let data = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         if accepts_event(data.flags, LLKHF_INJECTED, data.dwExtraInfo) {
-            let blocked = HOOKS.with_borrow_mut(|state| {
+            let blocked = HOOKS.with(|cell| {
+                let Ok(mut state) = cell.try_borrow_mut() else {
+                    return false;
+                };
                 state.as_mut().is_some_and(|hooks| {
                     if let Some(key) = physical_key(data.scanCode, data.flags & LLKHF_EXTENDED != 0)
                     {
@@ -414,9 +453,29 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
         if accepts_event(data.flags, LLMHF_INJECTED, data.dwExtraInfo) {
             let high = (data.mouseData >> 16) as u16;
             let msg = wparam as u32;
-            let blocked = HOOKS.with_borrow_mut(|state| {
+            let blocked = HOOKS.with(|cell| {
+                let Ok(mut state) = cell.try_borrow_mut() else {
+                    return false;
+                };
                 state.as_mut().is_some_and(|hooks| {
                     let generation = hooks.update_mode();
+                    if generation == 0 {
+                        if msg == WM_MOUSEWHEEL
+                            && hooks.router.wheel(high as i16, data.time, data.dwExtraInfo)
+                        {
+                            return true;
+                        }
+                        if hooks.router.mouse(
+                            msg,
+                            data.pt,
+                            msg == WM_RBUTTONDOWN
+                                && [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                                    .iter()
+                                    .any(|k| unsafe { GetAsyncKeyState(i32::from(*k)) < 0 }),
+                        ) {
+                            return true;
+                        }
+                    }
                     let button = match msg {
                         WM_LBUTTONDOWN => Some((1, true)),
                         WM_LBUTTONUP => Some((1, false)),
@@ -498,7 +557,11 @@ impl ReceiverObserver {
         if self.registered != count {
             if self.registered != 0 {
                 RECEIVING.store(0, Ordering::Release);
-                if !Self::register(ptr::null_mut(), self.registered) {
+                // A newly installed worker has already taken over the mouse registration.
+                if !Self::register(
+                    ptr::null_mut(),
+                    if has_worker { 1 } else { self.registered },
+                ) {
                     return false;
                 }
                 self.registered = 0;
@@ -642,6 +705,18 @@ unsafe extern "system" fn input_window(
         && raw.header.dwType == RIM_TYPEMOUSE
     {
         let data = unsafe { raw.data.mouse };
+        if physical_raw(raw.header.hDevice as usize, data.ulExtraInformation)
+            && unsafe { data.Anonymous.Anonymous.usButtonFlags } as u32 & RI_MOUSE_WHEEL != 0
+        {
+            HOOKS.with_borrow_mut(|state| {
+                if let Some(h) = state {
+                    h.router.raw(
+                        unsafe { data.Anonymous.Anonymous.usButtonData } as i16,
+                        unsafe { GetMessageTime() } as u32,
+                    )
+                }
+            });
+        }
         if data.usFlags & MOUSE_MOVE_ABSOLUTE == 0
             && data.ulExtraInformation as usize != keyarc_windows::capture_model::EXTRA_INFO
             && (data.lLastX != 0 || data.lLastY != 0)
@@ -649,6 +724,9 @@ unsafe extern "system" fn input_window(
             HOOKS.with_borrow_mut(|state| {
                 if let Some(hooks) = state.as_mut() {
                     let generation = hooks.update_mode();
+                    if !hooks.control {
+                        return;
+                    }
                     let (dx, dy) = (data.lLastX, data.lLastY);
                     hooks.shared.push(if generation == 0 {
                         Record::Motion(dx, dy)
@@ -662,7 +740,13 @@ unsafe extern "system" fn input_window(
     unsafe { DefWindowProcW(window, msg, wparam, lparam) }
 }
 
-fn run(shared: Arc<Shared>, emergency: (u16, u32), targets: Vec<(u16, u32)>) {
+fn run(
+    shared: Arc<Shared>,
+    emergency: (u16, u32),
+    targets: Vec<(u16, u32)>,
+    control: bool,
+    local: keyarc_windows::local::Bindings,
+) {
     unsafe {
         let module = GetModuleHandleW(ptr::null());
         let name = windows_sys::w!("KeyArc.Capture");
@@ -690,6 +774,7 @@ fn run(shared: Arc<Shared>, emergency: (u16, u32), targets: Vec<(u16, u32)>) {
         if window.is_null() {
             return;
         }
+        let (want_key, want_mouse) = local.hooks(control);
         let mut keys = [false; 256];
         for (hid, down) in keys.iter_mut().enumerate() {
             if let Some(scan) = hid_to_windows(hid as u16) {
@@ -702,6 +787,8 @@ fn run(shared: Arc<Shared>, emergency: (u16, u32), targets: Vec<(u16, u32)>) {
             .map(|vk| GetAsyncKeyState(i32::from(vk)) < 0);
         HOOKS.with_borrow_mut(|slot| {
             *slot = Some(Hooks {
+                router: crate::routing::Router::new(local),
+                control,
                 shared: shared.clone(),
                 keys,
                 buttons,
@@ -726,9 +813,20 @@ fn run(shared: Arc<Shared>, emergency: (u16, u32), targets: Vec<(u16, u32)>) {
             1,
             size_of::<RAWINPUTDEVICE>() as u32,
         ) != 0;
-        let key_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0);
-        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0);
-        if registered && !key_hook.is_null() && !mouse_hook.is_null() {
+        let key_hook = if want_key {
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0)
+        } else {
+            ptr::null_mut()
+        };
+        let mouse_hook = if want_mouse {
+            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0)
+        } else {
+            ptr::null_mut()
+        };
+        if registered
+            && (!want_key || !key_hook.is_null())
+            && (!want_mouse || !mouse_hook.is_null())
+        {
             shared.ready.store(true, Ordering::Release);
             while !shared.stop.load(Ordering::Acquire) {
                 let mut msg = MSG::default();
@@ -738,6 +836,12 @@ fn run(shared: Arc<Shared>, emergency: (u16, u32), targets: Vec<(u16, u32)>) {
                     }
                     DispatchMessageW(&msg);
                 }
+                HOOKS.with_borrow_mut(|state| {
+                    if let Some(h) = state {
+                        h.update_mode();
+                        h.router.drain()
+                    }
+                });
                 if shared
                     .tick()
                     .saturating_sub(shared.serviced.load(Ordering::Acquire))
@@ -759,6 +863,12 @@ fn run(shared: Arc<Shared>, emergency: (u16, u32), targets: Vec<(u16, u32)>) {
         if !mouse_hook.is_null() {
             UnhookWindowsHookEx(mouse_hook);
         }
+        HOOKS.with_borrow_mut(|s| {
+            if let Some(mut h) = s.take() {
+                h.router.cancel();
+                h.router.drain()
+            }
+        });
         if registered {
             RegisterRawInputDevices(
                 &device(RIDEV_REMOVE, ptr::null_mut()),

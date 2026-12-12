@@ -21,6 +21,44 @@ pub const RETURN: u32 = 303;
 pub const COPY: u32 = 304;
 pub const EXIT: u32 = 305;
 
+fn image(size: i32) -> HICON {
+    unsafe {
+        LoadImageW(
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(ptr::null()),
+            ptr::without_provenance(1),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_SHARED,
+        )
+    }
+}
+pub fn set_icons(window: HWND) {
+    unsafe {
+        for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            SendMessageW(
+                window,
+                WM_SETICON,
+                kind as usize,
+                image(GetSystemMetrics(metric)) as isize,
+            );
+        }
+    }
+}
+pub fn status(window: HWND, label: &str) {
+    let mut data = icon(window);
+    for (out, c) in data
+        .szTip
+        .iter_mut()
+        .take(127)
+        .zip(label.encode_utf16().chain([0]))
+    {
+        *out = c
+    }
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+}
 fn icon(window: HWND) -> NOTIFYICONDATAW {
     let label = wide("KeyArc");
     let mut data = NOTIFYICONDATAW {
@@ -29,7 +67,7 @@ fn icon(window: HWND) -> NOTIFYICONDATAW {
         uID: 1,
         uFlags: NIF_MESSAGE | NIF_TIP | NIF_ICON,
         uCallbackMessage: MESSAGE,
-        hIcon: unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) },
+        hIcon: unsafe { image(GetSystemMetrics(SM_CXSMICON)) },
         ..Default::default()
     };
     data.szTip[..label.len()].copy_from_slice(&label);

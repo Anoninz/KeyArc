@@ -183,6 +183,14 @@ pub struct Pressure {
 }
 
 impl Pressure {
+    pub fn progress(&self, now: std::time::Instant, settings: &EdgeSettings) -> Option<f32> {
+        let (s, _, first, _, total) = self.sample?;
+        Some(
+            ((now.duration_since(first).as_secs_f32() * 1000. / settings.dwell_ms.max(1) as f32)
+                .min(total as f32 / s.monitor.pixels(settings.push_dp).max(1) as f32))
+            .min(1.),
+        )
+    }
     pub fn reset(&mut self) {
         self.sample = None;
     }

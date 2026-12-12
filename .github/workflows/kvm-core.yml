@@ -58,11 +58,12 @@ jobs:
           else
             python3 core/license_notices.py > target/Rust-THIRD-PARTY-NOTICES.txt
           fi
-      - name: Build and measure the Windows receiver
+      - name: Build and measure the Windows client
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          $env:KEYARC_RUST_NOTICES = (Resolve-Path target/Rust-THIRD-PARTY-NOTICES.txt).Path
           cargo build --locked --release -p keyarc_windows --target ${{ matrix.target }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = Get-Item "target/${{ matrix.target }}/release/KeyArc.exe" -ErrorAction Stop

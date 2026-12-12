@@ -32,6 +32,19 @@ impl Request {
             | "checkForUpdates" | "openUpdatePackage" | "openLatestRelease" | "openRepository" => {
                 &[]
             }
+            "enable" | "pause" | "reload" | "chooseFolder" | "listRunningApps" => &[],
+            "showConfiguration" | "resetConfiguration" => &["file", "path"],
+            "setMouseGestures"
+            | "setGestureOverlay"
+            | "setReverseMouseScroll"
+            | "setMenuBarVisible" => &["enabled"],
+            "save" => &["path", "revision", "index", "rule"],
+            "saveGesture" => &["path", "revision", "index", "gestureRule"],
+            "delete" | "deleteGesture" => &["path", "revision", "index"],
+            "moveRule" => &["path", "revision", "index", "direction"],
+            "setRuleEnabled" | "setGestureEnabled" => &["path", "revision", "index", "enabled"],
+            "addExcludedApp" | "removeExcludedApp" => &["path", "revision", "bundleId"],
+            "importRules" | "importGestures" => &["path", "revision"],
             "navigate" => &["page"],
             "setLanguage" => &["language"],
             "setLoginEnabled" | "setShortcutRecording" => &["enabled"],
@@ -106,6 +119,11 @@ pub fn asset(url: &str) -> Option<(&'static [u8], &'static str)> {
             include_bytes!("../../Resources/layout.js"),
             "text/javascript; charset=utf-8",
         )),
+        "https://keyarc.invalid/icon.png" => {
+            let ico = include_bytes!("../KeyArc.ico");
+            let offset = u32::from_le_bytes(ico[114..118].try_into().ok()?) as usize;
+            Some((ico.get(offset..)?, "image/png"))
+        }
         "https://keyarc.invalid/en.json" => Some((
             include_bytes!("../../Resources/en.json"),
             "application/json; charset=utf-8",

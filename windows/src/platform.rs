@@ -664,6 +664,7 @@ fn injector_thread(
     Ok(())
 }
 
+static TRAY_REFRESH: AtomicBool = AtomicBool::new(false);
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -672,6 +673,7 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     if message != 0 && message == TASKBAR_CREATED.load(Ordering::Acquire) {
         tray::add(window);
+        TRAY_REFRESH.store(true, Ordering::Release);
         return 0;
     }
     match message {
@@ -1230,6 +1232,8 @@ fn start_request(
 }
 
 struct SettingsUi {
+    local: keyarc_windows::local::Store,
+    folder: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     recording_until: Option<Instant>,
     editor: Option<Editor>,
     page: String,
@@ -1241,11 +1245,13 @@ struct SettingsUi {
 }
 
 impl SettingsUi {
-    fn new() -> Self {
+    fn new(directory: &Path) -> Self {
         Self {
+            local: keyarc_windows::local::Store::open(directory),
+            folder: None,
             editor: None,
             recording_until: None,
-            page: "sharing".into(),
+            page: "rules".into(),
             language: registry_text(HKEY_CURRENT_USER, r"Software\KeyArc", "Language")
                 .filter(|value| matches!(value.as_str(), "en" | "zh-Hans" | "system"))
                 .unwrap_or_else(|| "system".into()),
@@ -1287,11 +1293,11 @@ impl SettingsUi {
             "\n",
             include_str!(concat!(env!("OUT_DIR"), "/rust-notices.txt"))
         );
-        json!({
+        let mut state = json!({
             "page": self.page,
             "language": if self.language == "system" { system_language() } else { &self.language },
             "languageSelection": self.language,
-            "capabilities": {"pages": ["sharing", "settings", "about"]},
+            "capabilities": {"pages": ["rules","mouse","sharing", "settings", "about"]},
             "settings": {"launchAtLogin": login::status().1},
             "updates": self.updates.status(),
             "about": {"version": env!("KEYARC_VERSION"), "build": build, "notices": if self.page == "about" { notices } else { "" }},
@@ -1310,7 +1316,10 @@ impl SettingsUi {
                 "topology": {"ready": status["topologyReady"], "generation": core.screen_generation},
                 "diagnostics": diagnostic_checks(engine),
             }
-        })
+        });
+        self.local.snapshot(&mut state);
+        state["choosingFolder"] = json!(self.folder.is_some());
+        state
     }
 
     fn state(&mut self, engine: &Engine) -> Value {
@@ -1354,6 +1363,37 @@ impl SettingsUi {
         };
         match request.action.as_str() {
             "state" | "kvm.state" | "kvm.doctor" => {}
+            "chooseFolder" => {
+                if self.folder.is_none() {
+                    let (send, receive) = sync_channel(1);
+                    thread::spawn(move || {
+                        let _ = send.send(crate::desktop::choose());
+                    });
+                    self.folder = Some(receive);
+                }
+            }
+            "showConfiguration" => tray::open(window, self.local.settings.folder.as_os_str()),
+            "enable"
+            | "pause"
+            | "reload"
+            | "resetConfiguration"
+            | "setMouseGestures"
+            | "setGestureOverlay"
+            | "setReverseMouseScroll"
+            | "setMenuBarVisible"
+            | "save"
+            | "saveGesture"
+            | "delete"
+            | "deleteGesture"
+            | "moveRule"
+            | "setRuleEnabled"
+            | "setGestureEnabled"
+            | "addExcludedApp"
+            | "removeExcludedApp"
+            | "importRules"
+            | "importGestures" => self
+                .local
+                .edit(&request.action, &Value::Object(request.args.clone()))?,
             "setShortcutRecording" => {
                 let enabled = request.args["enabled"].as_bool().ok_or("请求参数无效")?;
                 if enabled
@@ -1366,7 +1406,7 @@ impl SettingsUi {
             }
             "navigate" => {
                 self.page = match target("page")? {
-                    value @ ("sharing" | "settings" | "about") => value,
+                    value @ ("rules" | "mouse" | "sharing" | "settings" | "about") => value,
                     _ => return Err("当前版本不支持此操作"),
                 }
                 .into();
@@ -1488,6 +1528,10 @@ impl SettingsUi {
             let Some(request) = self.editor.as_ref().and_then(Editor::pop) else {
                 break;
             };
+            if request.action == "listRunningApps" {
+                self.post(&request.reply(Ok(crate::desktop::apps())));
+                continue;
+            }
             if self.pending.len() >= 16 {
                 self.post(&request.reply(Err("设备忙碌，请稍后重试")));
                 continue;
@@ -1660,6 +1704,7 @@ impl Drop for ReceiverHotkey {
 
 #[derive(Default)]
 struct ControllerRuntime {
+    overlay: crate::desktop::Overlay,
     receiver_hotkey: ReceiverHotkey,
     worker: Option<Capture>,
     ticket: Option<Ticket>,
@@ -1677,11 +1722,18 @@ struct ControllerRuntime {
 }
 
 impl ControllerRuntime {
-    fn pump(&mut self, engine: &mut Engine, window: HWND, now: Instant, running: bool) -> bool {
+    fn pump(
+        &mut self,
+        engine: &mut Engine,
+        window: HWND,
+        now: Instant,
+        running: bool,
+        local: &keyarc_windows::local::Store,
+    ) -> bool {
         use keyarc_core::session::InputMode;
 
         let config = engine.configuration();
-        let desktop = (config.role.controls() || self.clip_debt)
+        let desktop = (local.bindings.active() || config.role.controls() || self.clip_debt)
             && INTERACTIVE.load(Ordering::Acquire)
             && default_input_desktop();
         if self.clip_debt && desktop {
@@ -1691,14 +1743,18 @@ impl ControllerRuntime {
                 .map_or_else(Capture::release_system_clip, Capture::restore);
         }
         let available = running && config.enabled && config.role.controls() && desktop;
-        let restart = self
-            .worker
-            .as_ref()
-            .is_some_and(|worker| worker.hotkeys != config.hotkeys);
-        if (!available || restart) && self.worker.is_some() {
-            self.restore(None);
+        let needed = available || running && desktop && local.bindings.active();
+        let restart = self.worker.as_ref().is_some_and(|worker| {
+            worker.control != available
+                || available && worker.hotkeys != config.hotkeys
+                || worker.version != local.version && self.ticket.is_none()
+        });
+        if (!needed || restart) && self.worker.is_some() {
+            if self.ticket.is_some() {
+                self.restore(None);
+                engine.emergency_return(now);
+            }
             self.worker = None;
-            engine.emergency_return(now);
         }
         let config = engine.configuration();
         self.receiver_hotkey.sync(
@@ -1706,8 +1762,8 @@ impl ControllerRuntime {
             running && config.enabled && !config.role.controls(),
             &config.hotkeys.emergency,
         );
-        if available && self.worker.is_none() {
-            self.worker = Capture::start(window, config.hotkeys.clone()).ok();
+        if needed && self.worker.is_none() {
+            self.worker = Capture::start(window, config.hotkeys.clone(), available, local).ok();
         }
         EMERGENCY_REGISTERED.store(
             self.receiver_hotkey.registered
@@ -1759,9 +1815,16 @@ impl ControllerRuntime {
             }
         }
         let ready = self.worker.as_ref().is_some_and(Capture::ready)
+            && available
             && !self.monitors.is_empty()
             && !self.clip_debt
             && self.topology_after.is_none_or(|at| now >= at);
+        if ready && engine.input_mode() == InputMode::Local && engine.configuration().edge.enabled {
+            self.overlay.expire()
+        } else {
+            self.overlay.hide();
+            self.pressure.reset()
+        }
         CAPTURE_READY.store(ready, Ordering::Release);
         let emergency = EMERGENCY_RETURN.swap(false, Ordering::AcqRel)
             || self.worker.as_ref().is_some_and(Capture::lost);
@@ -1857,6 +1920,7 @@ impl ControllerRuntime {
             || unsafe { GetCursorPos(&mut point) } == 0
         {
             self.pressure.reset();
+            self.overlay.hide();
             return;
         }
         let point = (point.x, point.y);
@@ -1893,6 +1957,7 @@ impl ControllerRuntime {
         };
         let Some((peer, seam, destination_edge, position)) = hit else {
             self.pressure.reset();
+            self.overlay.hide();
             return;
         };
         let side = capture_model::number(seam.side);
@@ -1906,8 +1971,26 @@ impl ControllerRuntime {
             .pressure
             .push(seam, peer.as_u128(), delta, now, settings)
         {
+            if let Some(progress) = self.pressure.progress(now, settings)
+                && let Some(device) = engine.peers().get(&peer)
+            {
+                self.overlay.paint(
+                    &[point],
+                    config
+                        .devices
+                        .get(&peer)
+                        .map(|d| d.alias.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&device.display_name),
+                    Some((side, progress)),
+                    seam.monitor.dpi,
+                )
+            } else {
+                self.overlay.hide()
+            }
             return;
         }
+        self.overlay.hide();
         self.seam = Some(seam);
         self.pressure.reset();
         self.cooldown = Some(now + Duration::from_millis(250));
@@ -1982,6 +2065,7 @@ impl ControllerRuntime {
     }
 
     fn restore_to(&mut self, position: Option<u16>, destination: Option<(i32, i32)>) -> bool {
+        self.overlay.hide();
         let released = match &self.worker {
             Some(worker) => worker.restore(),
             None => !self.clip_debt || Capture::release_system_clip(),
@@ -2020,7 +2104,18 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
     }
     let principal = Principal::current()?;
     let logon = logon_key()?;
-    let _instance = single_instance(&logon)?;
+    let _instance = match single_instance(&logon) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            unsafe {
+                let window = FindWindowW(windows_sys::w!("KeyArc.Receiver"), ptr::null());
+                if !window.is_null() {
+                    PostMessageW(window, tray::MESSAGE, 0, WM_LBUTTONDBLCLK as isize);
+                }
+            }
+            return Ok(());
+        }
+        other => other?,
+    };
     let control = Server::start(principal)?;
     let config_path = directory.join("kvm.json");
     let trust = TrustStore::new(directory.join("trust.json"));
@@ -2057,7 +2152,11 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
         .name("KeyArc SendInput".into())
         .spawn(move || injector_thread(logon, injector_settings, work, results))?;
     let mut dialog = None;
-    let mut ui = SettingsUi::new();
+    let mut ui = SettingsUi::new(&directory);
+    tray::set_icons(window.handle);
+    let mut last_reload = Instant::now();
+    let mut last_tray = None;
+    let mut retry_at = Instant::now();
     let mut view_at = Instant::now();
     let mut updated = updated;
     let mut serial = 0u64;
@@ -2130,7 +2229,58 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
         if engine.receiving_generation() == 0 {
             let _ = observer.sync(window.handle, 0, false);
         }
-        let capture_ready = capture.pump(&mut engine, window.handle, now, running);
+        if let Some(rx) = &ui.folder
+            && let Ok(folder) = rx.try_recv()
+        {
+            ui.folder = None;
+            if let Some(folder) = folder {
+                let mut prefs = ui.local.settings.clone();
+                prefs.folder = folder;
+                if ui.local.configure(prefs).is_err() {
+                    show_error("Cannot save folder")
+                }
+            }
+        }
+        if last_reload.elapsed().as_secs() >= 2
+            && engine.input_mode() == keyarc_core::session::InputMode::Local
+        {
+            last_reload = now;
+            ui.local.reload();
+        }
+        let tray_state = (
+            ui.local.settings.tray,
+            ui.local.version,
+            engine.configuration().enabled,
+        );
+        if last_tray != Some(tray_state) || TRAY_REFRESH.swap(false, Ordering::AcqRel) {
+            if tray_state.0 {
+                if last_tray.is_some_and(|s: (bool, u64, bool)| !s.0) {
+                    tray::add(window.handle)
+                }
+                let b = &ui.local.bindings;
+                let flag = |v| if v { "On" } else { "Off" };
+                tray::status(
+                    window.handle,
+                    &format!(
+                        "KeyArc · Keyboard {} · Wheel {} · Gestures {} · KVM {}",
+                        flag(!b.rules.is_empty()),
+                        flag(b.reverse),
+                        flag(!b.gestures.is_empty()),
+                        flag(tray_state.2)
+                    ),
+                );
+            } else {
+                tray::remove(window.handle)
+            }
+            last_tray = Some(tray_state);
+        }
+        if now >= retry_at && INTERACTIVE.load(Ordering::Acquire) {
+            retry_at = now + Duration::from_millis(200);
+            if default_input_desktop() {
+                crate::routing::retry_releases()
+            }
+        }
+        let capture_ready = capture.pump(&mut engine, window.handle, now, running, &ui.local);
         let escape_ready = EMERGENCY_REGISTERED.load(Ordering::Acquire);
         let current = INTERACTIVE.load(Ordering::Acquire);
         if shutdown.is_none() && current != interactive {
@@ -2248,15 +2398,15 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
         }
         engine.tick(now);
         let receiving = engine.receiving_generation();
-        let has_worker = capture.worker.is_some();
+        let has_worker = capture.worker.as_ref().is_some_and(Capture::owns_raw_mouse);
         if receiving != 0
-            && ((has_worker && !capture.worker.as_ref().is_some_and(Capture::ready))
+            && ((has_worker && !capture.worker.as_ref().is_some_and(Capture::hooks_ready))
                 || !observer.sync(window.handle, receiving, has_worker))
         {
             engine.local_yield(receiving, now);
         }
         if engine.receiving_generation() == 0 {
-            let _ = observer.sync(window.handle, 0, false);
+            let _ = observer.sync(window.handle, 0, has_worker);
         }
         let capture_active = capture.activate(&mut engine, now);
         while let Some(event) = engine.pop_event() {

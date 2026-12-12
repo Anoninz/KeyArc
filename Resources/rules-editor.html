@@ -534,6 +534,22 @@
   }
   #layout-status[data-invalid="true"] { color: #bc4e35; }
   @media (prefers-reduced-motion: reduce) { .layout-screen { transition: none; } }
+  .rule-operations { flex-wrap: wrap; }
+  .page { grid-template-columns: minmax(0, 1fr); }
+  .rule-table table { table-layout: fixed; }
+  .rule-table td:last-child { width: auto; white-space: normal; }
+  .rule-table td.empty { grid-column: 1 / -1; }
+  .rule-table tfoot button { width: auto; max-width: 100%; }
+  .rule-table :is(kbd, .media-pill, th) { white-space: normal; overflow-wrap: anywhere; }
+  @media (max-width: 810px) {
+    .rule-table thead { position: absolute; clip-path: inset(100%); }
+    .rule-table :is(tbody, tfoot, table) { display: block; }
+    .rule-table tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: center; }
+    .rule-table tfoot td { grid-column: 1 / -1; }
+    .rule-table td { border: none; padding: 6px 10px; }
+    .rule-table tbody tr { border-bottom: 1px solid var(--separator); padding-block: 4px; }
+  }
+  #import-rules { margin-inline-start: 10px; }
 </style>
 </head>
 <body>
@@ -601,7 +617,7 @@
       <table aria-label="改键规则">
         <thead><tr><th scope="col">按下的键</th><th scope="col">触发按键</th><th scope="col">动作说明</th><th scope="col">操作</th></tr></thead>
         <tbody id="rules"></tbody>
-        <tfoot><tr><td colspan="4"><button id="add" class="edit" type="button">+ 新增规则</button></td></tr></tfoot>
+        <tfoot><tr><td colspan="4"><button id="add" class="edit" type="button">+ 新增规则</button><button id="import-rules" type="button" class="edit" hidden>导入示例规则</button></td></tr></tfoot>
       </table>
     </div>
     <footer class="rules-note">
@@ -1113,7 +1129,7 @@
   ));
   Object.assign(modifierLabels, { fn: "Fn", capslock: "Caps Lock" });
   const modifierAliases = { control: "ctrl", command: "cmd", option: "alt" };
-  const keyLabel = (name) => t(choiceLabels[name] ?? (/^(?:[a-z]|f\d+)$/i.test(name) ? name.toUpperCase() : name));
+  const keyLabel = (name) => onWindows() && ({ delete:"Backspace", forwarddelete:"Delete", return:"Enter", help:"Insert", padplus:"Num +", padclear:"Num Lock" })[name] || t(choiceLabels[name] ?? (/^(?:[a-z]|f\d+)$/i.test(name) ? name.toUpperCase() : name));
   const keyOrder = {
     "方向与编辑": ["up", "down", "left", "right", "home", "end", "pageup", "pagedown",
       "delete", "forwarddelete", "return", "tab", "space", "escape", "help"],
@@ -1127,6 +1143,7 @@
   const naturalKeyOrder = new Intl.Collator(undefined, { numeric: true });
   let model;
   let appState;
+  const onWindows = () => appState?.kvm?.platform === "windows";
   let index;
   let allowExtraTouched = false;
   let editingRevision;
@@ -1158,7 +1175,7 @@
     group.className = "modifier-chip";
     const toggle = document.createElement("button");
     toggle.type = "button";
-    toggle.textContent = symbol + " " + name;
+    toggle.textContent = onWindows() ? ({ Cmd: "Win", Option: "Alt" }[name] ?? name) : symbol + " " + name;
     toggle.setAttribute("aria-label", t("{0}的 {1}", label, name));
     const side = document.createElement("select");
     side.setAttribute("aria-label", t("{0}的 {1} 侧别", label, name));
@@ -1208,7 +1225,7 @@
       ?? (/^Numpad\d$/.test(code) ? "pad" + code.at(-1) : undefined)
       ?? (/^F\d+$/.test(code) ? code.toLowerCase() : undefined);
     if (fixed) return supported.has(fixed) ? fixed : undefined;
-    if (code === "NumpadAdd") return undefined;
+    if (code === "NumpadAdd") return supported.has("padplus") ? "padplus" : undefined;
 
     const position = ansiPunctuation[code] ?? /^(?:Key|Digit)([A-Z0-9])$/.exec(code)?.[1].toLowerCase();
     const layoutName = position && model.keysByANSIPosition?.[position];
@@ -1230,6 +1247,7 @@
     hint.className = "hint";
     hint.setAttribute("role", "status");
     const held = new Set();
+    let deadline;
 
     function setActive(active) {
       record.textContent = active ? t("取消录制") : t("按下录制");
@@ -1240,6 +1258,7 @@
     function end() {
       if (stopShortcutRecording !== end) return;
       stopShortcutRecording = undefined;
+      clearTimeout(deadline);
       document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("blur", end);
@@ -1281,7 +1300,7 @@
         return sides.length ? sides : [values[0]];
       });
       if (event.getModifierState("Fn")) modifiers.push("fn");
-      if (event.getModifierState("CapsLock")) modifiers.push("capslock");
+      if (!onWindows() && event.getModifierState("CapsLock")) modifiers.push("capslock");
       end();
       onRecord(key, modifiers);
       hint.textContent = shortcutLabel([...modifiers, key].join("+")).join(" + ");
@@ -1300,6 +1319,7 @@
       stopShortcutRecording?.();
       record.focus();
       stopShortcutRecording = end;
+      if (onWindows()) deadline = setTimeout(end, 30000);
       setActive(true);
       hint.textContent = t("请按下组合键，按 Esc 取消");
       document.addEventListener("keydown", onKeyDown, true);
@@ -1446,6 +1466,15 @@
       controls.append(control);
       return control;
     };
+    if (onWindows() && !isGesture) {
+      for (const direction of [-1, 1]) {
+        if (!model.rules[index + direction]) continue;
+        const move = button(direction < 0 ? "↑" : "↓", () => runAction("moveRule", {
+          path: model.path, revision: model.revision, index, direction,
+        }));
+        move.title = direction < 0 ? t("上移规则") : t("下移规则");
+      }
+    }
     const editButton = button(t("编辑"), () => edit(index));
     button(t(enabled ? "停用" : "启用"), () => {
       const document = isGesture ? gestureModel : model;
@@ -1551,7 +1580,7 @@
     $("#rule-enabled").checked = rule.enabled ?? true;
     $("#delete-rule").hidden = position === null;
     $("#delete-description").textContent = position === null ? ""
-      : t("「{0}」将被删除。共用这份规则文件的 Mac 也会同步删除。", shortcutLabel(rule.from).join(" + "));
+      : t("「{0}」将被删除。共用这份规则文件的设备也会同步删除。", shortcutLabel(rule.from).join(" + "));
     showDeleteConfirmation(false);
     sourcePicker = keyPicker($("#from"), rule.from, t("原按键"), () => {
       if (index === null && !allowExtraTouched) {
@@ -1797,6 +1826,9 @@
   }
 
   function scrollDirectionHint(settings) {
+    if (onWindows()) return settings.mouseScrollState === "active"
+      ? t("鼠标纵向滚轮已反转。精确式触摸板保持系统方向。")
+      : t("仅反转鼠标纵向滚轮，精确式触摸板保持系统方向。");
     const natural = settings.systemNaturalScroll;
     if (typeof natural !== "boolean") {
       return t("暂时无法读取系统「自然滚动」状态。反转仅影响鼠标滚轮，触控板保持系统方向。");
@@ -1822,15 +1854,15 @@
     const group = $(selector);
     const message = group.querySelector(".problem");
     const problem = document.problem && document.ready
-      ? t("{0} 正在使用上次成功读取的{1}。", document.problem, name)
-      : document.problem;
+      ? t("{0} 正在使用上次成功读取的{1}。", t(document.problem), name)
+      : t(document.problem ?? "");
     group.hidden = !problem;
     if (message.textContent !== problem) message.textContent = problem;
     group.querySelector(".controls").hidden = !document.path;
     const reveal = group.querySelector("[data-reveal]");
     reveal.disabled = busy;
-    reveal.textContent = t("在 Finder 中显示");
-    reveal.setAttribute("aria-label", t("在 Finder 中显示 {0}", group.dataset.file + ".json"));
+    reveal.textContent = onWindows() ? t("打开文件夹") : t("在 Finder 中显示");
+    reveal.setAttribute("aria-label", onWindows() ? reveal.textContent : t("在 Finder 中显示 {0}", group.dataset.file + ".json"));
     const reset = group.querySelector("[data-reset]");
     reset.hidden = !document.canReset;
     reset.disabled = busy;
@@ -1852,7 +1884,7 @@
       $("#configuration-reset-title").textContent = t("清空并重置 {0}？", name);
       const content = file === "rules" ? t("全部键盘规则") : t("全部手势和排除应用");
       $("#configuration-reset-description").textContent =
-        t("这会清空 {0} 中的{1}。共用这个文件夹的其他 Mac 也会同步此更改。", name, content);
+        t("这会清空 {0} 中的{1}。共用这个文件夹的其他设备也会同步此更改。", name, content);
       $("#confirm-configuration-reset").disabled = false;
       resetDialog.showModal();
     };
@@ -1883,7 +1915,7 @@
     $("#gesture-enabled").checked = rule.enabled ?? true;
     $("#gesture-delete").hidden = position === null;
     $("#gesture-delete-description").textContent = position === null ? ""
-      : t("「{0}」将被删除。共用这份规则文件的 Mac 也会同步删除。", gestureLabel(rule.gesture));
+      : t("「{0}」将被删除。共用这份规则文件的设备也会同步删除。", gestureLabel(rule.gesture));
     gesturePicker = outputPicker("gesture-", rule);
     showGestureDelete(false);
     reportGestureError("");
@@ -2048,7 +2080,7 @@
       window.showAppState(state);
       showFeedback(deleting ? t("已删除手势") : t("已保存手势"));
     } catch (error) {
-      reportGestureError(error?.message ?? String(error));
+      reportGestureError(t(error?.message ?? String(error)));
     } finally {
       writingGesture = false;
       button.textContent = deleting ? t("确认删除") : t("保存手势");
@@ -2660,6 +2692,19 @@
       renderReceiverSettings(state);
       return;
     }
+    if (onWindows()) {
+      for (const [key, text] of Object.entries({cmd:"Win", alt:"Alt", leftAlt:t("左 Alt"), rightAlt:t("右 Alt"), leftCmd:t("左 Win"), rightCmd:t("右 Win")})) modifierLabels[key] = text;
+      $(".rules-note").hidden = true;
+      $("#menu-bar-label").textContent = t("显示托盘图标");
+      $("#menu-bar-hint").textContent = t("隐藏后，重新打开 KeyArc.exe 即可返回设置。");
+      $("#login-hint").textContent = t("登录这台 Windows 电脑时在后台打开「键芒」。");
+      $("#gesture-hint").textContent = t("按住右键滑动触发动作。轻点打开菜单，按住 Ctrl、Alt、Shift 或 Win 可照常拖动。");
+      $("#excluded-app-input").placeholder = t("或输入程序名，如 game.exe");
+      $("#excluded-app-input").setAttribute("aria-label", t("排除应用的程序名或路径"));
+      $("#open-update-package").textContent = t("安装更新并重启");
+      if (!$("#about-icon").getAttribute("src")) $("#about-icon").src = "https://keyarc.invalid/icon.png";
+      $("#about-icon").hidden = false;
+    }
     model = state.rules;
     gestureModel = state.gestures;
     const waitingForCreation = Boolean(state.pendingFolder);
@@ -2683,7 +2728,7 @@
     renderGestureState(state, previousGestures, busy, languageChanged);
     $("#app-language").disabled = busy;
     $("#remapping-enabled").disabled = busy || !hasRules;
-    $("#remapping-hint").textContent = hasRules ? remapping.text : t("添加或启用键盘规则后即可开启改键。");
+    $("#remapping-hint").textContent = hasRules ? (onWindows() ? t(statusText[remapping.state]) : remapping.text) : t("添加或启用键盘规则后即可开启改键。");
     const keyboardAction = $("#keyboard-listener-action");
     keyboardAction.hidden = !["permission", "listener"].includes(remapping.state);
     keyboardAction.disabled = busy;
@@ -2700,12 +2745,12 @@
     $("#about-license").hidden = !about.notices;
     if (about.notices && $("#about-notices").textContent !== about.notices) $("#about-notices").textContent = about.notices;
     if ($("#update-status").textContent !== state.updates.status) {
-      $("#update-status").textContent = state.updates.status;
+      $("#update-status").textContent = t(state.updates.status ?? "");
     }
     $("#check-for-updates").disabled = busy || state.updates.checking;
     $("#open-update-package").hidden = !state.updates.ready;
     $("#open-update-package").disabled = busy || state.updates.checking;
-    const folderPath = model.path ? model.path.slice(0, model.path.lastIndexOf("/")) || "/" : "";
+    const folderPath = model.path ? model.path.slice(0, Math.max(model.path.lastIndexOf("/"), model.path.lastIndexOf("\\"))) || "/" : "";
     $("#settings-rule-path").textContent = folderPath;
     $("#settings-rule-path").title = folderPath;
     for (const selector of ["#reverse-mouse-scroll", "#mouse-gestures-enabled", "#show-gesture-overlay", "#show-in-menu-bar", "#launch-at-login", "#open-login-settings", "#settings-choose-folder", "#reload"]) {
@@ -2736,6 +2781,8 @@
         busy || !document.canReset || document.path !== resetSelection.path;
     }
     $("#keyboard-table").hidden = !model.ready;
+    $("#import-rules").hidden = !onWindows() || !model.ready;
+    $("#import-rules").disabled = busy || Boolean(model.problem);
     $("#add").hidden = !model.ready;
     $("#add").disabled = busy || Boolean(model.problem);
     if (!previous || languageChanged || previous.revision !== model.revision || previous.path !== model.path || previous.problem !== model.problem) renderRules();
@@ -2753,7 +2800,7 @@
       : permission.dragAuthorization
         ? t("点「授权」，把引导小窗里的「键芒」拖到辅助功能列表，再打开它的开关。")
         : t("在「{0}」允许「键芒」处理键盘和鼠标输入。", permission.pane);
-    $("#permission").hidden = false;
+    $("#permission").hidden = onWindows();
     $("#permission-action").hidden = permission.granted;
     $("#permission-action").disabled = busy;
     $("#permission-details").hidden = permission.granted;
@@ -2799,7 +2846,7 @@
       window.showAppState(state);
       showFeedback(deleting ? t("已删除规则") : t("已保存规则"));
     } catch (error) {
-      reportEditError(error?.message ?? String(error));
+      reportEditError(t(error?.message ?? String(error)));
     } finally {
       writingRule = false;
       button.textContent = deleting ? t("确认删除") : t("保存规则");
@@ -2835,6 +2882,7 @@
     };
   }
   $("#open-rule-settings").onclick = $("#open-gesture-settings").onclick = () => navigateTo("settings", "#rule-location");
+  $("#import-rules").onclick = () => runAction("importRules", { path: model.path, revision: model.revision });
   $("#app-language").onchange = (event) => runAction("setLanguage", { language: event.target.value });
   $("#remapping-enabled").onchange = (event) => runAction(event.target.checked ? "enable" : "pause");
   $("#reverse-mouse-scroll").onchange = (event) => runAction("setReverseMouseScroll", { enabled: event.target.checked });

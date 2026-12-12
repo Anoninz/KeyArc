@@ -88,6 +88,7 @@ mod implementation {
                     Some(instance),
                     None,
                 )?;
+                crate::tray::set_icons(window.0);
                 let (sender, requests) = sync_channel(32);
                 let browser = Browser::default();
                 let result = Rc::downgrade(&browser);

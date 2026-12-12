@@ -71,6 +71,24 @@ def validate_pe(data):
             raise ValueError("Expected a unique embedded application manifest")
         return matches[0] & 0x7fffffff
 
+    def payload(kind, ident):
+        languages = children(entry(entry(0, kind), ident))
+        if not languages:
+            raise ValueError("Missing icon resource")
+        rva, size = struct.unpack_from("<II", data, resource + languages[0][1])
+        return data[offset(rva):offset(rva) + size]
+
+    group = payload(14, 1)
+    if struct.unpack_from("<HHH", group) != (0, 1, 7):
+        raise ValueError("Expected seven KeyArc icons")
+    for i, size in enumerate((16, 24, 32, 48, 64, 128, 256)):
+        width, height, length, ident = struct.unpack_from("<BB6xIH", group, 6 + i * 14)
+        png = payload(3, ident)
+        if ((width or 256, height or 256) != (size, size) or len(png) != length
+                or not png.startswith(b"\x89PNG\r\n\x1a\n")
+                or struct.unpack_from(">II", png, 16) != (size, size)):
+            raise ValueError("Invalid KeyArc icon frame")
+
     candidates = children(entry(entry(0, 24), 1))
     if not candidates:
         raise ValueError("Missing embedded manifest language")
