@@ -74,15 +74,26 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: runner.os == 'Windows'
         with:
-          name: keyarc-windows-receiver
+          name: keyarc-windows-x64
           path: target/${{ matrix.target }}/release/KeyArc.exe
           if-no-files-found: error
       - name: Validate macOS rule tests and Swift ABI
         if: runner.os == 'macOS'
         run: bash tests/run-tests.sh
-      - name: Build the full macOS app (ad-hoc signing)
+      - name: Package the macOS app disk image (ad-hoc signing)
         if: runner.os == 'macOS'
-        run: bash build.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg="$(bash package-dmg.sh)"
+          hdiutil verify "$dmg"
+          printf 'Packaged %s (%s bytes)\n' "$dmg" "$(stat -f%z "$dmg")"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: runner.os == 'macOS'
+        with:
+          name: keyarc-macos-arm64
+          path: build/KeyArc-*-macOS27-arm64.dmg
+          if-no-files-found: error
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: keyarc-core-${{ matrix.target }}
