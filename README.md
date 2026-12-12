@@ -31,6 +31,8 @@ After that, KeyArc checks for newer releases daily and downloads the matching DM
 
 ## Device sharing
 
+On macOS, KeyArc stores the device certificate and private key in `~/Library/Application Support/KeyArc/KVM/identity.json` with owner-only permissions (`0600`). When upgrading from a version that used Keychain, KeyArc generates a new identity without reading the old one. Pair your devices again once. Later app replacements reuse the file.
+
 On your Mac, open **Settings → Device Sharing** and enable sharing. On the Windows PC, extract the portable release ZIP, run **KeyArc.exe**, and open Settings from the tray. Pair from the nearby list or enter the PC's IP and port, then compare the short fingerprints before allowing the request. The default port is 47823. The first release controls the Windows desktop and launchers. Use the PC's local controls after entering a game.
 
 Move to the configured screen edge, use a device shortcut, or switch from a script. The default emergency shortcut on Mac is **Control + Option + F12**. Windows Settings uses the system [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The native tray and pairing prompt work when the Runtime is missing. Sign-in startup is optional and runs with the current user's permissions.
@@ -52,7 +54,7 @@ KeyArc runs in one app process. It uses macOS input authorization for the enable
 
 ## Build and release
 
-Use a Mac with the macOS 27 SDK. For repeated local builds, create a trusted Code Signing identity in Keychain Access or reuse one you already have. Pass the same identity on each build so the signed app keeps a stable identity after the initial authorization.
+Use a Mac with the macOS 27 SDK. For repeated local builds, you can use the same trusted code signing identity to keep the app signature stable across builds.
 
 ```sh
 bash tests/run-tests.sh

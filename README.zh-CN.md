@@ -31,6 +31,8 @@
 
 ## 设备共享
 
+macOS 将设备证书和私钥保存在 `~/Library/Application Support/KeyArc/KVM/identity.json`，仅当前用户可读写（`0600`）。从使用钥匙串的版本升级时，键芒会跳过旧身份读取，生成新身份。请重新配对一次，之后替换应用会沿用该文件。
+
 在 Mac 的「设置 → 设备共享」启用共享。在 Windows 解压便携版 ZIP，运行 **KeyArc.exe**，从系统托盘打开设置。Mac 可从附近设备列表或输入游戏机 IP 和端口发起配对，对照双方短指纹后允许。默认端口为 47823。首版用于控制 Windows 桌面和启动器，进游戏后可切回 Windows 本地外设。
 
 可以从配置的屏幕边缘、设备快捷键或脚本切换。Mac 默认紧急拉回热键为 **Control + Option + F12**。Windows 设置使用系统 [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)，缺少运行时时仍可用托盘和原生配对提示。可按需启用普通用户权限的登录自启。
@@ -52,7 +54,7 @@
 
 ## 本机构建与发版
 
-使用带 macOS 27 SDK 的 Mac。在钥匙串访问中准备一个受信任的「代码签名」身份，或复用已有身份。连续构建使用同一签名身份，可在首次授权后维持稳定的应用签名身份。
+使用带 macOS 27 SDK 的 Mac。连续本地构建时，可复用同一受信任的代码签名身份，以保持应用签名稳定。
 
 ```sh
 bash tests/run-tests.sh

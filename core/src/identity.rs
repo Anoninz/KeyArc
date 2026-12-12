@@ -1,4 +1,3 @@
-//! A device identity is provided by the platform's Keychain/DPAPI adapter.
 //! Trust pins are public metadata, persisted separately from private keys.
 
 use crate::{config, wire};

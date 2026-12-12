@@ -14,6 +14,7 @@ enum KVMTests {
         try cursor()
         try hotkeys()
         try permissions()
+        try identity(URL(fileURLWithPath: CommandLine.arguments[1]))
         try ipcStartup(URL(fileURLWithPath: CommandLine.arguments[1]))
         try ipc(URL(fileURLWithPath: CommandLine.arguments[1]))
         try editorActions()
@@ -24,6 +25,61 @@ enum KVMTests {
 
     static func check(_ test: @autoclosure () -> Bool, _ message: String) throws {
         guard test() else { throw Failure(message: message) }
+    }
+
+    static func identity(_ root: URL) throws {
+        let parent = root.appendingPathComponent("TestKeyArc")
+        let folder = parent.appendingPathComponent("KVM")
+        let file = folder.appendingPathComponent("identity.json")
+        func load() throws {
+            let core = try KVMIdentity.createCore(in: folder, defaultDeviceName: "Test Mac")
+            try check(keyarc_core_destroy(core) == 0, "Identity core cleanup")
+        }
+        func reject(_ expected: KVMIdentity.Failure) throws {
+            do {
+                try load()
+                throw Failure(message: "Unsafe or corrupt identity accepted")
+            } catch let error as KVMIdentity.Failure {
+                try check(error == expected, "Unexpected identity failure")
+            }
+        }
+        try load()
+        for directory in [parent, folder] {
+            try check(KVMIPC.metadata(directory.path).map { $0.st_mode & 0o7777 } == 0o700, "Private identity directory")
+        }
+        try check(KVMIPC.metadata(file.path).map { $0.st_mode & 0o7777 } == 0o600, "Private identity file")
+        let first = try Data(contentsOf: file)
+        let fields = try JSONDecoder().decode([String: [UInt8]].self, from: first)
+        let certificate = String(decoding: fields["certificateDer"] ?? [], as: UTF8.self)
+        let prefix = "urn:keyarc:device:"
+        guard let range = certificate.range(of: prefix),
+              UUID(uuidString: String(certificate[range.upperBound...].prefix(36))) != nil
+        else { throw Failure(message: "Missing certificate device UUID") }
+        try load()
+        let second = try Data(contentsOf: file)
+        try check(first == second, "Certificate, device UUID and key must survive reopening")
+        try check(chmod(file.path, 0o644) == 0, "Set unsafe mode")
+        try reject(.identityUnsafe)
+        try check(chmod(file.path, 0o600) == 0, "Restore private mode")
+        let original = parent.appendingPathComponent("original")
+        let manager = FileManager.default
+        try manager.moveItem(at: file, to: original)
+        try manager.createSymbolicLink(at: file, withDestinationURL: original)
+        try reject(.identityUnsafe)
+        try manager.removeItem(at: file)
+        for bad in ["{", "{}", #"{"certificateDer":[1],"privateKeyPkcs8":[2]}"#] {
+            let bytes = Data(bad.utf8)
+            try bytes.write(to: file)
+            try check(chmod(file.path, 0o600) == 0, "Set private mode")
+            try reject(.identityCorrupt)
+            let after = try Data(contentsOf: file)
+            try check(after == bytes, "Never overwrite a damaged identity")
+        }
+        let moved = parent.appendingPathComponent("moved")
+        try manager.moveItem(at: folder, to: moved)
+        try manager.createSymbolicLink(at: folder, withDestinationURL: moved)
+        try reject(.identityUnsafe)
+        print("PASS private identity storage, stable certificate UUID, permissions, symlinks and corruption")
     }
 
     static func permissions() throws {

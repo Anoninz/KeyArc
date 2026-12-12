@@ -2317,7 +2317,10 @@
     $("#kvm-local-status").textContent = [
       t(roles[kvm.role] ?? "主控端"),
       t(!cfg.schemaVersion ? "设备共享不可用" : statusNames[kvm.phase] ?? "离线"),
-      t(({ secureInput: "安全输入已开启", inactiveSession: "会话已暂停", sleep: "会话已暂停",
+      t(({ identityCorrupt: "设备身份文件 identity.json 已损坏，请从备份恢复。",
+        identityUnsafe: "设备身份文件或目录的权限不安全。",
+        identityStorage: "无法读写设备身份文件 identity.json。",
+        secureInput: "安全输入已开启", inactiveSession: "会话已暂停", sleep: "会话已暂停",
         screenSleep: "屏幕已休眠", displayChanged: "正在重新识别显示器",
         networkChanged: "网络连接已变化", platformUnavailable: "当前平台或权限不可用" })[kvm.reason] ?? kvm.reason ?? ""),
     ].filter(Boolean).join(" · ");

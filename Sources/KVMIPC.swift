@@ -59,21 +59,27 @@ enum KVMIPC {
     }
 
     static func privateDirectory(_ path: String, create: Bool) -> Bool {
-        if create && mkdir(path, 0o700) != 0 && errno != EEXIST { return false }
-        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
+        guard let fd = openPrivateDirectory(path, create: create) else { return false }
+        close(fd)
+        return true
+    }
+
+    static func openPrivateDirectory(_ path: String, relativeTo parent: Int32 = AT_FDCWD, create: Bool) -> Int32? {
+        if create && mkdirat(parent, path, 0o700) != 0 && errno != EEXIST { return nil }
+        let fd = openat(parent, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
         var opened = stat()
-        guard fstat(fd, &opened) == 0, opened.st_uid == getuid(), opened.st_mode & S_IFMT == S_IFDIR else {
-            return false
+        var current = stat()
+        guard fstat(fd, &opened) == 0, opened.st_uid == getuid(), opened.st_mode & S_IFMT == S_IFDIR,
+              opened.st_mode & 0o7777 == 0o700 || (create && fchmod(fd, 0o700) == 0),
+              fstatat(parent, path, &current, AT_SYMLINK_NOFOLLOW) == 0,
+              current.st_dev == opened.st_dev, current.st_ino == opened.st_ino,
+              current.st_uid == getuid(), current.st_mode & S_IFMT == S_IFDIR,
+              current.st_mode & 0o7777 == 0o700 else {
+            close(fd)
+            return nil
         }
-        if opened.st_mode & 0o7777 != 0o700 {
-            guard create, fchmod(fd, 0o700) == 0 else { return false }
-        }
-        guard let current = metadata(path) else { return false }
-        return current.st_dev == opened.st_dev && current.st_ino == opened.st_ino
-            && current.st_uid == getuid() && current.st_mode & S_IFMT == S_IFDIR
-            && current.st_mode & 0o7777 == 0o700
+        return fd
     }
 
     static func privateSocket(_ path: String) -> Bool {

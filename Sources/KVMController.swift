@@ -4,7 +4,7 @@ import Carbon
 import Foundation
 import IOKit
 import Network
-import Security
+import Darwin
 import Synchronization
 
 final class KVMController {
@@ -92,6 +92,7 @@ final class KVMController {
     private var devices: [String: Any] = [:]
     private var settings = Settings()
     private var lastError: String?
+    private var identityError: String?
     private var localReturnAt: UInt64 = 0
     private var panel: (id: UUID, window: NSWindow)?
     private var nativeFallback: Bool?
@@ -198,6 +199,7 @@ final class KVMController {
 
     private func diagnostics() -> [String: Any] {
         ["ipcAvailable": true, "kvmAvailable": handle != nil,
+         "identityError": identityError as Any? ?? NSNull(),
          "eventTap": router.isRunning, "inputMonitoring": CGPreflightListenEventAccess(),
          "accessibility": hasCapturePermission, "secureInput": IsSecureEventInputEnabled(),
          "captureReady": captureReady, "receiveReady": receiveReady,
@@ -227,7 +229,7 @@ final class KVMController {
             "configRevision": config["revision"] ?? 0, "config": config, "localDevice": config["deviceName"] ?? "KeyArc",
             "inputMode": status()["mode"] ?? "local", "cursorOwner": cursor.owner.rawValue,
             "activeDeviceId": status()["activeDeviceId"] ?? NSNull(), "phase": snapshot["state"] ?? "offline",
-            "reason": lastError as Any? ?? NSNull(), "devices": devices, "onlineDeviceId": snapshot["peerId"] ?? NSNull(),
+            "reason": (identityError ?? lastError) as Any? ?? NSNull(), "devices": devices, "onlineDeviceId": snapshot["peerId"] ?? NSNull(),
             "pendingPair": editorPair as Any? ?? NSNull(), "diagnostics": diagnostics(),
             "displays": localDisplays(),
             "deviceStates": snapshot["devices"] ?? [:],
@@ -310,8 +312,10 @@ final class KVMController {
             rebuildTopology()
             do { try open(folder) }
             catch {
-                lastError = "coreStart"
-                NSLog("KeyArc: could not start device-sharing core (%@).", (error as NSError).domain)
+                identityError = (error as? KVMIdentity.Failure)?.rawValue
+                lastError = identityError ?? "coreStart"
+                publishKVM()
+                NSLog("KeyArc: could not start device-sharing core (%@).", lastError ?? "coreStart")
             }
         }
     }
@@ -335,17 +339,7 @@ final class KVMController {
     }
 
     private func open(_ folder: URL) throws {
-        var credentials = try KVMIdentity.loadOrCreate()
-        credentials["configPath"] = folder.appendingPathComponent("kvm.json").path
-        credentials["trustPath"] = folder.appendingPathComponent("trust.json").path
-        credentials["defaultDeviceName"] = Self.defaultDeviceName()
-        var json = try JSONSerialization.data(withJSONObject: credentials)
-        defer { json.resetBytes(in: json.startIndex..<json.endIndex) }
-        var core: OpaquePointer?
-        let status = json.withUnsafeBytes {
-            keyarc_core_create($0.bindMemory(to: UInt8.self).baseAddress, $0.count, &core)
-        }
-        guard status == 0, let core else { throw Error.core }
+        let core = try KVMIdentity.createCore(in: folder, defaultDeviceName: Self.defaultDeviceName())
         guard keyarc_core_start(core) == 0 else {
             _ = keyarc_core_destroy(core)
             throw Error.core
@@ -796,7 +790,7 @@ final class KVMController {
         value["displayGeneration"] = displayGeneration.load(ordering: .acquiring)
         value["available"] = (captureReady || receiveReady) && enabled
         value["permissions"] = ["capture": hasCapturePermission, "secureInput": IsSecureEventInputEnabled()]
-        value["lastError"] = lastError as Any? ?? NSNull()
+        value["lastError"] = (identityError ?? lastError) as Any? ?? NSNull()
         return value
     }
 
@@ -1171,46 +1165,91 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) { lost() }
 }
 
-private enum KVMIdentity {
-    private static var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "local.keyarc.KeyArc.kvm",
-         kSecAttrAccount as String: "device-identity-v1"]
+enum KVMIdentity {
+    enum Failure: String, Error {
+        case identityUnsafe, identityStorage, identityCorrupt
     }
 
-    static func loadOrCreate() throws -> [String: Any] {
-        var result: CFTypeRef?
-        let lookup = query.merging([kSecReturnData as String: true]) { left, _ in left }
-        let status = SecItemCopyMatching(lookup as CFDictionary, &result)
-        if status == errSecSuccess, var data = result as? Data {
-            defer { data.resetBytes(in: data.startIndex..<data.endIndex) }
-            return try decode(data)
-        }
-        guard status == errSecItemNotFound else { throw error(status) }
+    private static let filename = "identity.json"
+    private static let limit = 4096
 
-        var data = Data(count: 4096)
+    static func createCore(in folder: URL, defaultDeviceName: String) throws -> OpaquePointer {
+        guard let parent = KVMIPC.openPrivateDirectory(folder.deletingLastPathComponent().path, create: true)
+        else { throw Failure.identityUnsafe }
+        defer { close(parent) }
+        guard let directory = KVMIPC.openPrivateDirectory(folder.lastPathComponent, relativeTo: parent, create: true)
+        else { throw Failure.identityUnsafe }
+        defer { close(directory) }
+
+        var data = try loadOrCreate(directory)
+        defer { data.resetBytes(in: data.indices) }
+        guard var options = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(options.keys) == ["certificateDer", "privateKeyPkcs8"] else { throw Failure.identityCorrupt }
+        options["configPath"] = folder.appendingPathComponent("kvm.json").path
+        options["trustPath"] = folder.appendingPathComponent("trust.json").path
+        options["defaultDeviceName"] = defaultDeviceName
+        var json = try JSONSerialization.data(withJSONObject: options)
+        defer { json.resetBytes(in: json.indices) }
+        var core: OpaquePointer?
+        let status = json.withUnsafeBytes {
+            keyarc_core_create($0.bindMemory(to: UInt8.self).baseAddress, $0.count, &core)
+        }
+        guard status == 0, let core else { throw Failure.identityCorrupt }
+        return core
+    }
+
+    private static func loadOrCreate(_ directory: Int32, allowCreation: Bool = true) throws -> Data {
+        let file = openat(directory, filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        if file >= 0 {
+            defer { close(file) }
+            var info = stat()
+            guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_uid == getuid(), info.st_nlink == 1, info.st_mode & 0o7777 == 0o600
+            else { throw Failure.identityUnsafe }
+            guard info.st_size > 0, info.st_size <= limit else { throw Failure.identityCorrupt }
+            var data = Data(count: Int(info.st_size))
+            try data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+                var offset = 0
+                while offset < bytes.count {
+                    let count = read(file, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+                    if count < 0 && errno == EINTR { continue }
+                    guard count > 0 else { throw Failure.identityStorage }
+                    offset += count
+                }
+            }
+            return data
+        }
+        guard errno == ENOENT, allowCreation else { throw Failure.identityUnsafe }
+
+        var data = Data(count: limit)
         var length = 0
-        defer { data.resetBytes(in: data.startIndex..<data.endIndex) }
         let generated = data.withUnsafeMutableBytes {
             keyarc_core_generate_identity($0.bindMemory(to: UInt8.self).baseAddress, $0.count, &length)
         }
-        guard generated == 0 else { throw error(errSecInternalError) }
+        guard generated == 0, length > 0, length <= limit else { throw Failure.identityStorage }
         data.count = length
-        let attributes = query.merging([kSecValueData as String: data]) { left, _ in left }
-        let stored = SecItemAdd(attributes as CFDictionary, nil)
-        if stored == errSecDuplicateItem { return try loadOrCreate() }
-        guard stored == errSecSuccess else { throw error(stored) }
-        return try decode(data)
-    }
-
-    private static func decode(_ data: Data) throws -> [String: Any] {
-        guard let identity = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw error(errSecDecode)
+        let temporary = ".identity-\(UUID().uuidString).tmp"
+        let output = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard output >= 0 else { throw Failure.identityStorage }
+        defer { close(output) }
+        var published = false
+        defer { if !published { unlinkat(directory, temporary, 0) } }
+        guard fchmod(output, 0o600) == 0 else { throw Failure.identityStorage }
+        try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var offset = 0
+            while offset < bytes.count {
+                let count = write(output, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { throw Failure.identityStorage }
+                offset += count
+            }
         }
-        return identity
-    }
-
-    private static func error(_ status: OSStatus) -> NSError {
-        NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        guard fsync(output) == 0 else { throw Failure.identityStorage }
+        guard renameatx_np(directory, temporary, directory, filename, UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EEXIST { return try loadOrCreate(directory, allowCreation: false) }
+            throw Failure.identityStorage
+        }
+        published = true
+        return data
     }
 }
