@@ -599,6 +599,123 @@ fn check_lease(controller: &mut TestMachine, receiver: &mut TestMachine, request
 }
 
 #[test]
+fn stalled_click_revokes_only_lease_and_recovers_on_the_same_tls_connection() {
+    let (mut mac, mut win) = pair_and_ready();
+    let conn = win
+        .engine
+        .links
+        .iter()
+        .find(|l| l.ready_since.is_some())
+        .unwrap()
+        .id;
+    test_switch(&mut mac, win.id, 3);
+    pump_until(&mut mac, &mut win, |a, b| {
+        a.complete(3) == Some(Outcome::Ok) && b.engine.receiving_generation() != 0
+    });
+    let down = Input::Button {
+        button: 1,
+        down: true,
+    };
+    let up = Input::Button {
+        button: 1,
+        down: false,
+    };
+    mac.engine
+        .accept_input(mac.engine.input_generation(), 1, down, Instant::now());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let ticket = loop {
+        mac.pump();
+        win.engine.tick(Instant::now());
+        if let Some(Event::Platform {
+            ticket,
+            action: PlatformAction::Inject(input),
+        }) = win.engine.pop_event()
+        {
+            assert_eq!(input, down);
+            break ticket;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    };
+    // The down may already have reached the OS. A late success cannot grant
+    // another lease until the injector is healthy and the up is acknowledged.
+    win.engine.tick(Instant::now() + Duration::from_millis(101));
+    win.engine
+        .platform_result(PlatformResult { ticket, ok: true }, Instant::now());
+    assert!(!win.engine.receiver_platform_ready());
+    assert!(win.engine.release_pending());
+    pump_until(&mut mac, &mut win, |a, _| {
+        a.engine.input_mode() == InputMode::Local && !a.engine.snapshot().peer_ready
+    });
+    win.engine.platform_changed(true, false, 1, Instant::now());
+    pump_until(&mut mac, &mut win, |a, b| {
+        a.engine.snapshot().peer_ready
+            && !b.engine.release_pending()
+            && a.engine.snapshot().remote_release == "confirmed"
+    });
+    assert_eq!(win.released, [up]);
+    assert!(
+        win.engine
+            .links
+            .iter()
+            .any(|link| link.id == conn && link.ready_since.is_some())
+    );
+    test_switch(&mut mac, win.id, 4);
+    pump_until(&mut mac, &mut win, |a, b| {
+        a.complete(4) == Some(Outcome::Ok) && b.engine.receiving_generation() != 0
+    });
+}
+
+#[test]
+fn receiver_combines_motion_bursts_without_crossing_clicks() {
+    let (mut mac, mut win) = pair_and_ready();
+    test_switch(&mut mac, win.id, 3);
+    pump_until(&mut mac, &mut win, |a, b| {
+        a.complete(3) == Some(Outcome::Ok) && b.engine.receiving_generation() != 0
+    });
+    let index = win
+        .engine
+        .links
+        .iter()
+        .position(|l| l.ready_since.is_some())
+        .unwrap();
+    let mut link = win.engine.links.remove(index);
+    let now = Instant::now();
+    let down = Input::Button {
+        button: 1,
+        down: true,
+    };
+    let up = Input::Button {
+        button: 1,
+        down: false,
+    };
+    for input in std::iter::repeat_n(Input::Move { dx: 1, dy: -1 }, 200).chain([
+        down,
+        Input::Move { dx: 3, dy: 4 },
+        Input::Move { dx: 2, dy: 1 },
+        up,
+    ]) {
+        win.engine
+            .receive_session(&mut link, 1, Message::Input(input), now)
+            .unwrap();
+    }
+    win.engine.links.insert(index, link);
+    for _ in 0..4 {
+        win.pump();
+    }
+    assert_eq!(
+        win.injected,
+        [
+            Input::Move { dx: 200, dy: -200 },
+            down,
+            Input::Move { dx: 5, dy: 5 },
+            up
+        ]
+    );
+    assert_ne!(win.engine.receiving_generation(), 0);
+}
+
+#[test]
 fn local_yield_releases_and_immediately_reverses_the_same_session() {
     for legacy in [false, true] {
         let mut a = TestMachine::new(Role::Both);

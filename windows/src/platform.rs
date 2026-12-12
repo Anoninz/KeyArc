@@ -530,7 +530,7 @@ enum InjectionEvent {
         generation: u32,
         screen: Option<keyarc_core::wire::ScreenInfo>,
     },
-    Result(PlatformResult, Option<ReturnCue>),
+    Feedback(Ticket, Option<ReturnCue>),
     EdgeReturn(Ticket, u8, u16),
 }
 
@@ -539,6 +539,8 @@ fn injector_thread(
     settings: Arc<Mutex<ReceiveSettings>>,
     jobs: mpsc::Receiver<(Ticket, PlatformAction)>,
     results: mpsc::SyncSender<InjectionEvent>,
+    ack: mpsc::SyncSender<PlatformResult>,
+    reprobe: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let backend = Win32Backend {
         settings: settings.clone(),
@@ -577,6 +579,13 @@ fn injector_thread(
                 generation,
                 screen: None,
             });
+        }
+        // Re-check the actual input desktop and settle any uncertain presses
+        // on the injection thread. A cached Ready is not a recovery signal.
+        if reprobe.swap(false, Ordering::AcqRel) {
+            recovering = true;
+            last_report = None;
+            next_sample = now;
         }
         if now >= next_sample {
             next_sample = now + Duration::from_millis(50);
@@ -667,12 +676,10 @@ fn injector_thread(
                 } else {
                     None
                 };
-                if results
-                    .send(InjectionEvent::Result(PlatformResult { ticket, ok }, cue))
-                    .is_err()
-                {
+                if ack.send(PlatformResult { ticket, ok }).is_err() {
                     break;
                 }
+                let _ = results.try_send(InjectionEvent::Feedback(ticket, cue));
                 if let Some((edge, position)) = edge
                     && results
                         .send(InjectionEvent::EdgeReturn(ticket, edge, position))
@@ -2387,9 +2394,14 @@ fn run_session(
     let window = Window::create(true)?;
     let (jobs, work) = sync_channel(32);
     let (results, events) = sync_channel(64);
+    let (ack, acknowledgements) = sync_channel(32);
+    let reprobe = Arc::new(AtomicBool::new(false));
+    let probe_request = reprobe.clone();
     let injector = thread::Builder::new()
         .name("KeyArc SendInput".into())
-        .spawn(move || injector_thread(logon, injector_settings, work, results))?;
+        .spawn(move || {
+            injector_thread(logon, injector_settings, work, results, ack, probe_request)
+        })?;
     let mut dialog = None;
     let mut ui = SettingsUi::new(&directory, port);
     let mut last_reload = Instant::now();
@@ -2408,7 +2420,7 @@ fn run_session(
     let mut recent = BTreeMap::<String, (Request, Value, Instant)>::new();
     let mut shutdown = None;
     let mut interactive = INTERACTIVE.load(Ordering::Acquire);
-    let result = keyarc_windows::session::drive(&mut engine, |engine, now| {
+    let result = keyarc_windows::session::drive(&mut engine, &acknowledgements, |engine, now| {
         if shutdown.is_none() && (ui.port.stop.load(Ordering::Acquire) || !window.pump()) {
             engine.shut_down(now);
             shutdown = Some(now + Duration::from_millis(750));
@@ -2560,10 +2572,7 @@ fn run_session(
                         engine.edge_return(edge, position, now);
                     }
                 }
-                Ok(InjectionEvent::Result(result, cue)) => {
-                    latest = Some((result.ticket, cue));
-                    engine.platform_result(result, now);
-                }
+                Ok(InjectionEvent::Feedback(ticket, cue)) => latest = Some((ticket, cue)),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     engine.shut_down(now);
@@ -2599,6 +2608,10 @@ fn run_session(
             }
         } else {
             return_overlay.hide();
+        }
+        if last_readiness.0 && !engine.receiver_platform_ready() {
+            receive_ready = false;
+            reprobe.store(true, Ordering::Release);
         }
         let readiness = (
             receive_ready && escape_ready,
@@ -2771,6 +2784,7 @@ fn run_session(
     });
     drop(jobs);
     drop(events);
+    drop(acknowledgements);
     injector
         .join()
         .map_err(|_| io::Error::other("Input worker failed"))??;

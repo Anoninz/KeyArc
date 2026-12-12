@@ -54,6 +54,23 @@ pub(super) struct Lease {
 }
 
 impl Lease {
+    fn enqueue(&mut self, now: Instant, input: Input) -> Result<(), Failure> {
+        // The injector is serial. Collapse only adjacent motion; never cross
+        // a button, key or scroll boundary or extend a reliable event's age.
+        if let Input::Move { dx, dy } = input
+            && let Some((_, Input::Move { dx: x, dy: y })) = self.incoming.back_mut()
+        {
+            *x = x.saturating_add(dx);
+            *y = y.saturating_add(dy);
+            return Ok(());
+        }
+        if self.incoming.len() >= RELIABLE_LIMIT {
+            return Err(Failure::Overload);
+        }
+        self.incoming.push_back((now, input));
+        Ok(())
+    }
+
     pub fn mode(&self) -> InputMode {
         let (peer, epoch) = (self.peer, self.epoch);
         match self.phase {
@@ -119,6 +136,12 @@ pub(super) struct Debt {
 impl Engine {
     pub(super) fn receiver_input_pending(&self) -> bool {
         self.debt.is_some() || self.lease.as_ref().is_some_and(|lease| !lease.controller())
+    }
+
+    /// An injection failure or timeout invalidates the last platform report.
+    /// Hosts must re-probe the injector even when the desktop hasn't changed.
+    pub fn receiver_platform_ready(&self) -> bool {
+        self.local_ready
     }
 
     pub fn platform_changed(
@@ -782,11 +805,7 @@ impl Engine {
                 if !self.local_ready {
                     return Err(Failure::Stopped);
                 }
-                if lease.incoming.len() >= RELIABLE_LIMIT {
-                    return Err(Failure::Overload);
-                }
-                lease.incoming.push_back((now, input));
-                Ok(())
+                lease.enqueue(now, input)
             }
             _ => Err(Failure::Protocol),
         }
@@ -1207,6 +1226,13 @@ impl Engine {
         let failed = lease.conn;
         self.lease = Some(lease);
         if let Some(reason) = failure {
+            if reason == Reason::Injection {
+                // Revoke stale input, but retain the authenticated transport.
+                // READY(false) asks the controller to stop; RELEASED follows
+                // only after every potentially injected press is balanced.
+                self.end_lease(reason, now, true);
+                return;
+            }
             self.end_lease(reason, now, false);
             if let Some(link) = self.links.iter().find(|link| link.id == failed) {
                 link.transport.cancel();

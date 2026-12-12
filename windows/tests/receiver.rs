@@ -245,6 +245,44 @@ fn startup_recovers_uncertain_press_once_and_preserves_local_keys() {
 }
 
 #[test]
+fn completed_click_is_consumed_before_checking_timeout_after_a_scheduling_stall() {
+    let (_scratch, mut mac, mut win) = connected_pair();
+    let InputMode::Remote { epoch, .. } = mac.input_mode() else {
+        panic!("missing lease")
+    };
+    let generation = win.receiving_generation();
+    let (tx, acks) = std::sync::mpsc::sync_channel(1);
+    for down in [true, false] {
+        let input = Input::Button { button: 1, down };
+        mac.accept_input(mac.input_generation(), epoch, input, Instant::now());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(Instant::now() < deadline);
+            mac.tick(Instant::now());
+            win.tick(Instant::now());
+            if let Some(Event::Platform {
+                ticket,
+                action: PlatformAction::Inject(value),
+            }) = win.pop_event()
+            {
+                assert_eq!(value, input);
+                tx.send(PlatformResult { ticket, ok: true }).unwrap();
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        // SendInput succeeded on time. The session thread resumes after 100 ms.
+        thread::sleep(Duration::from_millis(120));
+        keyarc_windows::session::drive(&mut win, &acks, |engine, _| {
+            assert_eq!(engine.receiving_generation(), generation);
+            assert!(engine.receiver_platform_ready());
+            Ok(false)
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn tls_lease_survives_four_seconds_of_blocked_ui() {
     use keyarc_windows::session;
     let (_scratch, mut mac, mut win) = connected_pair();
@@ -252,7 +290,8 @@ fn tls_lease_survives_four_seconds_of_blocked_ui() {
     let receiver = session::spawn(move || {
         let generation = win.receiving_generation();
         assert_ne!(generation, 0);
-        session::drive(&mut win, |engine, _| {
+        let (_tx, acks) = std::sync::mpsc::sync_channel(1);
+        session::drive(&mut win, &acks, |engine, _| {
             assert_eq!(engine.receiving_generation(), generation);
             Ok(matches!(
                 blocked.try_recv(),
