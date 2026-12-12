@@ -19,6 +19,7 @@ pub const CAN_RECEIVE: u64 = 1 << 4;
 pub const NON_DIALER_EPOCH: u64 = 1 << 8;
 pub const EDGE_REPORT: u64 = 1 << 9;
 pub const SCREEN_INFO: u64 = 1 << 10;
+pub const SCREEN_NAME: u64 = 1 << 11;
 pub const CLIPBOARD_RESERVED: u64 = 1 << 32;
 pub const REQUIRED: u64 = PHYSICAL_KEYS | RELATIVE_POINTER | LEASE_V1;
 
@@ -53,7 +54,7 @@ impl Hello {
             minor: self.minor.min(peer.minor),
             shared: self.caps
                 & peer.caps
-                & (REQUIRED | NON_DIALER_EPOCH | EDGE_REPORT | SCREEN_INFO),
+                & (REQUIRED | NON_DIALER_EPOCH | EDGE_REPORT | SCREEN_INFO | SCREEN_NAME),
             max_frame,
         })
     }
@@ -141,6 +142,30 @@ pub enum Input {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ScreenName([u8; MAX_NAME]);
+
+impl TryFrom<String> for ScreenName {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if !valid_name(&value) {
+            return Err("invalid display name");
+        }
+        let mut bytes = [0; MAX_NAME];
+        bytes[..value.len()].copy_from_slice(value.as_bytes());
+        Ok(Self(bytes))
+    }
+}
+
+impl From<ScreenName> for String {
+    fn from(name: ScreenName) -> Self {
+        String::from_utf8_lossy(&name.0)
+            .trim_end_matches('\0')
+            .into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScreenInfo {
     pub screen_gen: u32,
@@ -150,9 +175,18 @@ pub struct ScreenInfo {
     pub physical_width: u32,
     pub physical_height: u32,
     pub display_count: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<ScreenName>,
 }
 
 impl ScreenInfo {
+    pub fn for_peer(mut self, named: bool) -> Self {
+        if !named {
+            self.display_name = None;
+        }
+        self
+    }
+
     pub fn valid(self) -> bool {
         self.screen_gen != 0
             && (1..=256).contains(&self.display_count)
@@ -278,6 +312,11 @@ impl Message {
                     info.physical_height,
                     info.display_count
                 );
+                if let Some(name) = info.display_name {
+                    let name = String::from(name);
+                    out.push(name.len() as u8);
+                    out.extend_from_slice(name.as_bytes());
+                }
                 0x0a
             }
             Self::Ping(n) => {
@@ -425,6 +464,14 @@ impl Message {
                     physical_width: r.u32()?,
                     physical_height: r.u32()?,
                     display_count: r.u16()?,
+                    display_name: if r.0.is_empty() {
+                        None
+                    } else {
+                        let len = r.u8_max(MAX_NAME as u8)?;
+                        let name =
+                            std::str::from_utf8(r.take(len as usize)?).map_err(|_| Error::Value)?;
+                        Some(name.to_owned().try_into().map_err(|_| Error::Value)?)
+                    },
                 };
                 if !info.valid() {
                     return Err(Error::Value);

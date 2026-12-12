@@ -575,10 +575,7 @@ fn injector_thread(
         if now >= next_sample {
             next_sample = now + Duration::from_millis(50);
             let geometry = injector.ready_geometry();
-            let monitor = injector
-                .backend()
-                .receive_monitor()
-                .map(|(count, _, monitor)| (count, monitor));
+            let monitor = injector.backend().receive_monitor();
             if previous_geometry != geometry || screen != monitor {
                 recovering = true;
                 generation = generation.wrapping_add(1);
@@ -595,7 +592,14 @@ fn injector_thread(
                     .try_send(InjectionEvent::Ready {
                         ready: state.0,
                         generation,
-                        screen: screen.map(|(count, monitor)| monitor.metadata(generation, count)),
+                        screen: screen.map(|(count, handle, monitor)| {
+                            let mut metadata = monitor.metadata(generation, count);
+                            metadata.display_name = display_name(handle).and_then(|mut name| {
+                                name.truncate(name.floor_char_boundary(64));
+                                name.try_into().ok()
+                            });
+                            metadata
+                        }),
                     })
                     .is_ok()
             {
@@ -929,6 +933,82 @@ pub fn show_error(error: &str) {
     }
 }
 
+fn display_name(handle: HMONITOR) -> Option<String> {
+    use windows_sys::Win32::Devices::Display::*;
+    fn text(buffer: &[u16]) -> String {
+        let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        String::from_utf16_lossy(&buffer[..end]).trim().to_owned()
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    unsafe {
+        if GetMonitorInfoW(handle, &mut info.monitorInfo) == 0 {
+            return None;
+        }
+        let (mut paths, mut modes) = (0, 0);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) == 0
+            && (1..=512).contains(&paths)
+            && modes <= 2048
+        {
+            let mut links = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+            let mut data = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+            if QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut paths,
+                links.as_mut_ptr(),
+                &mut modes,
+                data.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                for path in links.iter().take(paths as usize) {
+                    let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                            size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                            adapterId: path.sourceInfo.adapterId,
+                            id: path.sourceInfo.id,
+                        },
+                        ..Default::default()
+                    };
+                    if DisplayConfigGetDeviceInfo(&mut source.header) != 0
+                        || !text(&source.viewGdiDeviceName)
+                            .eq_ignore_ascii_case(&text(&info.szDevice))
+                    {
+                        continue;
+                    }
+                    let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+                        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                            size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                            adapterId: path.targetInfo.adapterId,
+                            id: path.targetInfo.id,
+                        },
+                        ..Default::default()
+                    };
+                    if DisplayConfigGetDeviceInfo(&mut target.header) == 0 {
+                        let name = text(&target.monitorFriendlyDeviceName);
+                        if !name.is_empty() {
+                            return Some(name);
+                        }
+                    }
+                }
+            }
+        }
+        let mut device = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if EnumDisplayDevicesW(info.szDevice.as_ptr(), 0, &mut device, 0) != 0 {
+            let name = text(&device.DeviceString);
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
 fn local_displays() -> Vec<Value> {
     let monitors = crate::capture::monitors();
     let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
@@ -945,7 +1025,7 @@ fn local_displays() -> Vec<Value> {
             let physical = monitor.rect;
             let zoom = monitor.metadata(1, 1).scale_percent;
             json!({
-                "id": id, "rect": [logical.x, logical.y, logical.width, logical.height],
+                "id": id, "displayName":display_name(handle), "rect": [logical.x, logical.y, logical.width, logical.height],
                 "physicalRect": [physical.x, physical.y, physical.width, physical.height],
                 "scalePercent": zoom, "primary": handle == primary,
             })
@@ -1566,7 +1646,7 @@ struct ControllerRuntime {
     display_nodes: Vec<(String, Monitor)>,
     primary_node: Option<String>,
     topology: u32,
-    pressure: Option<(Seam, Instant, Instant, i32)>,
+    pressure: capture_model::Pressure,
     cooldown: Option<Instant>,
     clip_debt: bool,
     topology_after: Option<Instant>,
@@ -1648,7 +1728,7 @@ impl ControllerRuntime {
                 self.topology_after = Some(now + Duration::from_millis(120));
                 self.monitors = monitors;
                 self.display_nodes = display_nodes;
-                self.pressure = None;
+                self.pressure.reset();
                 if self.ticket.is_some() {
                     self.restore(None);
                     engine.emergency_return(now);
@@ -1753,7 +1833,7 @@ impl ControllerRuntime {
             || self.cooldown.is_some_and(|until| now < until)
             || unsafe { GetCursorPos(&mut point) } == 0
         {
-            self.pressure = None;
+            self.pressure.reset();
             return;
         }
         let point = (point.x, point.y);
@@ -1789,7 +1869,7 @@ impl ControllerRuntime {
             })
         };
         let Some((peer, seam, destination_edge, position)) = hit else {
-            self.pressure = None;
+            self.pressure.reset();
             return;
         };
         let side = capture_model::number(seam.side);
@@ -1799,27 +1879,14 @@ impl ControllerRuntime {
             2 => dy.saturating_neg(),
             _ => dy,
         };
-        if delta <= 0 {
-            self.pressure = None;
-            return;
-        }
-        let (_, first, _, total) = match self.pressure {
-            Some((previous, first, last, total))
-                if previous == seam && now - last <= Duration::from_millis(300) =>
-            {
-                (seam, first, now, total.saturating_add(delta))
-            }
-            _ => (seam, now, now, delta),
-        };
-        self.pressure = Some((seam, first, now, total));
-        if settings.resistance
-            && (now - first < Duration::from_millis(u64::from(settings.dwell_ms))
-                || total < seam.monitor.pixels(settings.push_dp))
+        if !self
+            .pressure
+            .push(seam, peer.as_u128(), delta, now, settings)
         {
             return;
         }
         self.seam = Some(seam);
-        self.pressure = None;
+        self.pressure.reset();
         self.cooldown = Some(now + Duration::from_millis(250));
         engine.command(
             0,
@@ -1873,17 +1940,7 @@ impl ControllerRuntime {
                     .map(|(_, monitor)| {
                         Seam::display_position(*monitor, destination.side, destination.position)
                     });
-                let released = self.restore(None);
-                if released
-                    && INTERACTIVE.load(Ordering::Acquire)
-                    && default_input_desktop()
-                    && let Some((x, y)) = point
-                {
-                    unsafe {
-                        SetCursorPos(x, y);
-                    }
-                }
-                released
+                self.restore_to(None, point)
             }
             PlatformAction::RestoreCapture { position } => {
                 if self.ticket.is_some_and(|active| {
@@ -1898,6 +1955,10 @@ impl ControllerRuntime {
     }
 
     fn restore(&mut self, position: Option<u16>) -> bool {
+        self.restore_to(position, None)
+    }
+
+    fn restore_to(&mut self, position: Option<u16>, destination: Option<(i32, i32)>) -> bool {
         let released = match &self.worker {
             Some(worker) => worker.restore(),
             None => !self.clip_debt || Capture::release_system_clip(),
@@ -1910,9 +1971,9 @@ impl ControllerRuntime {
             if released
                 && INTERACTIVE.load(Ordering::Acquire)
                 && default_input_desktop()
-                && let Some((x, y)) = position
-                    .zip(seam)
-                    .map(|(position, seam)| seam.restore(position))
+                && let Some((x, y)) = destination.or_else(|| {
+                    capture_model::return_point(&self.monitors, (entry.x, entry.y), seam, position)
+                })
                 && (x, y) != (entry.x, entry.y)
             {
                 unsafe {

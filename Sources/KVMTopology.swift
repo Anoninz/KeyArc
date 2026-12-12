@@ -114,7 +114,7 @@ struct KVMTopology {
 
         func contains(_ point: CGPoint) -> Bool {
             let distance = (side.normal(point) - side.fixed(display.rect)) * (side.low ? 1 : -1)
-            return (-0.5...2).contains(distance) && span.contains(side.axis(point))
+            return (-0.5...4).contains(distance) && span.contains(side.axis(point))
         }
 
         func encode(_ point: CGPoint) -> UInt16 {
@@ -205,6 +205,14 @@ struct KVMTopology {
                     side: side, corners: corners)
     }
 
+    func returnPoint(entry: CGPoint, seam: Seam?, position: UInt16?, primary: CGDirectDisplayID) -> CGPoint? {
+        if let seam, displays.contains(seam.display), let position {
+            return project(seam.decode(position))
+        }
+        let origin = displays.first { $0.rect.contains(entry) } ?? displays.first { $0.id == primary } ?? displays.first
+        return origin.map { CGPoint(x: $0.rect.midX, y: $0.rect.midY) }
+    }
+
     func project(_ point: CGPoint) -> CGPoint? {
         displays.map { display -> CGPoint in
             let rect = display.rect
@@ -227,11 +235,18 @@ struct KVMEdgePressure {
     }
 
     private var sample: (seam: KVMTopology.Seam, first: UInt64, last: UInt64, push: CGFloat)?
+    private(set) var progress: CGFloat = 0
+    var activeSeam: KVMTopology.Seam? { sample?.seam }
+    mutating func cancel() {
+        sample = nil
+        progress = 0
+    }
+
     private var armed = true
     private var cooldown: UInt64 = 0
 
     mutating func switched(at now: UInt64) {
-        sample = nil
+        cancel()
         armed = false
         cooldown = now &+ 250
     }
@@ -240,22 +255,28 @@ struct KVMEdgePressure {
                        topology: KVMTopology, settings: Settings) -> KVMTopology.Seam? {
         let seam = topology.seams.first { $0.contains(point) }
         guard let seam else {
-            sample = nil
+            cancel()
             armed = true
             return nil
         }
         let push = seam.side.outward(delta)
-        guard settings.enabled, armed, now >= cooldown, push > 0, !dragging else {
-            sample = nil
+        guard settings.enabled, armed, now >= cooldown, !dragging, push >= -2 else {
+            cancel()
             return nil
         }
-        if let old = sample, old.seam == seam, now &- old.last <= 300 {
+        if let old = sample, old.seam != seam || now &- old.last > 300 { cancel() }
+        // Tangential motion preserves pressure without extending the last outward push.
+        guard push > 0 else { return nil }
+        if let old = sample {
             sample = (seam, old.first, now, old.push + push)
         } else {
             sample = (seam, now, now, push)
         }
-        guard let current = sample, !settings.resistance ||
-            (now &- current.first >= settings.dwellMs && current.push >= settings.pushDp) else { return nil }
+        guard let current = sample else { return nil }
+        let time = settings.dwellMs == 0 ? 1 : min(1, CGFloat(now &- current.first) / CGFloat(settings.dwellMs))
+        let distance = settings.pushDp == 0 ? 1 : min(1, current.push / settings.pushDp)
+        progress = (time + distance) / 2
+        guard !settings.resistance || (time >= 1 && distance >= 1) else { return nil }
         switched(at: now)
         return seam
     }

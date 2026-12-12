@@ -128,6 +128,11 @@ assert.match(page, /<script src="sharing\.js"><\/script>/);
 assert.doesNotMatch(page + sharingSource + readFileSync(resolve(root, "Resources/layout.js"), "utf8"), /innerHTML/);
 assert.doesNotMatch(sharingMarkup, /layout-(dock|align|side|target)|已信任设备|切换设置/);
 assert.equal(english["已配对设备"], "Paired Devices");
+assert.ok(sharingMarkup.indexOf('id="kvm-edge-enabled"') < sharingMarkup.indexOf('id="kvm-trusted"'));
+assert.match(page, /row\.control\.textContent = state\?\.active \? t\("拉回本机"\) : t\("切到此设备"\)/);
+assert.match(page, /picker\.hidden = displays\.length <= 1/);
+assert.match(page, /display\.displayName \|\| t\("显示器 \{0\}"/);
+assert.match(page, /row\.caption\.textContent = t\("切到此设备快捷键"\)/);
 for (const [, source] of [...sharingSource.matchAll(/\bt\("([^"]+)"\)/g),
   ...sharingMarkup.matchAll(/(?:>|aria-label=")([^<>"\n]*[一-鿿][^<>"\n]*)(?=<|")/g)]) {
   assert.ok(english[source.trim()], "Missing sharing translation: " + source);

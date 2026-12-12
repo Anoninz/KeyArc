@@ -179,7 +179,10 @@ impl Engine {
                 && connection.supports(wire::SCREEN_INFO)
                 && self.receive_allowed(connection)
             {
-                let _ = connection.send(0, Message::ScreenInfo(info));
+                let _ = connection.send(
+                    0,
+                    Message::ScreenInfo(info.for_peer(connection.supports(wire::SCREEN_NAME))),
+                );
             }
         }
     }
@@ -204,7 +207,10 @@ impl Engine {
             && connection.supports(wire::SCREEN_INFO)
             && let Some(info) = self.local_screen
         {
-            connection.send(0, Message::ScreenInfo(info))?;
+            connection.send(
+                0,
+                Message::ScreenInfo(info.for_peer(connection.supports(wire::SCREEN_NAME))),
+            )?;
         }
         Ok(())
     }
@@ -600,7 +606,9 @@ impl Engine {
                 granted_epoch,
             } => return self.accept_grant(connection, request_id, granted_epoch, now),
             Message::ScreenInfo(info) => {
-                if !connection.supports(wire::SCREEN_INFO) {
+                if !connection.supports(wire::SCREEN_INFO)
+                    || (info.display_name.is_some() && !connection.supports(wire::SCREEN_NAME))
+                {
                     return Err(Failure::Protocol);
                 }
                 if self.capture_allowed(connection)

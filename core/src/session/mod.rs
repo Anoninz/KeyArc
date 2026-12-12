@@ -496,7 +496,10 @@ impl Engine {
             local_control: false,
             screen_gen: 0,
             local_screen: None,
-            extensions: wire::NON_DIALER_EPOCH | wire::SCREEN_INFO | wire::EDGE_REPORT,
+            extensions: wire::NON_DIALER_EPOCH
+                | wire::SCREEN_INFO
+                | wire::SCREEN_NAME
+                | wire::EDGE_REPORT,
             next_id: (u64::from_le_bytes(random_bytes()?) & (u64::MAX >> 4)) + 1,
             events: VecDeque::new(),
             safety_events: VecDeque::new(),
@@ -1029,6 +1032,15 @@ impl Engine {
         match *intent {
             Intent::Pair { request, .. } => self.complete(request, outcome),
             Intent::Trust { peer } => {
+                if outcome == Outcome::Unauthorized
+                    && self
+                        .links
+                        .iter()
+                        .any(|link| link.peer() == Some(peer) && link.ready_since.is_some())
+                {
+                    // A losing reverse dial can race the peer's trust write.
+                    return;
+                }
                 if let Some(target) = self.reconnect.get_mut(&peer) {
                     if matches!(outcome, Outcome::Unauthorized | Outcome::PinChanged) {
                         target.blocked = true;
@@ -1374,11 +1386,13 @@ impl Engine {
                     return Err(Failure::Stopped);
                 }
                 connection.ready_since = Some(now);
-                if connection.dialer()
-                    && let Some(target) = self.reconnect.get_mut(&peer)
-                {
-                    target.last_good = Some(connection.transport.address);
+                if let Some(target) = self.reconnect.get_mut(&peer) {
+                    // A pinned, authorized session has succeeded in either direction.
+                    target.backoff = Backoff::default();
                     target.sequence = 0;
+                    if connection.dialer() {
+                        target.last_good = Some(connection.transport.address);
+                    }
                 }
                 self.send_readiness(connection)?;
             }
@@ -1624,11 +1638,21 @@ impl Engine {
         } else {
             PairResult::Storage
         };
-        if result == PairResult::Allowed && pending.directions.0 {
+        if result == PairResult::Allowed
+            && self.config.role.controls()
+            && self
+                .pins
+                .get(&pending.prompt.peer_id)
+                .is_some_and(|pin| pin.outbound_control)
+        {
             // TCP source port is ephemeral. Prefer discovered/configured
             // endpoints, using the protocol default only as an address hint.
             self.set_reconnect(pending.prompt.peer_id, None, now);
             if let Some(target) = self.reconnect.get_mut(&pending.prompt.peer_id) {
+                // Let the initiator persist PAIR_RESULT before attempting mutual TLS.
+                if pending.directions.1 {
+                    target.next = now + Duration::from_millis(500);
+                }
                 let mut address = pending.prompt.address;
                 address.set_port(crate::config::DEFAULT_PORT);
                 target.address_hint = Some(address);
@@ -1661,6 +1685,28 @@ impl Engine {
             Failure::Stopped => Outcome::Cancelled,
             _ => Outcome::Transport,
         };
+        // A trusted inbound link can be the only transport left after arbitration.
+        if connection.ready_since.is_some()
+            && self.config.enabled
+            && !self.suspended
+            && self.config.role.controls()
+            && !matches!(
+                reason,
+                Failure::Stopped | Failure::PinChanged | Failure::Auth | Failure::Protocol
+            )
+            && let Some(peer) = connection.peer()
+            && self.pins.get(&peer).is_some_and(|pin| pin.outbound_control)
+        {
+            let target = self
+                .reconnect
+                .entry(peer)
+                .or_insert_with(|| Reconnect::new(None, now));
+            let mut address = connection.transport.address;
+            if !connection.dialer() {
+                address.set_port(crate::config::DEFAULT_PORT);
+            }
+            target.address_hint = Some(address);
+        }
         self.close_handoff_for(connection.id, outcome);
         self.close_lease_for(connection.id, now);
         if connection.intent.is_none()
@@ -2018,7 +2064,19 @@ impl Engine {
         let renamed = self.config.device_name != next.device_name;
         self.config = next;
         if role_changed {
-            self.disconnect(Reason::User, now);
+            // Renegotiate capabilities without dropping the listening socket or browse cache.
+            self.disconnect_links(Reason::User, now);
+            if self.config.enabled
+                && !self.suspended
+                && let Some(addr) = self.listening()
+                && (renamed
+                    || !self.discovery.as_ref().is_some_and(|d| {
+                        d.advertise(&self.config.device_name, self.config.role, addr.port())
+                            .is_ok()
+                    }))
+            {
+                self.refresh_discovery();
+            }
             if self.config.role.controls() {
                 for target in self.reconnect.values_mut() {
                     target.next = now;
@@ -2087,10 +2145,14 @@ impl Engine {
     }
 
     fn disconnect(&mut self, reason: Reason, now: Instant) {
-        self.end_lease(reason, now, false);
         self.listener = None;
         self.discovery = None;
         self.candidates = Candidates::default();
+        self.disconnect_links(reason, now);
+    }
+
+    fn disconnect_links(&mut self, reason: Reason, now: Instant) {
+        self.end_lease(reason, now, false);
         for (slot, mut resolving) in std::mem::take(&mut self.resolving) {
             if !resolving.cancelled {
                 self.dial_failed(&resolving.intent, Outcome::Cancelled, now);

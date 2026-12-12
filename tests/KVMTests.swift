@@ -114,12 +114,22 @@ enum KVMTests {
         try check(!topology.seams.contains { $0.contains(CGPoint(x: -1, y: -80)) }, "Physical corner must be excluded")
         let destination = seam.decode(seam.encode(testPoint))
         try check(destination.x == -8 && abs(destination.y + 50) < 0.002, "Return must round-trip inside the same seam")
+        try check(topology.returnPoint(entry: testPoint, seam: seam, position: nil, primary: 2) == CGPoint(x: -400, y: 200),
+                  "Emergency return must center the entry display")
+        try check(topology.returnPoint(entry: testPoint, seam: seam, position: seam.encode(testPoint), primary: 2) == destination,
+                  "Edge return must keep its seam")
+        try check(KVMController.wireName(String(repeating: "屏", count: 24)).utf8.count == 63, "UTF-8 limit")
         var pressure = KVMEdgePressure()
         var settings = KVMEdgePressure.Settings()
         func move(_ time: UInt64, _ dx: CGFloat, dragging: Bool = false, p: CGPoint = testPoint) -> Bool {
             pressure.move(point: p, delta: CGPoint(x: dx, y: 0), dragging: dragging, at: time,
                           topology: topology, settings: settings) != nil
         }
+        try check(!move(0, 4) && !move(50, -2, p: CGPoint(x: -3, y: -45)) &&
+                  !move(90, 0, p: CGPoint(x: -2, y: -41)) && move(120, 4), "Jitter and sliding preserve outward pressure")
+        pressure = KVMEdgePressure()
+        try check(!move(0, 5) && !move(80, -4) && !move(120, 4) && !move(450, 6), "Withdrawal and timeout reset pressure")
+        pressure = KVMEdgePressure()
         try check(!move(0, 4) && !move(119, 3) && move(120, 1), "120 ms and 8 pt are both required")
         try check(!move(121, 10), "The edge may not immediately retrigger")
         try check(!move(122, -10, p: CGPoint(x: -30, y: -50)), "Leaving the band rearms the edge")

@@ -134,7 +134,7 @@
       const edits = new Map(nodes.filter((node) => node.remote).map(({ id, rect }) => [id, rect]));
       const displays = (kvm.displays ?? []).map((display) => ({
         id: "display:" + display.id, rect: display.rect.map(Math.round),
-        name: t(display.primary ? "主显示器" : "本机显示器"),
+        name: display.displayName || t(display.primary ? "主显示器" : "本机显示器"),
         hint: `${display.rect[2]}×${display.rect[3]} · ${display.scalePercent || 100}%`,
         primary: display.primary,
       }));
@@ -147,7 +147,7 @@
           const current = (dirty ? edits.get(node) : null) ?? saved.get(node);
           const count = screen?.displayCount || 1;
           return {
-            id: node, remote: true, name: kvm.config.devices?.[id]?.alias || peer.displayName,
+            id: node, remote: true, displayName: screen?.displayName, name: kvm.config.devices?.[id]?.alias || peer.displayName,
             rect: current ? [current[0], current[1], w, h] : [0, 0, w, h],
             unplaced: !current, online: status?.session === "ready",
             hint: `${w}×${h} · ${screen?.scalePercent || 100}%` + (count > 1 ? " · " + t("{0} 屏", count) : ""),
@@ -257,11 +257,20 @@
         const card = document.createElement(node.remote ? "button" : "div");
         card.className = "layout-screen";
         card.dataset.remote = String(Boolean(node.remote));
+        card.dataset.primary = String(Boolean(node.primary));
         const label = document.createElement("strong");
         label.textContent = node.name;
         const hint = document.createElement("span");
         hint.textContent = node.hint;
-        card.append(label, hint);
+        card.append(label);
+        if (node.displayName) {
+          const display = document.createElement("small");
+          display.textContent = node.displayName;
+          card.append(display);
+        }
+        card.append(hint);
+        card.title = [node.primary && t("主显示器"), node.name, node.displayName, node.hint].filter(Boolean).join(" · ");
+        card.setAttribute("aria-label", card.title);
         if (node.remote) {
           const connection = document.createElement("span");
           connection.textContent = t(node.online ? "在线" : "离线");

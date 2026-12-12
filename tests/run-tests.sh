@@ -29,6 +29,7 @@ compile_swift_tests() {
         "$project/Sources/EventTap.swift" \
         "$project/Sources/InputRouter.swift" \
         "$project/Sources/KVMTopology.swift" \
+        "$project/Sources/KVMEdgeOverlay.swift" \
         "$project/Sources/MouseScrollReverser.swift" \
         "$project/Sources/MouseGestureController.swift" \
         "$project/Sources/MouseGestureOverlay.swift" \

@@ -479,6 +479,8 @@
     justify-content: center; align-items: center; gap: 4px; min-width: 0; min-height: 0; overflow: hidden;
     padding: 5px; border: 1px solid rgba(128,128,128,.55); border-radius: 7px;
     background: rgba(128,128,128,.13); color: inherit; white-space: nowrap; font-size: 11px; user-select: none; }
+  .layout-screen[data-primary="true"]::before { content: ""; position: absolute; inset: 0 0 auto;
+    height: 3px; background: var(--accent); }
   .layout-screen[data-remote="true"] { background: color-mix(in srgb, #2885ff 14%, Canvas); cursor: grab; touch-action: none; }
   .layout-screen[aria-pressed="true"] { box-shadow: inset 0 0 0 2px #2885ff; border-color: #2885ff; }
   .layout-screen[data-dragging="true"] { cursor: grabbing; z-index: 3; }
@@ -498,6 +500,12 @@
   #kvm-role button { min-height: 26px; padding: 3px 10px; font-size: 12px; background: transparent; border: 0; border-radius: 6px; }
   #kvm-role button[aria-pressed="true"] { background: var(--surface); font-weight: 600; box-shadow: 0 1px 4px #0002; }
   #kvm-role button:hover { color: var(--accent); }
+  #role-hint { margin: 0; padding: 0 14px 12px; }
+  #kvm-receive-picker .hint { margin: 3px 0 0; }
+  #kvm-preferred-display, #receive-only { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  #kvm-layout + .settings-card { margin-top: 8px; }
+  .paired-shortcut { border-top: 1px solid var(--separator); font-size: 12px; }
+  .layout-screen small { font-size: inherit; color: var(--muted); }
   #kvm-local-status { margin: 3px 0 0; }
   #kvm-prompt { border-color: var(--accent); }
   #kvm-prompt-data { white-space: pre-line; }
@@ -725,8 +733,12 @@
             <button type="button" value="both">双向</button>
           </div>
         </div>
+        <p class="hint" id="role-hint"></p>
         <div id="kvm-receive-picker" class="setting-row" hidden>
-          <label for="kvm-preferred-display">接入屏</label><select id="kvm-preferred-display"></select>
+          <div class="setting-copy"><label for="kvm-preferred-display">接入屏</label>
+            <p class="hint">其他设备切入本机时，指针会出现在这块屏幕上。</p>
+          </div>
+          <span id="receive-only"></span><select id="kvm-preferred-display"></select>
         </div>
         <div class="setting-row">
           <span>紧急拉回本机</span>
@@ -738,16 +750,27 @@
     <section class="settings-group" aria-label="设备共享初始化引导">
       <div id="kvm-guide-card" class="settings-card kvm-guide"></div>
     </section>
-    <section id="kvm-layout" class="settings-group" hidden>
+    <section id="kvm-boundary" class="settings-group" hidden>
       <h2>屏幕排布</h2>
-      <div class="settings-card layout-panel">
+      <div id="kvm-layout" class="settings-card layout-panel" hidden>
         <div id="layout-viewport" class="layout-viewport" aria-label="屏幕排布"><div id="layout-stage" class="layout-stage"></div></div>
         <div class="layout-controls">
-          <span class="hint">拖动屏幕贴边，按方向键微调。</span>
+          <span class="hint">拖动屏幕贴边，按方向键微调。将指针推向相邻屏幕即可切换。</span>
           <button id="layout-reset" type="button" disabled>重置</button>
           <button id="layout-save" class="primary" type="button" disabled>保存排布</button>
         </div>
         <span id="layout-status" class="hint" role="status"></span>
+      </div>
+      <div class="settings-card">
+        <label class="setting-row"><span>移到屏幕边缘时切换设备</span>
+          <span class="toggle"><input id="kvm-edge-enabled" type="checkbox" role="switch"><span class="switch-track"></span></span>
+        </label>
+        <div class="setting-row" id="side-row"><label for="kvm-side">切换边</label>
+          <select id="kvm-side"><option value="left">左</option><option value="right">右</option><option value="top">上</option><option value="bottom">下</option></select>
+        </div>
+        <label class="setting-row"><span>稍作停留再切换，避免误触</span>
+          <span class="toggle"><input id="kvm-resistance" type="checkbox" role="switch"><span class="switch-track"></span></span>
+        </label>
       </div>
     </section>
     <section class="settings-group"><h2>已配对设备</h2>
@@ -761,20 +784,6 @@
         <input id="kvm-endpoint" placeholder="IP[:port]" maxlength="512" required>
         <button type="submit">配对</button>
       </form>
-    </section>
-    <section id="kvm-boundary" class="settings-group">
-      <h2>屏幕边缘</h2>
-      <div class="settings-card">
-        <label class="setting-row"><span>移到屏幕边缘时切换设备</span>
-          <span class="toggle"><input id="kvm-edge-enabled" type="checkbox" role="switch"><span class="switch-track"></span></span>
-        </label>
-        <div class="setting-row" id="side-row"><label for="kvm-side">切换边</label>
-          <select id="kvm-side"><option value="left">左</option><option value="right">右</option><option value="top">上</option><option value="bottom">下</option></select>
-        </div>
-        <label class="setting-row"><span>稍作停留再切换，避免误触</span>
-          <span class="toggle"><input id="kvm-resistance" type="checkbox" role="switch"><span class="switch-track"></span></span>
-        </label>
-      </div>
     </section>
     <details class="settings-card kvm-advanced">
       <summary>诊断与高级</summary>
@@ -2209,10 +2218,20 @@
     record.className = "record-key";
     record.onclick = () => recorder.start(record, id);
     const grant = kvmButton("更新控制授权", "kvm.pair", { target: id });
-    const control = kvmButton("切换控制", "kvm.switch", { target: id });
+    const control = document.createElement("button");
+    control.type = "button";
+    control.onclick = () => appState.kvm.deviceStates?.[id]?.active
+      ? runKVM("kvm.return") : runKVM("kvm.switch", { target: id });
+    const shortcut = document.createElement("div");
+    shortcut.className = "setting-row paired-shortcut";
+    const caption = document.createElement("span");
+    const keys = document.createElement("div");
+    keys.className = "controls";
+    keys.append(binding, record);
+    shortcut.append(caption, keys);
     const forget = kvmButton("忘记设备", "kvm.forget", { target: id });
     forget.className = "forget";
-    actions.append(binding, record, grant, control, forget);
+    actions.append(grant, control, forget);
     header.append(copy, actions);
     const warning = document.createElement("p");
     warning.className = "paired-warning";
@@ -2237,8 +2256,8 @@
     const technical = document.createElement("p");
     technical.className = "path";
     details.append(summary, form, technical);
-    card.append(header, warning, details);
-    return { card, name, status, alias, save, record, binding, control, grant, forget, warning, summary, clear, technical };
+    card.append(header, warning, shortcut, details);
+    return { card, shortcut, caption, name, status, alias, save, record, binding, control, grant, forget, warning, summary, clear, technical };
   }
 
   function drawPaired(kvm, known, controls, statusNames) {
@@ -2273,11 +2292,13 @@
       const canSwitch = controls && device.outboundControl;
       row.clear.hidden = !key || !canSwitch;
       row.binding.textContent = canSwitch ? sharing.format(key, kvm.platform) : "";
-      row.record.hidden = row.control.hidden = !canSwitch;
-      if (recorder.active() !== row.record) row.record.textContent = t("录制");
-      row.record.setAttribute("aria-label", t("录制 {0}", row.name.textContent));
-      row.control.textContent = t("切换控制");
-      row.control.disabled = !state?.peerReady || !cfg.enabled || state.active;
+      row.shortcut.hidden = row.control.hidden = !canSwitch;
+      row.caption.textContent = t("切到此设备快捷键");
+      row.shortcut.title = t("按下快捷键，一键切换到这台设备。");
+      if (recorder.active() !== row.record) row.record.textContent = t("设快捷键");
+      row.record.setAttribute("aria-label", t("为 {0} 设置切换快捷键", row.name.textContent));
+      row.control.textContent = state?.active ? t("拉回本机") : t("切到此设备");
+      row.control.disabled = !state?.active && (!state?.peerReady || !cfg.enabled);
       row.forget.textContent = t("忘记设备");
       const candidate = kvm.devices?.discovered?.find((entry) => entry.id === id);
       row.grant.hidden = !candidate || !((controls && candidate.role !== "controller" && !device.outboundControl)
@@ -2310,10 +2331,16 @@
     if (key === receiveDisplayKey) return;
     receiveDisplayKey = key;
     picker.replaceChildren(new Option(t("主显示器"), ""));
-    for (const display of displays) {
+    picker.hidden = displays.length <= 1;
+    $("#receive-only").hidden = !picker.hidden;
+    $("#receive-only").textContent = "—";
+    displays.forEach((display, index) => {
       const [,, width, height] = display.rect;
-      picker.append(new Option(`${width}×${height} · ${display.scalePercent || 100}%`, display.id));
-    }
+      const name = display.displayName || t("显示器 {0}", index + 1);
+      const label = `${name} · ${width}×${height} (${display.scalePercent || 100}%)`;
+      if (picker.hidden) $("#receive-only").textContent = label;
+      else picker.append(new Option(label, display.id));
+    });
     if (cfg.preferredReceiveDisplayId && ![...picker.options].some((option) => option.value === cfg.preferredReceiveDisplayId)) {
       picker.append(new Option(t("已断开的接入屏"), cfg.preferredReceiveDisplayId));
     }
@@ -2487,6 +2514,11 @@
         screenSleep: "屏幕已休眠", displayChanged: "正在重新识别显示器",
         networkChanged: "网络连接已变化", platformUnavailable: "当前平台或权限不可用" })[kvm.reason] ?? kvm.reason ?? ""),
     ].filter(Boolean).join(" · ");
+    $("#role-hint").textContent = ({
+      controller: t("用本机的键盘和鼠标控制其他设备。"),
+      receiver: t("允许已配对的设备用键盘和鼠标控制本机。"),
+      both: t("本机可以控制其他设备，也允许其他设备移入指针控制本机。同一时间只能由一台设备控制。"),
+    })[cfg.role ?? kvm.role] ?? "";
     for (const button of $("#kvm-role").children) {
       button.disabled = !cfg.schemaVersion || runningAction;
       button.setAttribute("aria-pressed", String(button.value === (cfg.role ?? kvm.role)));

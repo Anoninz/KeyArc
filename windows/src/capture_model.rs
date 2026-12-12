@@ -76,11 +76,69 @@ impl Monitor {
             physical_width: self.rect.width.max(0) as u32,
             physical_height: self.rect.height.max(0) as u32,
             display_count: count,
+            display_name: None,
         }
     }
 
     pub fn pixels(self, dips: u16) -> i32 {
         ((u64::from(dips) * u64::from(self.dpi) + 48) / 96).min(i32::MAX as u64) as i32
+    }
+}
+
+pub fn return_point(
+    monitors: &[Monitor],
+    entry: (i32, i32),
+    seam: Option<Seam>,
+    position: Option<u16>,
+) -> Option<(i32, i32)> {
+    if let Some((seam, pos)) = seam
+        .zip(position)
+        .filter(|(s, _)| monitors.contains(&s.monitor))
+    {
+        return Some(seam.restore(pos));
+    }
+    let contains = |r: Rect, (x, y): (i32, i32)| {
+        x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+    };
+    let r = monitors
+        .iter()
+        .find(|m| contains(m.rect, entry))
+        .or_else(|| monitors.iter().find(|m| contains(m.rect, (0, 0))))?
+        .rect;
+    Some((r.x + r.width / 2, r.y + r.height / 2))
+}
+
+#[derive(Default)]
+pub struct Pressure {
+    sample: Option<(Seam, u128, std::time::Instant, std::time::Instant, i32)>,
+}
+
+impl Pressure {
+    pub fn reset(&mut self) {
+        self.sample = None;
+    }
+    pub fn push(
+        &mut self,
+        seam: Seam,
+        peer: u128,
+        delta: i32,
+        now: std::time::Instant,
+        settings: &EdgeSettings,
+    ) -> bool {
+        use std::time::Duration;
+        let previous = self.sample.filter(|(s, p, _, last, _)| {
+            *s == seam && *p == peer && now.duration_since(*last) <= Duration::from_millis(300)
+        });
+        if delta <= 0 {
+            self.sample = previous.filter(|_| delta >= -seam.monitor.pixels(2));
+            return false;
+        }
+        let (_, _, first, _, total) = previous.unwrap_or((seam, peer, now, now, 0));
+        let total = total.saturating_add(delta);
+        self.sample = Some((seam, peer, first, now, total));
+        !settings.resistance
+            || (now.duration_since(first) >= Duration::from_millis(u64::from(settings.dwell_ms))
+                && total >= seam.monitor.pixels(settings.push_dp))
     }
 }
 
@@ -207,7 +265,7 @@ pub fn sample(
         let corner = monitor.pixels(settings.corner_dp);
         let mut low = start + corner;
         let mut high = finish - 1 - corner;
-        if !(0..=monitor.pixels(2)).contains(&distance) || along < low || along > high {
+        if !(0..=monitor.pixels(4)).contains(&distance) || along < low || along > high {
             return None;
         }
         for other in monitors.iter().filter(|other| **other != monitor) {
@@ -461,7 +519,39 @@ mod tests {
         assert!(sample(&[left, right], &settings, (-1, 100)).is_none());
         assert!(sample(&[left, right], &settings, (-1, 2140)).is_none());
         let (seam, along) = sample(&[left, right], &settings, (-3, 1500)).unwrap();
-        assert_eq!(seam.restore(seam.encode(along)), (-17, 1500));
+        assert_eq!(
+            return_point(
+                &[left, right],
+                (-3, 1500),
+                Some(seam),
+                Some(seam.encode(along))
+            ),
+            Some((-17, 1500))
+        );
+        assert_eq!(
+            return_point(&[left, right], (-3, 1500), Some(seam), None),
+            Some((-1920, 1080))
+        );
+        let mut pressure = Pressure::default();
+        let start = std::time::Instant::now();
+        for (ms, x, y, dx, fire) in [
+            (0, -1, 1500, 8, false),
+            (65, -5, 1506, -2, false),
+            (92, -4, 1516, 0, false),
+            (124, -1, 1517, 8, true),
+        ] {
+            let (edge, _) = sample(&[left, right], &settings, (x, y)).unwrap();
+            assert_eq!(
+                pressure.push(
+                    edge,
+                    0,
+                    dx,
+                    start + std::time::Duration::from_millis(ms),
+                    &settings
+                ),
+                fire
+            );
+        }
     }
 
     #[test]

@@ -85,6 +85,7 @@ fn all_wire_messages_round_trip() {
             physical_width: 3840,
             physical_height: 2160,
             display_count: 2,
+            display_name: None,
         }),
         Message::Ping(9),
         Message::Pong(9),
@@ -158,12 +159,23 @@ fn screen_info_rejects_invalid_dimensions_scale_and_truncation() {
         physical_width: 3840,
         physical_height: 2160,
         display_count: 2,
+        display_name: None,
     };
     let frame = |info| Frame {
         seq: 1,
         epoch: 0,
         message: Message::ScreenInfo(info),
     };
+    let named = wire::ScreenInfo {
+        display_name: Some("内置视网膜显示器".to_owned().try_into().unwrap()),
+        ..valid
+    };
+    assert_eq!(named.for_peer(false), valid);
+    let mut named_bytes = frame(named).encode().unwrap();
+    assert_eq!(Frame::decode(&named_bytes), Ok(frame(named)));
+    *named_bytes.last_mut().unwrap() = 0xff;
+    assert_eq!(Frame::decode(&named_bytes), Err(Error::Value));
+    assert!(wire::ScreenName::try_from("屏".repeat(22)).is_err());
     let bytes = frame(valid).encode().unwrap();
     assert_eq!(Frame::decode(&bytes), Ok(frame(valid)));
     let payload = 4 + wire::HEADER_LEN;

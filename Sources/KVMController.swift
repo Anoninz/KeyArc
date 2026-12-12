@@ -78,6 +78,7 @@ final class KVMController {
     private var sequence: UInt64 = 0
     private var topology = KVMTopology(displays: [], side: .right, corners: 24)
     private var topologyGeneration: UInt32 = 0
+    private var displayNames: [CGDirectDisplayID: String] = [:]
     private var backingScales: [CGDirectDisplayID: CGFloat] = [:]
     private var displayPixelSizes: [CGDirectDisplayID: CGSize] = [:]
     private var topologyRefreshAt: UInt64 = 0
@@ -325,11 +326,12 @@ final class KVMController {
         registerEmergency(inputSettings.hotkeys.emergency)
         displayCallbackInstalled = CGDisplayRegisterReconfigurationCallback(
             Self.displayChanged, Unmanaged.passUnretained(self).toOpaque()) == .success
-        let scales = Self.readBackingScales()
+        let (scales, names) = Self.readScreenDetails()
         queue.async { [self] in
             guard !stopping, handle == nil, KeyArcCoreBridge.isCompatible else { return }
             settings = inputSettings
             backingScales = scales
+            displayNames = names
             rebuildTopology()
             do { try open(folder) }
             catch {
@@ -438,22 +440,35 @@ final class KVMController {
 
     func screenParametersChanged() {
         if !displayCallbackInstalled { displaysChanged(beginning: false) }
-        let scales = Self.readBackingScales()
+        let (scales, names) = Self.readScreenDetails()
         queue.async { [self] in
-            guard backingScales != scales else { return }
+            guard backingScales != scales || displayNames != names else { return }
             backingScales = scales
+            displayNames = names
             advertisedGeneration = 0
         }
     }
 
-    private static func readBackingScales() -> [CGDirectDisplayID: CGFloat] {
+    static func wireName(_ name: String) -> String {
+        let clean = name.components(separatedBy: .controlCharacters).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        var value = ""
+        for character in clean {
+            if value.utf8.count + character.utf8.count > 64 { break }
+            value.append(character)
+        }
+        return value
+    }
+
+    private static func readScreenDetails() -> ([CGDirectDisplayID: CGFloat], [CGDirectDisplayID: String]) {
+        var names: [CGDirectDisplayID: String] = [:]
         var result: [CGDirectDisplayID: CGFloat] = [:]
         for screen in NSScreen.screens {
             if let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
                 result[displayID.uint32Value] = screen.backingScaleFactor
+                names[displayID.uint32Value] = screen.localizedName
             }
         }
-        return result
+        return (result, names)
     }
 
     private func displaysChanged(beginning: Bool) {
@@ -513,10 +528,7 @@ final class KVMController {
             }
         }
         let point = target.flatMap { live.project($0) } ?? capture.flatMap { state -> CGPoint? in
-            if let seam = state.seam, live.displays.contains(seam.display) {
-                return live.project(seam.decode(position ?? seam.encode(state.entry)))
-            }
-            return live.project(state.entry)
+            live.returnPoint(entry: state.entry, seam: state.seam, position: position, primary: CGMainDisplayID())
         }
         let ok = cursor.restore(point: point, fallbackDisplay: CGMainDisplayID(), validDisplays: Set(live.displays.map(\.id)))
         if cursor.owner == .local {
@@ -596,6 +608,8 @@ final class KVMController {
         let config = InputRouter.Switching(emergency: settings.hotkeys.emergency,
             shortcuts: Self.targetShortcuts(settings.hotkeys.targets, enabled: enabled && settings.controls, coreAvailable: handle != nil),
             edge: settings.edge, topology: switchingTopology, edgePeer: enabled && lastReady ? peer : nil, routes: routes,
+            names: trusted.mapValues { $0["displayName"] as? String ?? "" }.merging(
+                settings.devices.mapValues(\.alias).filter { !$0.value.isEmpty }, uniquingKeysWith: { _, alias in alias }),
             generation: topologyGeneration)
         router.setSwitching(config) { [weak self] intent in
             guard let self else { return }
@@ -642,7 +656,7 @@ final class KVMController {
         topology.displays.map { display in
             let physical = displayPixelSizes[display.id] ?? .zero
             let rect = display.rect
-            return ["id": display.stableID, "rect": [rect.minX, rect.minY, rect.width, rect.height],
+            return ["id": display.stableID, "displayName": displayNames[display.id] ?? "", "rect": [rect.minX, rect.minY, rect.width, rect.height],
                     "physicalSize": [Int(physical.width), Int(physical.height)],
                     "scalePercent": Int(((backingScales[display.id] ?? 1) * 100).rounded()),
                     "primary": display.id == CGMainDisplayID(), "rotation": CGDisplayRotation(display.id)]
@@ -656,10 +670,13 @@ final class KVMController {
         } ?? 1
         var displayCount: UInt32 = 0
         _ = CGGetOnlineDisplayList(0, nil, &displayCount)
-        return ["screenGen": generation, "logicalWidth": Int(display.rect.width.rounded()),
+        var info: [String: Any] = ["screenGen": generation, "logicalWidth": Int(display.rect.width.rounded()),
                 "logicalHeight": Int(display.rect.height.rounded()), "scalePercent": Int((scale * 100).rounded()),
                 "physicalWidth": Int(physical.width), "physicalHeight": Int(physical.height),
                 "displayCount": max(displayCount, 1)]
+        let name = Self.wireName(displayNames[display.id] ?? "")
+        if !name.isEmpty { info["displayName"] = name }
+        return info
     }
 
     private func updateReadiness() {
@@ -933,6 +950,7 @@ final class KVMController {
                         configRequests.removeValue(forKey: action.request_id)?(nil)
                     } else if state["trusted"] != nil {
                         devices = state
+                        updateSwitching()
                         publishKVM()
                         if pending[action.request_id] != nil {
                             var data = state

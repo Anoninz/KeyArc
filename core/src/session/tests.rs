@@ -637,6 +637,98 @@ fn receiver_only_emergency_return_revokes_lease_and_releases_injected_keys() {
 }
 
 #[test]
+fn both_to_receiver_reconnects_from_previously_passive_peer() {
+    let mut a = TestMachine::new(Role::Both);
+    let mut b = TestMachine::new(Role::Both);
+    let id = begin_pair(&mut a, &mut b);
+    b.engine
+        .command(2, Command::Approve { id, allow: true }, Instant::now());
+    assert!(b.engine.reconnect.contains_key(&a.id));
+    // Simulate a passive side without a dial record. The manual address
+    // substitutes for mDNS on this ephemeral loopback listener.
+    b.engine.reconnect.clear();
+    b.engine
+        .config
+        .devices
+        .entry(a.id)
+        .or_default()
+        .manual_endpoints
+        .push(a.engine.listening().unwrap().to_string());
+    pump_until(&mut a, &mut b, |a, b| {
+        a.engine.snapshot().peer_ready && b.engine.snapshot().peer_ready
+    });
+    assert!(b.engine.reconnect.is_empty());
+    let patch = serde_json::from_value(serde_json::json!({"role":"receiver"})).unwrap();
+    assert_eq!(
+        a.engine
+            .apply_settings(a.engine.config.revision, patch, Instant::now()),
+        Outcome::Ok
+    );
+    a.engine.platform_changed(true, false, 2, Instant::now());
+    pump_until(&mut a, &mut b, |a, b| {
+        a.engine.snapshot().state == SessionState::Ready
+            && b.engine.snapshot().peer_ready
+            && b.engine
+                .links
+                .iter()
+                .any(|l| l.dialer() && l.ready_since.is_some())
+    });
+    test_switch(&mut b, a.id, 3);
+    check_lease(&mut b, &mut a, 3, 1);
+}
+
+#[test]
+fn both_to_receiver_with_discovery_and_legacy_screen_metadata() {
+    let mut a = TestMachine::new(Role::Both);
+    let mut b = TestMachine::new(Role::Both);
+    b.engine.extensions &= !wire::SCREEN_NAME;
+    let address = a.engine.listening().unwrap();
+    b.engine.candidates.update(
+        "a.local.".into(),
+        crate::discovery::Candidate {
+            id: a.id,
+            name: "A".into(),
+            role: "both".into(),
+            major: wire::MAJOR,
+            addresses: vec![address],
+        },
+        Instant::now(),
+    );
+    let id = begin_pair(&mut a, &mut b);
+    b.engine
+        .command(2, Command::Approve { id, allow: true }, Instant::now());
+    pump_until(&mut a, &mut b, |a, b| {
+        a.engine.snapshot().peer_ready && b.engine.snapshot().peer_ready
+    });
+    let patch = serde_json::from_value(serde_json::json!({"role":"receiver"})).unwrap();
+    assert_eq!(
+        a.engine
+            .apply_settings(a.engine.config.revision, patch, Instant::now()),
+        Outcome::Ok
+    );
+    assert_eq!(a.engine.listening(), Some(address));
+    a.engine.platform_changed(true, false, 2, Instant::now());
+    let info = wire::ScreenInfo {
+        screen_gen: 2,
+        logical_width: 1920,
+        logical_height: 1080,
+        scale_percent: 200,
+        physical_width: 3840,
+        physical_height: 2160,
+        display_count: 1,
+        display_name: Some("Studio Display".to_string().try_into().unwrap()),
+    };
+    a.engine.screen_changed(info);
+    pump_until(&mut a, &mut b, |a, b| {
+        a.engine.snapshot().state == SessionState::Ready
+            && b.engine.snapshot().peer_ready
+            && b.engine.snapshot().peer_screen == Some(info.for_peer(false))
+    });
+    test_switch(&mut b, a.id, 3);
+    check_lease(&mut b, &mut a, 3, 1);
+}
+
+#[test]
 fn both_roles_reuse_one_tls_session_for_either_direction_and_report_logical_screen() {
     let mut a = TestMachine::new(Role::Both);
     let mut b = TestMachine::new(Role::Both);
@@ -648,6 +740,7 @@ fn both_roles_reuse_one_tls_session_for_either_direction_and_report_logical_scre
         physical_width: 3840,
         physical_height: 2160,
         display_count: 2,
+        display_name: Some("Studio Display".to_string().try_into().unwrap()),
     };
     b.engine.screen_changed(screen);
     pair_roles(&mut a, &mut b);
@@ -663,6 +756,7 @@ fn both_roles_reuse_one_tls_session_for_either_direction_and_report_logical_scre
     assert_eq!(snapshot["peerScreen"]["scalePercent"], 200);
     assert_eq!(snapshot["peerScreen"]["physicalWidth"], 3840);
     assert_eq!(snapshot["peerScreen"]["displayCount"], 2);
+    assert_eq!(snapshot["peerScreen"]["displayName"], "Studio Display");
 
     let a_id = a.id;
     let b_id = b.id;

@@ -228,32 +228,30 @@ pub(crate) struct Discovery {
 impl Discovery {
     pub fn start(id: Uuid, name: &str, role: Role, port: u16) -> Result<Self, mdns_sd::Error> {
         let daemon = ServiceDaemon::new()?;
-        let result = (|| {
-            let events = daemon.browse(SERVICE_TYPE)?;
-            let end = name.floor_char_boundary(63);
-            let instance = &name[..end];
-            let host = format!("keyarc-{}.local.", id.simple());
-            let properties = [
-                ("id", id.to_string()),
-                ("v", wire::MAJOR.to_string()),
-                ("role", role.name().into()),
-            ];
-            let registration =
-                ServiceInfo::new(SERVICE_TYPE, instance, &host, "", port, &properties[..])?;
-            daemon.register(registration.enable_addr_auto())?;
-            Ok(events)
-        })();
-        match result {
-            Ok(events) => Ok(Self {
-                daemon,
-                events,
-                own: id,
-            }),
-            Err(error) => {
-                let _ = daemon.shutdown();
-                Err(error)
-            }
-        }
+        let events = daemon.browse(SERVICE_TYPE).inspect_err(|_| {
+            let _ = daemon.shutdown();
+        })?;
+        let service = Self {
+            daemon,
+            events,
+            own: id,
+        };
+        service.advertise(name, role, port)?;
+        Ok(service)
+    }
+
+    pub fn advertise(&self, name: &str, role: Role, port: u16) -> Result<(), mdns_sd::Error> {
+        let id = self.own;
+        let instance = &name[..name.floor_char_boundary(63)];
+        let host = format!("keyarc-{}.local.", id.simple());
+        let properties = [
+            ("id", id.to_string()),
+            ("v", wire::MAJOR.to_string()),
+            ("role", role.name().into()),
+        ];
+        let registration =
+            ServiceInfo::new(SERVICE_TYPE, instance, &host, "", port, &properties[..])?;
+        self.daemon.register(registration.enable_addr_auto())
     }
 
     pub fn drain(&self, candidates: &mut Candidates, now: Instant) {

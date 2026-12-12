@@ -102,6 +102,7 @@ final class InputRouter {
         var topology = KVMTopology(displays: [], side: .right, corners: 24)
         var edgePeer: String?
         var routes: [KVMTopology.Route] = []
+        var names: [String: String] = [:]
         var generation: UInt32 = 0
     }
 
@@ -118,12 +119,50 @@ final class InputRouter {
     private var switchKeys = Presses()
     private var emergencyKeys = Presses()
     private var pressure = KVMEdgePressure()
+    private let cueCancelled = Atomic(false)
+    private let cueGeneration = Atomic<UInt64>(0)
+    private var cuePoint: CGPoint?
+    private var cueVisible = false
+    private var overlay: KVMEdgeOverlay? // main queue only
+
+    private func cancelCue() {
+        pressure.cancel()
+        cuePoint = nil
+        guard cueVisible else { return }
+        cueVisible = false
+        _ = cueGeneration.wrappingAdd(1, ordering: .acquiringAndReleasing)
+        DispatchQueue.main.async { [weak self] in self?.overlay?.dismiss() }
+    }
+
+    private func flushCue() {
+        guard let point = cuePoint, let seam = pressure.activeSeam else { return }
+        cuePoint = nil
+        guard let peer = switching.routes.first(where: { $0.seam == seam })?.target ?? switching.edgePeer else {
+            cancelCue()
+            return
+        }
+        let name = switching.names[peer] ?? ""
+        let progress = pressure.progress
+        let token = cueGeneration.wrappingAdd(1, ordering: .acquiringAndReleasing).newValue
+        let timestamp = DispatchTime.now().uptimeNanoseconds
+        cueVisible = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.cueGeneration.load(ordering: .acquiring) == token,
+                  DispatchTime.now().uptimeNanoseconds &- timestamp < 300_000_000 else { return }
+            if self.overlay == nil { self.overlay = KVMEdgeOverlay() }
+            self.overlay?.show(seam, point: point, progress: progress, name: name)
+        }
+    }
     private var intent: SwitchIntent?
     private var didRequestSwitch: (SwitchIntent) -> Void = { _ in }
 
     func setSwitching(_ value: Switching, onSwitch: @escaping (SwitchIntent) -> Void) {
         targetShortcutsEnabled.store(!value.shortcuts.isEmpty, ordering: .releasing)
         onOwnerAsync {
+            if self.switching.generation != value.generation || !value.edge.enabled ||
+                self.switching.edgePeer != value.edgePeer || self.switching.routes != value.routes {
+                self.cancelCue()
+            }
             if self.switching.generation != value.generation { self.pressure = KVMEdgePressure() }
             self.switching = value
             self.didRequestSwitch = onSwitch
@@ -132,6 +171,7 @@ final class InputRouter {
 
     func invalidateCapture() {
         captureAllowed.store(false, ordering: .releasing)
+        if !testing { cueCancelled.store(true, ordering: .releasing); tap.signalWork() }
     }
 
     private func requestSwitch(_ target: String, seam: KVMTopology.Seam? = nil, position: UInt16 = 0) {
@@ -265,6 +305,7 @@ final class InputRouter {
                 self.gestures.cancel()
             }
             if self.settings.reverseScroll && !settings.reverseScroll { self.scroll.forgetSenders() }
+            if !listen || !canPost || settings.recordingShortcut { self.cancelCue() }
             self.settings = settings
             self.keyboard.rules = settings.rules
             self.gestures.actions = settings.gestureActions
@@ -294,6 +335,7 @@ final class InputRouter {
     func prepare(_ lease: Lease) -> Bool {
         onOwner {
             guard self.mode == .local, self.testing || self.tap.isRunning else { return false }
+            self.cancelCue()
             if !self.testing { self.flush() }
             self.keyboard.releasePressedKeys(post: !self.testing)
             self.gestures.cancel()
@@ -334,6 +376,7 @@ final class InputRouter {
 
     func stop(canPost: Bool) {
         onOwner {
+            self.cancelCue()
             if !self.testing { self.flush() }
             self.returnLocal()
             self.keyboard.releasePressedKeys(post: canPost && !self.testing)
@@ -381,17 +424,23 @@ final class InputRouter {
         case .local: break
         }
 
-        if !settings.recordingShortcut && (type == .mouseMoved || draggedButton(event, type: type) != nil) {
+        if !settings.recordingShortcut && (switching.edgePeer != nil || !switching.routes.isEmpty) &&
+            (type == .mouseMoved || draggedButton(event, type: type) != nil) {
             let delta = CGPoint(x: event.getDoubleValueField(.mouseEventDeltaX),
                                 y: event.getDoubleValueField(.mouseEventDeltaY))
             let dragging = (0..<5).contains { physical[Self.mouseOffset + $0] }
-            if let seam = pressure.move(point: event.location, delta: delta, dragging: dragging,
-                    at: event.timestamp / 1_000_000, topology: switching.topology, settings: switching.edge) {
+            let seam = pressure.move(point: event.location, delta: delta, dragging: dragging,
+                    at: event.timestamp / 1_000_000, topology: switching.topology, settings: switching.edge)
+            if let seam {
                 if let route = switching.routes.first(where: { $0.seam == seam }) {
                     requestSwitch(route.target, seam: seam, position: route.position(event.location))
                 } else if let peer = switching.edgePeer {
                     requestSwitch(peer, seam: seam, position: seam.encode(event.location))
                 }
+            }
+            if !testing && (pressure.activeSeam != nil || cueVisible || cuePoint != nil) {
+                cuePoint = event.location
+                tap.signalWork()
             }
         }
 
@@ -589,6 +638,10 @@ final class InputRouter {
     }
 
     private func flush() {
+        if cueCancelled.exchange(false, ordering: .acquiringAndReleasing) { cancelCue() }
+        if cuePoint != nil {
+            if pressure.activeSeam == nil { cancelCue() } else { flushCue() }
+        }
         if let intent {
             self.intent = nil
             didRequestSwitch(intent)
