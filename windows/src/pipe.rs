@@ -24,10 +24,17 @@ use windows_sys::Win32::{
     System::{Console::*, Pipes::*, Threading::*},
 };
 
+// Synchronous CreateFileW opens can request attribute reads even with zero
+// explicit data access. Never grant GENERIC_WRITE: FILE_APPEND_DATA aliases
+// FILE_CREATE_PIPE_INSTANCE on a named pipe.
+const CLIENT_ACCESS: u32 = SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_WRITE_DATA;
+const _: () = assert!(CLIENT_ACCESS & FILE_CREATE_PIPE_INSTANCE == 0);
+
 #[derive(PartialEq, Eq)]
 pub struct Principal {
     user: String,
     pub logon: String,
+    session: u32,
 }
 
 fn sid_string(sid: PSID) -> io::Result<String> {
@@ -64,6 +71,7 @@ impl Principal {
     fn token(token: HANDLE) -> io::Result<Self> {
         let user = token_info(token, TokenUser)?;
         let logon = token_info(token, TokenLogonSid)?;
+        let session = token_info(token, TokenSessionId)?;
         if user.len() * size_of::<usize>() < size_of::<TOKEN_USER>()
             || logon.len() * size_of::<usize>() < size_of::<TOKEN_GROUPS>()
         {
@@ -77,6 +85,7 @@ impl Principal {
         Ok(Self {
             user: sid_string(user.User.Sid)?,
             logon: sid_string(logon.Groups[0].Sid)?,
+            session: session[0] as u32,
         })
     }
 
@@ -94,7 +103,11 @@ impl Principal {
     }
 
     fn pipe_name(&self) -> Vec<u16> {
-        wide(&format!(r"\\.\pipe\KeyArc.{}", self.logon))
+        let name = format!(r"\\.\pipe\KeyArc.{}", self.logon);
+        // Never connect a native test to the user's running GUI.
+        #[cfg(test)]
+        let name = format!("{name}.test.{}", std::process::id());
+        wide(&name)
     }
 
     fn verify_server(&self, pipe: HANDLE) -> bool {
@@ -174,7 +187,10 @@ impl Drop for Server {
 
 fn create(principal: &Principal) -> io::Result<Handle> {
     let mut descriptor = ptr::null_mut();
-    let sddl = wide(&format!("D:P(A;;0x00100003;;;{})", principal.logon));
+    let sddl = wide(&format!(
+        "D:P(A;;0x{CLIENT_ACCESS:08x};;;{})",
+        principal.logon
+    ));
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -377,14 +393,14 @@ fn write(handle: HANDLE, data: &[u8]) -> bool {
     true
 }
 
-fn connect(principal: &Principal) -> Option<Handle> {
+fn connect(principal: &Principal) -> io::Result<Handle> {
     let name = principal.pipe_name();
     let deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < deadline {
+    loop {
         let pipe = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                FILE_READ_DATA | FILE_WRITE_DATA | 0x0010_0000,
+                CLIENT_ACCESS,
                 0,
                 ptr::null(),
                 OPEN_EXISTING,
@@ -394,11 +410,63 @@ fn connect(principal: &Principal) -> Option<Handle> {
         };
         if pipe != INVALID_HANDLE_VALUE {
             let pipe = Handle(pipe);
-            return principal.verify_server(pipe.0).then_some(pipe);
+            return principal
+                .verify_server(pipe.0)
+                .then_some(pipe)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Pipe server identity mismatch",
+                    )
+                });
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_PIPE_BUSY | ERROR_FILE_NOT_FOUND)
+        ) || Instant::now() >= deadline
+        {
+            return Err(error);
         }
         thread::sleep(Duration::from_millis(25));
     }
-    None
+}
+
+fn exchange(request: &Request) -> Value {
+    let pipe = match Principal::current().and_then(|principal| connect(&principal)) {
+        Ok(pipe) => pipe,
+        Err(error) => {
+            let exit = match error.kind() {
+                io::ErrorKind::PermissionDenied => 4,
+                io::ErrorKind::NotFound => 3,
+                _ if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => 6,
+                _ => 1,
+            };
+            let mut response = request.response(exit, json!({}));
+            if exit != 3 {
+                response["error"]["message"] = json!(format!("Local IPC: {error}"));
+                response["error"]["win32"] = json!(error.raw_os_error());
+            }
+            return response;
+        }
+    };
+    let timeout = match request.cmd.as_str() {
+        "pair" => Duration::from_secs(65),
+        "switch" => Duration::from_millis(3500),
+        _ => Duration::from_secs(2),
+    };
+    let deadline = Instant::now() + timeout;
+    if !line(request).is_some_and(|bytes| write(pipe.0, &bytes)) {
+        return request.response(6, json!({}));
+    }
+    match read_line(pipe.0, deadline).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    {
+        Some(value) if value["v"] == 1 && value["id"] == request.id && value["ok"].is_boolean() => {
+            value
+        }
+        Some(_) => request.response(8, json!({})),
+        None => request.response(6, json!({})),
+    }
 }
 
 pub fn cli(args: &[String]) -> i32 {
@@ -414,35 +482,8 @@ pub fn cli(args: &[String]) -> i32 {
     };
     let response = if args.len() > 2 || request.validate().is_err() {
         request.response(2, json!({}))
-    } else if let Some(pipe) = Principal::current()
-        .ok()
-        .and_then(|principal| connect(&principal))
-    {
-        let deadline = Instant::now()
-            + if request.cmd == "pair" {
-                Duration::from_secs(65)
-            } else if request.cmd == "switch" {
-                Duration::from_millis(3500)
-            } else {
-                Duration::from_secs(2)
-            };
-        if line(&request).is_some_and(|bytes| write(pipe.0, &bytes)) {
-            match read_line(pipe.0, deadline)
-                .and_then(|value| serde_json::from_slice::<Value>(&value).ok())
-            {
-                Some(value)
-                    if value["v"] == 1 && value["id"] == request.id && value["ok"].is_boolean() =>
-                {
-                    value
-                }
-                Some(_) => request.response(8, json!({})),
-                None => request.response(6, json!({})),
-            }
-        } else {
-            request.response(6, json!({}))
-        }
     } else {
-        request.response(3, json!({}))
+        exchange(&request)
     };
     let exit = if response["ok"] == true {
         0
@@ -474,4 +515,45 @@ pub fn cli(args: &[String]) -> i32 {
         }
     }
     exit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_pipe_round_trips_status_and_doctor() {
+        let mut server =
+            Server::start(Principal::current().expect("server token")).expect("CreateNamedPipeW");
+        let commands = ["status", "doctor", "status"];
+        thread::scope(|scope| {
+            let jobs = &mut server.requests;
+            // Only the application handler is substituted. A Job can arrive
+            // here only after reading the pipe and verifying the thread token.
+            scope.spawn(move || {
+                for cmd in commands {
+                    let job = jobs
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("authenticated job");
+                    assert_eq!(job.request.cmd, cmd);
+                    assert!(job.live.load(Ordering::Acquire));
+                    job.reply
+                        .send(job.request.response(0, json!({"cmd":cmd,"name":"键芒"})))
+                        .unwrap();
+                }
+            });
+            for (i, cmd) in commands.into_iter().enumerate() {
+                let request = Request {
+                    v: 1,
+                    id: format!("native-{i}"),
+                    cmd: cmd.into(),
+                    args: Args::default(),
+                };
+                assert_eq!(
+                    exchange(&request),
+                    request.response(0, json!({"cmd":cmd,"name":"键芒"}))
+                );
+            }
+        });
+    }
 }
