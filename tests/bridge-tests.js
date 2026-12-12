@@ -185,6 +185,22 @@ for (const source of ["设备共享尚未开启，开启后将自动搜索同一
 }
 console.log("PASS setup guide markup, scenario copy, and complete English translations");
 
+assert.equal(page.match(/class="status-chip" disabled/g).length, 4);
+assert.match(page, /button: \$\("#sharing-status"\), page: "sharing", target: "#sharing-title"/);
+const sharingStatus = runInNewContext("(" + page.match(/function sharingStatus\(kvm\) \{[\s\S]*?\n  \}/)[0] + ")");
+const enabled = { config: { enabled: true } };
+for (const [kvm, state, label] of [
+  [{}, "paused", "未开启"], [enabled, "standby", "待命"],
+  [{ ...enabled, deviceStates: { win: { session: "ready" } } }, "active", "已连接在线"],
+  [{ ...enabled, needsPermission: true }, "listener", "需要处理"],
+]) {
+  assert.deepEqual([...sharingStatus(kvm)], [state, label]);
+  assert.ok(english[label]);
+}
+assert.match(page, /!windows && Boolean\(kvm.diagnostics\?\.universalControlActive/);
+assert.ok(english["打开显示器设置"]);
+console.log("PASS sharing sidebar states and Universal Control guidance");
+
 const sharingSource = readFileSync(resolve(root, "Resources/sharing.js"), "utf8");
 const sharing = require("../Resources/sharing.js");
 const sharingMarkup = page.slice(page.indexOf('id="sharing-page"'), page.indexOf('id="settings-page"'));

@@ -210,6 +210,12 @@ impl<B: Backend, J: Journal> Injector<B, J> {
         }
     }
 
+    pub fn return_cue(&self, settings: &keyarc_core::config::EdgeSettings) -> Option<(u8, f32)> {
+        self.return_edges
+            .iter()
+            .find_map(|edge| edge.progress(settings).map(|p| (edge.edge, p)))
+    }
+
     pub fn apply_with_edge(
         &mut self,
         action: PlatformAction,
@@ -369,6 +375,21 @@ impl ReturnEdge {
         }
     }
 
+    pub fn progress(&self, settings: &keyarc_core::config::EdgeSettings) -> Option<f32> {
+        let (first, last, total) = self.pressure?;
+        let time = if settings.dwell_ms == 0 {
+            1.0
+        } else {
+            (last - first) as f32 / settings.dwell_ms as f32
+        };
+        let distance = if settings.push_dp == 0 {
+            1.0
+        } else {
+            total as f32 / settings.push_dp as f32
+        };
+        Some((time.min(1.0) + distance.min(1.0)) * 0.5)
+    }
+
     pub fn sample(
         &mut self,
         input: EdgeSample,
@@ -425,6 +446,7 @@ impl ReturnEdge {
         {
             return None;
         }
+        self.pressure = None;
         self.locked = true;
         Some(position)
     }

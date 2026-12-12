@@ -8,7 +8,39 @@ import Darwin
 import Synchronization
 import SystemConfiguration
 
+enum UniversalControl {
+    static func matches(_ transport: String?) -> Bool { transport == "UniversalControl" }
+
+    // Read registry properties only. Never open HID devices or monitor input.
+    static func active() -> Bool {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &iterator) == KERN_SUCCESS else { return false }
+        defer { IOObjectRelease(iterator) }
+        while true {
+            let device = IOIteratorNext(iterator)
+            guard device != 0 else { return false }
+            defer { IOObjectRelease(device) }
+            let value = IORegistryEntryCreateCFProperty(device, kIOHIDTransportKey as CFString, kCFAllocatorDefault, 0)
+            if matches(value?.takeRetainedValue() as? String) { return true }
+        }
+    }
+
+    static func isMac(_ record: [String: Any]) -> Bool {
+        if let platform = record["platform"] as? String { return platform == "macos" }
+        let name = (record["displayName"] ?? record["name"]) as? String ?? ""
+        return name.range(of: #"(?i)\b(i?mac(book|mini|pro|studio)?|macos)\b"#, options: .regularExpression) != nil
+    }
+}
+
 final class KVMController {
+    private var universalControlActive = false
+    private var nextHIDCheck: UInt64 = 0
+    private var knownMacs = Set<String>()
+    private var returnOverlay: KVMEdgeOverlay? // main thread
+    private let cueToken = Atomic<UInt64>(0)
+    private var showingReturnCue = false
+    var capturePanelOpen: Bool { captureWindow.isOpen } // main thread
+
     private struct Settings: Decodable {
         struct Keys: Decodable {
             enum CodingKeys: String, CodingKey { case emergency = "return", targets = "switch" }
@@ -212,6 +244,8 @@ final class KVMController {
          "interactive": inactive.isEmpty, "listener": snapshot["listening"] ?? NSNull(),
          "network": path.currentPath.status == .satisfied,
          "nativeCaptureWindow": capturePolicy.rawValue,
+         "universalControlActive": universalControlActive,
+         "otherMac": !knownMacs.isEmpty || discovered.contains(where: UniversalControl.isMac) || trusted.values.contains(where: UniversalControl.isMac),
          "tlsPins": snapshot["trustError"] as? Bool == true ? "invalid" : "available",
          "cursorOwner": cursor.owner.rawValue, "warpFailed": cursor.warpFailed,
          "discovery": Self.discoveryReady(enabled: enabled && (editorConfig["discovery"] as? [String: Bool])?["mdns"] != false, listening: snapshot["listening"],
@@ -514,6 +548,7 @@ final class KVMController {
             for _ in 0..<3 where cursor.owner != .local { _ = restore(position: nil) }
             return handle
         }
+        returnOverlay?.dismiss()
         captureWindow.close()
         guard let core else { return }
         _ = keyarc_core_stop(core)
@@ -529,6 +564,7 @@ final class KVMController {
     }
 
     private func revoke(reason: String? = nil) {
+        updateReturnCue()
         if let reason { lastError = reason }
         _ = restore(position: nil)
         _ = send(["cmd": "return"])
@@ -729,11 +765,28 @@ final class KVMController {
         }
     }
 
+    private func updateReturnCue(show: Bool = false) {
+        let cue = show ? injector.returnCue : nil
+        guard cue != nil || showingReturnCue else { return }
+        showingReturnCue = cue != nil
+        let token = cueToken.wrappingAdd(1, ordering: .acquiringAndReleasing).newValue
+        let peer = snapshot["peer"] as? String ?? ""
+        let alias = settings.devices[peer]?.alias ?? ""
+        let name = alias.isEmpty ? trusted[peer]?["displayName"] as? String ?? "" : alias
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.cueToken.load(ordering: .acquiring) == token else { return }
+            guard let cue else { self.returnOverlay?.dismiss(); return }
+            if self.returnOverlay == nil { self.returnOverlay = KVMEdgeOverlay() }
+            self.returnOverlay?.show(cue.seam, point: cue.point, progress: cue.progress, name: name)
+        }
+    }
+
     private func localYield(_ generation: UInt64) {
         guard let handle, !stopping else { return }
         var signal = KeyArcKvmPlatformResult(generation: generation, action_id: 0, epoch: 0,
                                              screen_gen: 0, flags: 0, tag: 2, reserved: 0)
         guard keyarc_core_platform_result(handle, &signal) == 0 else { return }
+        updateReturnCue()
         if canRelease { injector.releaseIfCurrent(generation) }
         nextStatus = 0
     }
@@ -757,6 +810,9 @@ final class KVMController {
             return
         }
         let (ok, returned) = injector.apply(action, topology: topology, settings: settings.edge, at: now)
+        if !ok || action.tag == 5 || action.c == 2 || action.c == 3 {
+            updateReturnCue(show: ok && action.tag == 4 && action.c == 3 && returned == nil)
+        }
         acknowledge(action, ok)
         if !ok { advertisedGeneration = 0 }
         if let (side, position) = returned {
@@ -891,6 +947,17 @@ final class KVMController {
         guard let handle else { return }
         let now = KVMIPC.now()
         if !stopping {
+            if now >= nextHIDCheck {
+                nextHIDCheck = now + 5000
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    let active = UniversalControl.active()
+                    self?.queue.async { [weak self] in
+                        guard let self, !self.stopping, self.universalControlActive != active else { return }
+                        self.universalControlActive = active
+                        self.publishKVM()
+                    }
+                }
+            }
             if topologyRefreshAt != 0 && now >= topologyRefreshAt {
                 topologyRefreshAt = 0
                 rebuildTopology()
@@ -941,6 +1008,7 @@ final class KVMController {
                 let peer = try? JSONDecoder().decode(UUID.self, from: Data(pollBuffer.prefix(required)))
                 acquire(action, adjacent: peer?.uuidString.lowercased())
             case 7:
+                updateReturnCue()
                 router.observeReceiver(action.generation) { [weak self] generation in
                     self?.queue.async { [weak self] in self?.localYield(generation) }
                 }
@@ -987,6 +1055,10 @@ final class KVMController {
                         configRequests.removeValue(forKey: action.request_id)?(nil)
                     } else if state["trusted"] != nil {
                         devices = state
+                        knownMacs.formIntersection(trusted.keys)
+                        for peer in discovered where UniversalControl.isMac(peer) {
+                            if let id = peer["id"] as? String, trusted[id] != nil { knownMacs.insert(id) }
+                        }
                         updateSwitching()
                         publishKVM()
                         if pending[action.request_id] != nil {
@@ -1059,6 +1131,7 @@ final class KVMController {
         let previousPeer = snapshot["edgePeerId"] as? String
         let previousReady = readyPeers(snapshot)
         snapshot = state
+        if state["mode"] as? String != "receiving" { updateReturnCue() }
         if let value = state["enabled"] as? Bool, enabled != value {
             setSharingEnabled(value)
         } else if previousPeer != state["edgePeerId"] as? String || previousReady != readyPeers(state) {
@@ -1201,6 +1274,7 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
     private final class Panel: NSPanel { override var canBecomeKey: Bool { true } }
     private let lost: () -> Void
     private var window: Panel?
+    var isOpen: Bool { window != nil }
     private var prior: NSRunningApplication?
     private var ready: ((Bool) -> Void)?
 
@@ -1221,8 +1295,11 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
         self.window = window
         NotificationCenter.default.addObserver(self, selector: #selector(checkActivation(_:)),
                                                name: NSApplication.didBecomeActiveNotification, object: NSApp)
-        NSApp.activate(ignoringOtherApps: true)
+        // Designate only the invisible panel before activating the accessory.
+        window.isExcludedFromWindowsMenu = true
         window.makeKeyAndOrderFront(nil)
+        NSRunningApplication.current.activate(options: [])
+        window.makeKey()
         checkActivation()
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self, weak window] in
             guard let self, let window, self.window === window else { return }

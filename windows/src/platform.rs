@@ -519,13 +519,18 @@ impl Backend for Win32Backend {
     }
 }
 
+struct ReturnCue {
+    point: (i32, i32),
+    edge: (u8, f32),
+    dpi: u32,
+}
 enum InjectionEvent {
     Ready {
         ready: bool,
         generation: u32,
         screen: Option<keyarc_core::wire::ScreenInfo>,
     },
-    Result(PlatformResult),
+    Result(PlatformResult, Option<ReturnCue>),
     EdgeReturn(Ticket, u8, u16),
 }
 
@@ -646,14 +651,34 @@ fn injector_thread(
                     recovering = true;
                     last_report = None;
                 }
+                let cue = if ok
+                    && edge.is_none()
+                    && matches!(
+                        action,
+                        PlatformAction::Inject(keyarc_core::wire::Input::Move { .. })
+                    ) {
+                    injector.return_cue(&active_edge).and_then(|edge| {
+                        Some(ReturnCue {
+                            edge,
+                            point: injector.backend().cursor()?,
+                            dpi: screen?.2.dpi,
+                        })
+                    })
+                } else {
+                    None
+                };
                 if results
-                    .send(InjectionEvent::Result(PlatformResult { ticket, ok }))
+                    .send(InjectionEvent::Result(PlatformResult { ticket, ok }, cue))
                     .is_err()
                 {
                     break;
                 }
-                if let Some((edge, position)) = edge {
-                    let _ = results.try_send(InjectionEvent::EdgeReturn(ticket, edge, position));
+                if let Some((edge, position)) = edge
+                    && results
+                        .send(InjectionEvent::EdgeReturn(ticket, edge, position))
+                        .is_err()
+                {
+                    break;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -665,17 +690,12 @@ fn injector_thread(
 }
 
 static TRAY_REFRESH: AtomicBool = AtomicBool::new(false);
-unsafe extern "system" fn window_proc(
+unsafe extern "system" fn session_proc(
     window: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message != 0 && message == TASKBAR_CREATED.load(Ordering::Acquire) {
-        tray::add(window);
-        TRAY_REFRESH.store(true, Ordering::Release);
-        return 0;
-    }
     match message {
         WM_INPUT => {
             if let Some(raw) = crate::capture::read_raw(lparam) {
@@ -683,27 +703,11 @@ unsafe extern "system" fn window_proc(
             }
             unsafe { DefWindowProcW(window, message, wparam, lparam) }
         }
-        tray::MESSAGE => {
-            if lparam as u32 == WM_RBUTTONUP {
-                TRAY_COMMAND.store(SHOW_TRAY_MENU, Ordering::Release);
-            }
-            if lparam as u32 == WM_LBUTTONDBLCLK {
-                TRAY_COMMAND.store(tray::SETTINGS, Ordering::Release);
-            }
-            0
-        }
         WM_HOTKEY
             if Capture::emergency_message(wparam)
                 || wparam as i32 == crate::capture::RECEIVER_EMERGENCY_ID =>
         {
             EMERGENCY_RETURN.store(true, Ordering::Release);
-            0
-        }
-        WM_CLOSE => {
-            PAIR_REPLY.store(IDCANCEL, Ordering::Release);
-            unsafe {
-                ShowWindow(window, SW_HIDE);
-            }
             0
         }
         WM_WTSSESSION_CHANGE => {
@@ -732,6 +736,52 @@ unsafe extern "system" fn window_proc(
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             DISPLAY_EPOCH.fetch_add(1, Ordering::AcqRel);
+            0
+        }
+        WM_CLOSE => 0,
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION if wparam != 0 => {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            0
+        }
+        WM_DESTROY => {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message != 0 && message == TASKBAR_CREATED.load(Ordering::Acquire) {
+        tray::add(window);
+        TRAY_REFRESH.store(true, Ordering::Release);
+        return 0;
+    }
+    match message {
+        tray::MESSAGE => {
+            if lparam as u32 == WM_RBUTTONUP {
+                TRAY_COMMAND.store(SHOW_TRAY_MENU, Ordering::Release);
+            }
+            if lparam as u32 == WM_LBUTTONDBLCLK {
+                TRAY_COMMAND.store(tray::SETTINGS, Ordering::Release);
+            }
+            0
+        }
+        WM_CLOSE => {
+            PAIR_REPLY.store(IDCANCEL, Ordering::Release);
+            unsafe {
+                ShowWindow(window, SW_HIDE);
+            }
             0
         }
         WM_COMMAND => {
@@ -778,12 +828,20 @@ struct Window {
     deny: HWND,
 }
 impl Window {
-    fn create() -> io::Result<Self> {
+    fn create(background: bool) -> io::Result<Self> {
         unsafe {
-            let class = windows_sys::w!("KeyArc.Receiver");
+            let class = if background {
+                windows_sys::w!("KeyArc.Session")
+            } else {
+                windows_sys::w!("KeyArc.Receiver")
+            };
             let instance = GetModuleHandleW(ptr::null());
             let spec = WNDCLASSW {
-                lpfnWndProc: Some(window_proc),
+                lpfnWndProc: if background {
+                    Some(session_proc)
+                } else {
+                    Some(window_proc)
+                },
                 hInstance: instance,
                 lpszClassName: class,
                 ..WNDCLASSW::default()
@@ -815,18 +873,21 @@ impl Window {
                 approve: ptr::null_mut(),
                 deny: ptr::null_mut(),
             };
-            if WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) == 0 {
-                return Err(io::Error::last_os_error());
+            if background {
+                if WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                guard.desktop_hook = SetWinEventHook(
+                    EVENT_SYSTEM_DESKTOPSWITCH,
+                    EVENT_SYSTEM_DESKTOPSWITCH,
+                    ptr::null_mut(),
+                    Some(desktop_changed),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                return Ok(guard);
             }
-            guard.desktop_hook = SetWinEventHook(
-                EVENT_SYSTEM_DESKTOPSWITCH,
-                EVENT_SYSTEM_DESKTOPSWITCH,
-                ptr::null_mut(),
-                Some(desktop_changed),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT,
-            );
             guard.label = CreateWindowExW(
                 0,
                 windows_sys::w!("STATIC"),
@@ -920,7 +981,11 @@ impl Window {
     fn pump(&self) -> bool {
         unsafe {
             let mut message = MSG::default();
-            while PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            // Bound each drain so a continuous raw-input stream cannot starve TLS.
+            for _ in 0..256 {
+                if PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    break;
+                }
                 if message.message == WM_QUIT {
                     return false;
                 }
@@ -937,8 +1002,11 @@ impl Drop for Window {
             if !self.desktop_hook.is_null() {
                 UnhookWinEvent(self.desktop_hook);
             }
-            tray::remove(self.handle);
-            WTSUnRegisterSessionNotification(self.handle);
+            if self.label.is_null() {
+                WTSUnRegisterSessionNotification(self.handle);
+            } else {
+                tray::remove(self.handle);
+            }
             if IsWindow(self.handle) != 0 {
                 DestroyWindow(self.handle);
             }
@@ -1231,11 +1299,157 @@ fn start_request(
     None
 }
 
+// COM and all visible HWNDs stay on the main thread. Never send handles or
+// wait for completion across the two message loops.
+enum DisplayJob {
+    Open,
+    Post(u64, Value),
+    Prompt(PairPrompt),
+    Dismiss,
+    Copy(String),
+    Tray(bool, String),
+    Error(&'static str),
+    Browse(std::path::PathBuf),
+}
+enum UiEvent {
+    View(Option<u64>, bool),
+    Request(u64, keyarc_windows::ui::Request),
+    Decision(String, i32),
+}
+
+struct ViewPort {
+    tx: mpsc::SyncSender<DisplayJob>,
+    rx: mpsc::Receiver<UiEvent>,
+    navigation: Option<u64>,
+    focused: bool,
+    stop: Arc<AtomicBool>,
+}
+
+impl ViewPort {
+    fn send(&self, job: DisplayJob) -> bool {
+        self.tx.try_send(job).is_ok()
+    }
+    fn post(&self, data: &Value) -> bool {
+        self.navigation
+            .is_some_and(|n| self.send(DisplayJob::Post(n, data.clone())))
+    }
+}
+
+fn desktop_loop(
+    window: Window,
+    directory: &Path,
+    jobs: mpsc::Receiver<DisplayJob>,
+    events: mpsc::SyncSender<UiEvent>,
+    stop: Arc<AtomicBool>,
+    worker: &thread::JoinHandle<io::Result<()>>,
+) {
+    let mut editor: Option<Editor> = None;
+    let mut generation = 0u64;
+    let mut last = (None, false);
+    let mut previous_navigation = None;
+    let mut prompt = None;
+    let mut tray_visible = true;
+    while !worker.is_finished() && window.pump() {
+        if editor.as_ref().is_some_and(|e| !e.alive()) {
+            editor = None;
+        } else if editor.as_ref().is_some_and(Editor::failed) {
+            editor = None;
+            show_runtime_help(window.handle);
+        }
+        let current = editor
+            .as_ref()
+            .filter(|e| e.visible())
+            .and_then(Editor::navigation);
+        if previous_navigation != current {
+            previous_navigation = current;
+            generation = generation.wrapping_add(1);
+        }
+        let navigation = current.map(|_| generation);
+        let view = (navigation, editor.as_ref().is_some_and(Editor::focused));
+        if view != last && events.try_send(UiEvent::View(view.0, view.1)).is_ok() {
+            last = view;
+        }
+        if let Some(e) = &editor
+            && let Some(n) = navigation
+            && view == last
+        {
+            for _ in 0..16 {
+                let Some(request) = e.pop() else { break };
+                if request.action == "listRunningApps" {
+                    e.post(&request.reply(Ok(crate::desktop::apps())));
+                } else if let Err(mpsc::TrySendError::Full(UiEvent::Request(_, request))) =
+                    events.try_send(UiEvent::Request(n, request))
+                {
+                    e.post(&request.reply(Err("设备忙碌，请稍后重试")));
+                }
+            }
+        }
+        let reply = PAIR_REPLY.swap(0, Ordering::AcqRel);
+        if reply != 0
+            && let Some(id) = prompt.take()
+        {
+            window.close_prompt();
+            let _ = events.try_send(UiEvent::Decision(id, reply));
+        }
+        for job in jobs.try_iter().take(32) {
+            match job {
+                DisplayJob::Open => {
+                    if let Some(e) = &editor {
+                        e.focus();
+                    } else {
+                        match Editor::open(&directory.join("WebView2")) {
+                            Ok(e) => editor = Some(e),
+                            Err(_) => show_runtime_help(window.handle),
+                        }
+                    }
+                }
+                DisplayJob::Post(n, value) => {
+                    if let Some(e) = &editor
+                        && navigation == Some(n)
+                        && !e.post(&value)
+                    {
+                        previous_navigation = None; // retry snapshot on the next navigation generation
+                    }
+                }
+                DisplayJob::Prompt(p) => {
+                    prompt = Some(p.id.to_string());
+                    window.pair_prompt(&p);
+                }
+                DisplayJob::Dismiss => {
+                    prompt = None;
+                    window.close_prompt();
+                }
+                DisplayJob::Copy(data) => {
+                    tray::copy(window.handle, &data);
+                }
+                DisplayJob::Error(message) => show_error(message),
+                DisplayJob::Browse(path) => {
+                    tray::open(window.handle, path.as_os_str());
+                }
+                DisplayJob::Tray(visible, text) => {
+                    if visible {
+                        if !tray_visible {
+                            tray::add(window.handle);
+                        }
+                        tray::status(window.handle, &text);
+                    } else {
+                        tray::remove(window.handle);
+                    }
+                    tray_visible = visible;
+                }
+            }
+        }
+        thread::sleep(TICK);
+    }
+    stop.store(true, Ordering::Release);
+}
+
 struct SettingsUi {
     local: keyarc_windows::local::Store,
     folder: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     recording_until: Option<Instant>,
-    editor: Option<Editor>,
+    port: ViewPort,
+    decision: Option<(String, i32)>,
     page: String,
     language: String,
     serial: u64,
@@ -1245,11 +1459,12 @@ struct SettingsUi {
 }
 
 impl SettingsUi {
-    fn new(directory: &Path) -> Self {
+    fn new(directory: &Path, port: ViewPort) -> Self {
         Self {
             local: keyarc_windows::local::Store::open(directory),
             folder: None,
-            editor: None,
+            port,
+            decision: None,
             recording_until: None,
             page: "rules".into(),
             language: registry_text(HKEY_CURRENT_USER, r"Software\KeyArc", "Language")
@@ -1259,20 +1474,6 @@ impl SettingsUi {
             state_delivery: keyarc_windows::ui::StateDelivery::default(),
             pending: BTreeMap::new(),
             updates: crate::update_win::Updates::default(),
-        }
-    }
-
-    fn open(&mut self, directory: &Path, window: HWND) {
-        if let Some(editor) = self.editor.as_ref().filter(|editor| editor.alive()) {
-            editor.focus();
-        } else {
-            match Editor::open(&directory.join("WebView2")) {
-                Ok(editor) => {
-                    self.editor = Some(editor);
-                    self.state_delivery = keyarc_windows::ui::StateDelivery::default();
-                }
-                Err(_) => show_runtime_help(window),
-            }
         }
     }
 
@@ -1330,17 +1531,15 @@ impl SettingsUi {
     }
 
     fn post(&self, data: &Value) {
-        if let Some(editor) = &self.editor {
-            editor.post(data);
-        }
+        self.port.post(data);
     }
 
     fn send_state(&mut self, engine: &Engine) {
-        if let Some(editor) = self.editor.as_ref().filter(|editor| editor.visible()) {
+        if self.port.navigation.is_some() {
             let state = self.snapshot(engine);
             self.state_delivery
-                .push(editor.navigation(), state, &mut self.serial, |message| {
-                    editor.post(message)
+                .push(self.port.navigation, state, &mut self.serial, |message| {
+                    self.port.post(message)
                 });
         }
     }
@@ -1372,7 +1571,10 @@ impl SettingsUi {
                     self.folder = Some(receive);
                 }
             }
-            "showConfiguration" => tray::open(window, self.local.settings.folder.as_os_str()),
+            "showConfiguration" => {
+                self.port
+                    .send(DisplayJob::Browse(self.local.settings.folder.clone()));
+            }
             "enable"
             | "pause"
             | "reload"
@@ -1397,7 +1599,7 @@ impl SettingsUi {
             "setShortcutRecording" => {
                 let enabled = request.args["enabled"].as_bool().ok_or("请求参数无效")?;
                 if enabled
-                    && (!self.editor.as_ref().is_some_and(Editor::focused)
+                    && (!self.port.focused
                         || engine.input_mode() != keyarc_core::session::InputMode::Local)
                 {
                     return Err("设备忙碌，请稍后重试");
@@ -1494,14 +1696,16 @@ impl SettingsUi {
                 engine.command(id, Command::SaveSettings { revision, patch }, now);
                 return Ok(true);
             }
-            "openRepository" => tray::open(
-                window,
-                std::ffi::OsStr::new("https://github.com/Anoninz/KeyArc"),
-            ),
-            "openLatestRelease" => tray::open(
-                window,
-                std::ffi::OsStr::new("https://github.com/Anoninz/KeyArc/releases/latest"),
-            ),
+            "openRepository" | "openLatestRelease" => {
+                let suffix = if request.action == "openRepository" {
+                    ""
+                } else {
+                    "/releases/latest"
+                };
+                self.port.send(DisplayJob::Browse(
+                    format!("https://github.com/Anoninz/KeyArc{suffix}").into(),
+                ));
+            }
             "checkForUpdates" => self.updates.check(directory),
             "openUpdatePackage" => self.updates.install(window).map_err(|_| "无法准备更新")?,
             _ => return Err("当前版本不支持此操作"),
@@ -1517,21 +1721,21 @@ impl SettingsUi {
         window: HWND,
         now: Instant,
     ) {
-        if self.editor.as_ref().is_some_and(Editor::failed) {
-            self.editor = None;
-            show_runtime_help(window);
-        }
-        if self.editor.as_ref().is_some_and(|editor| !editor.alive()) {
-            self.editor = None;
-        }
         for _ in 0..16 {
-            let Some(request) = self.editor.as_ref().and_then(Editor::pop) else {
-                break;
+            let request = match self.port.rx.try_recv() {
+                Ok(UiEvent::View(n, focused)) => {
+                    self.port.navigation = n;
+                    self.port.focused = focused;
+                    continue;
+                }
+                Ok(UiEvent::Decision(id, value)) => {
+                    self.decision = Some((id, value));
+                    continue;
+                }
+                Ok(UiEvent::Request(n, request)) if self.port.navigation == Some(n) => request,
+                Ok(_) => continue,
+                Err(_) => break,
             };
-            if request.action == "listRunningApps" {
-                self.post(&request.reply(Ok(crate::desktop::apps())));
-                continue;
-            }
             if self.pending.len() >= 16 {
                 self.post(&request.reply(Err("设备忙碌，请稍后重试")));
                 continue;
@@ -2110,7 +2314,6 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
     if updated.is_none() && crate::update_win::recover_at_startup(&directory) {
         return Ok(());
     }
-    let principal = Principal::current()?;
     let logon = logon_key()?;
     let _instance = match single_instance(&logon) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -2124,7 +2327,35 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
         }
         other => other?,
     };
-    let control = Server::start(principal)?;
+    let window = Window::create(false)?;
+    tray::set_icons(window.handle);
+    let (tx, jobs) = sync_channel(64);
+    let (events, rx) = sync_channel(32);
+    let stop = Arc::new(AtomicBool::new(false));
+    let port = ViewPort {
+        tx,
+        rx,
+        stop: stop.clone(),
+        focused: false,
+        navigation: None,
+    };
+    let updated = updated.map(Path::to_owned);
+    let root = directory.clone();
+    let worker =
+        keyarc_windows::session::spawn(move || run_session(root, updated.as_deref(), logon, port))?;
+    desktop_loop(window, &directory, jobs, events, stop, &worker);
+    worker
+        .join()
+        .map_err(|_| io::Error::other("Session failed"))?
+}
+
+fn run_session(
+    directory: std::path::PathBuf,
+    updated: Option<&Path>,
+    logon: String,
+    port: ViewPort,
+) -> io::Result<()> {
+    let control = Server::start(Principal::current()?)?;
     let config_path = directory.join("kvm.json");
     let trust = TrustStore::new(directory.join("trust.json"));
     let hostname = computer_name();
@@ -2153,15 +2384,14 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
     if !INTERACTIVE.load(Ordering::Acquire) {
         engine.command(0, Command::Suspend, Instant::now());
     }
-    let window = Window::create()?;
+    let window = Window::create(true)?;
     let (jobs, work) = sync_channel(32);
     let (results, events) = sync_channel(64);
     let injector = thread::Builder::new()
         .name("KeyArc SendInput".into())
         .spawn(move || injector_thread(logon, injector_settings, work, results))?;
     let mut dialog = None;
-    let mut ui = SettingsUi::new(&directory);
-    tray::set_icons(window.handle);
+    let mut ui = SettingsUi::new(&directory, port);
     let mut last_reload = Instant::now();
     let mut last_tray = None;
     let mut retry_at = Instant::now();
@@ -2169,6 +2399,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
     let mut updated = updated;
     let mut serial = 0u64;
     let mut pending = BTreeMap::<u64, Job>::new();
+    let mut return_overlay = crate::desktop::Overlay::default();
     let mut capture = ControllerRuntime::default();
     let mut observer = crate::capture::ReceiverObserver::default();
     let mut receive_ready = false;
@@ -2177,9 +2408,8 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
     let mut recent = BTreeMap::<String, (Request, Value, Instant)>::new();
     let mut shutdown = None;
     let mut interactive = INTERACTIVE.load(Ordering::Acquire);
-    loop {
-        let now = Instant::now();
-        if shutdown.is_none() && !window.pump() {
+    let result = keyarc_windows::session::drive(&mut engine, |engine, now| {
+        if shutdown.is_none() && (ui.port.stop.load(Ordering::Acquire) || !window.pump()) {
             engine.shut_down(now);
             shutdown = Some(now + Duration::from_millis(750));
         }
@@ -2210,7 +2440,9 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                     ) || engine.handoff_target().is_some(),
                     &TRAY_COMMAND,
                 ),
-                tray::SETTINGS => ui.open(&directory, window.handle),
+                tray::SETTINGS => {
+                    ui.port.send(DisplayJob::Open);
+                }
                 tray::TOGGLE => {
                     engine.command(0, Command::SetEnabled(!engine.snapshot().enabled), now);
                 }
@@ -2218,18 +2450,20 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                     engine.emergency_return(now);
                 }
                 tray::COPY => {
-                    tray::copy(window.handle, &diagnostic_checks(&engine).to_string());
+                    ui.port
+                        .send(DisplayJob::Copy(diagnostic_checks(engine).to_string()));
                 }
                 tray::EXIT => unsafe {
                     PostQuitMessage(0);
                 },
                 _ => {}
             }
-            ui.pump(&mut engine, &mut serial, &directory, window.handle, now);
+            ui.pump(engine, &mut serial, &directory, window.handle, now);
         }
-        if ui.recording_until.is_some_and(|deadline| {
-            now >= deadline || !ui.editor.as_ref().is_some_and(Editor::focused)
-        }) {
+        if ui
+            .recording_until
+            .is_some_and(|deadline| now >= deadline || !ui.port.focused)
+        {
             ui.recording_until = None;
         }
         let running = shutdown.is_none() && ui.recording_until.is_none();
@@ -2245,7 +2479,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                 let mut prefs = ui.local.settings.clone();
                 prefs.folder = folder;
                 if ui.local.configure(prefs).is_err() {
-                    show_error("Cannot save folder")
+                    ui.port.send(DisplayJob::Error("Cannot save folder"));
                 }
             }
         }
@@ -2261,26 +2495,20 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
             engine.configuration().enabled,
         );
         if last_tray != Some(tray_state) || TRAY_REFRESH.swap(false, Ordering::AcqRel) {
-            if tray_state.0 {
-                if last_tray.is_some_and(|s: (bool, u64, bool)| !s.0) {
-                    tray::add(window.handle)
-                }
-                let b = &ui.local.bindings;
-                let flag = |v| if v { "On" } else { "Off" };
-                tray::status(
-                    window.handle,
-                    &format!(
-                        "KeyArc · Keyboard {} · Wheel {} · Gestures {} · KVM {}",
-                        flag(!b.rules.is_empty()),
-                        flag(b.reverse),
-                        flag(!b.gestures.is_empty()),
-                        flag(tray_state.2)
-                    ),
-                );
-            } else {
-                tray::remove(window.handle)
+            let b = &ui.local.bindings;
+            let flag = |v| if v { "On" } else { "Off" };
+            if ui.port.send(DisplayJob::Tray(
+                tray_state.0,
+                format!(
+                    "KeyArc · Keyboard {} · Wheel {} · Gestures {} · KVM {}",
+                    flag(!b.rules.is_empty()),
+                    flag(b.reverse),
+                    flag(!b.gestures.is_empty()),
+                    flag(tray_state.2)
+                ),
+            )) {
+                last_tray = Some(tray_state);
             }
-            last_tray = Some(tray_state);
         }
         if now >= retry_at && INTERACTIVE.load(Ordering::Acquire) {
             retry_at = now + Duration::from_millis(200);
@@ -2288,7 +2516,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                 crate::routing::retry_releases()
             }
         }
-        let capture_ready = capture.pump(&mut engine, window.handle, now, running, &ui.local);
+        let capture_ready = capture.pump(engine, window.handle, now, running, &ui.local);
         let escape_ready = EMERGENCY_REGISTERED.load(Ordering::Acquire);
         let current = INTERACTIVE.load(Ordering::Acquire);
         if shutdown.is_none() && current != interactive {
@@ -2303,7 +2531,8 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                 now,
             );
         }
-        loop {
+        let mut latest = None;
+        for _ in 0..64 {
             match events.try_recv() {
                 Ok(InjectionEvent::Ready {
                     ready,
@@ -2331,16 +2560,45 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                         engine.edge_return(edge, position, now);
                     }
                 }
-                Ok(InjectionEvent::Result(result)) => engine.platform_result(result, now),
+                Ok(InjectionEvent::Result(result, cue)) => {
+                    latest = Some((result.ticket, cue));
+                    engine.platform_result(result, now);
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     engine.shut_down(now);
-                    drop(jobs);
-                    return injector
-                        .join()
-                        .map_err(|_| io::Error::other("Input worker failed"))?;
+                    return Ok(false);
                 }
             }
+        }
+        if let keyarc_core::session::InputMode::Receiving { peer, epoch } = engine.input_mode()
+            && current
+            && receive_ready
+            && shutdown.is_none()
+            && !crate::capture::yielded(engine.receiving_generation())
+        {
+            if let Some((ticket, cue)) = latest {
+                if let Some(cue) = cue
+                    && ticket.generation == engine.receiving_generation()
+                    && ticket.epoch == epoch
+                    && let Some(device) = engine.peers().get(&peer)
+                {
+                    let name = engine
+                        .configuration()
+                        .devices
+                        .get(&peer)
+                        .map(|d| d.alias.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&device.display_name);
+                    return_overlay.paint(&[cue.point], name, Some(cue.edge), cue.dpi);
+                } else {
+                    return_overlay.hide();
+                }
+            } else {
+                return_overlay.expire();
+            }
+        } else {
+            return_overlay.hide();
         }
         let readiness = (
             receive_ready && escape_ready,
@@ -2351,11 +2609,11 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
             engine.platform_changed(readiness.0, readiness.1, readiness.2, now);
             last_readiness = readiness;
         }
-        let decision = PAIR_REPLY.swap(0, Ordering::AcqRel);
-        if decision != 0
-            && let Some(id) = dialog.take()
+        if let Some((pair_id, decision)) = ui.decision.take()
+            && let Some(id) = dialog
+            && pair_id.parse().ok() == Some(id)
         {
-            window.close_prompt();
+            dialog = None;
             engine.command(
                 0,
                 Command::Approve {
@@ -2380,7 +2638,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
             }
         }
         if shutdown.is_none() {
-            while let Ok(job) = control.requests.try_recv() {
+            for job in control.requests.try_iter().take(16) {
                 if now >= job.deadline || !job.live.load(Ordering::Acquire) {
                     continue;
                 }
@@ -2395,16 +2653,13 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                 }
                 serial = serial.wrapping_add(1);
                 let config = engine.configuration().clone();
-                if let Some(response) =
-                    start_request(&mut engine, &config, &job.request, serial, now)
-                {
+                if let Some(response) = start_request(engine, &config, &job.request, serial, now) {
                     let _ = job.reply.try_send(response);
                 } else {
                     pending.insert(serial, job);
                 }
             }
         }
-        engine.tick(now);
         let receiving = engine.receiving_generation();
         let has_worker = capture.worker.as_ref().is_some_and(Capture::owns_raw_mouse);
         if receiving != 0
@@ -2416,7 +2671,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
         if engine.receiving_generation() == 0 {
             let _ = observer.sync(window.handle, 0, has_worker);
         }
-        let capture_active = capture.activate(&mut engine, now);
+        let capture_active = capture.activate(engine, now);
         while let Some(event) = engine.pop_event() {
             match event {
                 Event::Platform { ticket, action } => {
@@ -2437,23 +2692,28 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                     if prompt.incoming && dialog.is_none() && shutdown.is_none() =>
                 {
                     dialog = Some(prompt.id);
-                    if !ui
-                        .editor
-                        .as_ref()
-                        .is_some_and(|editor| editor.visible() && editor.ready())
-                    {
-                        window.pair_prompt(&prompt);
+                    if ui.port.navigation.is_none() {
+                        if !ui.port.send(DisplayJob::Prompt(prompt.clone())) {
+                            engine.command(
+                                0,
+                                Command::Approve {
+                                    id: prompt.id,
+                                    allow: false,
+                                },
+                                now,
+                            );
+                        }
                     } else {
                         ui.page = "sharing".into();
-                        ui.send_state(&engine);
+                        ui.send_state(engine);
                     }
                 }
                 Event::PairClosed(id) if dialog == Some(id) => {
                     dialog = None;
-                    window.close_prompt();
+                    ui.port.send(DisplayJob::Dismiss);
                 }
                 Event::Complete { request, outcome } => {
-                    ui.complete(request, outcome, &engine, capture_active);
+                    ui.complete(request, outcome, engine, capture_active);
                     if let Some(job) = pending.remove(&request) {
                         let outcome = if outcome == keyarc_core::session::Outcome::Ok
                             && job.request.cmd == "switch"
@@ -2467,7 +2727,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                         let data = if job.request.cmd == "switch"
                             && job.request.args.target.as_deref() != Some("local")
                         {
-                            receiver_status(&engine)
+                            receiver_status(engine)
                         } else if matches!(
                             job.request.cmd.as_str(),
                             "return" | "switch" | "disable"
@@ -2500,18 +2760,19 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
         if now >= view_at {
             view_at = now + Duration::from_millis(250);
             ui.updates.tick();
-            ui.send_state(&engine);
+            ui.send_state(engine);
         }
         if let Some(deadline) = shutdown
             && (!engine.snapshot().release_pending || now >= deadline)
         {
-            break;
+            return Ok(false);
         }
-        thread::sleep(TICK);
-    }
+        Ok(true)
+    });
     drop(jobs);
     drop(events);
     injector
         .join()
-        .map_err(|_| io::Error::other("Input worker failed"))?
+        .map_err(|_| io::Error::other("Input worker failed"))??;
+    result
 }

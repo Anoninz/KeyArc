@@ -1,4 +1,5 @@
 import CoreGraphics
+import AppKit
 import Foundation
 
 private struct TestFailure: LocalizedError {
@@ -81,6 +82,22 @@ private struct KeyArcTests {
     }
 
     private static func testMenuBarStatus(resources: URL) throws {
+        let toggle = NSMenuItem(title: "启用设备共享", action: nil, keyEquivalent: "")
+        let row = MenuToggleRow(toggle)
+        toggle.view = row
+        toggle.state = .on
+        row.refresh()
+        try expect(row.accessibilityRole() == .checkBox && row.accessibilityLabel() == toggle.title &&
+                   row.accessibilityValue() as? Int == 1, "A menu switch exposes its name and new state")
+        toggle.isEnabled = false
+        row.refresh()
+        try expect(!row.accessibilityPerformPress(), "Disabled switches must ignore activation")
+        let sharing: [String: Any] = ["role": "both",
+            "devices": ["trusted": ["a": ["displayName":"MacBook","outboundControl":true],
+                                    "b": ["displayName":"Windows","outboundControl":true]]],
+            "deviceStates": ["a":["session":"ready","peerReady":true],"b":["session":"offline"]]]
+        try expect(SharingMenu.targets(sharing, enabled: true).map(\.id) == ["a"] &&
+                   SharingMenu.targets(sharing, enabled: false).isEmpty, "Sharing group lists only enabled online targets")
         let english = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: resources.appendingPathComponent("en.json")))
         let cases: [(MenuBarStatus, Bool, String)] = [
             (.init(keyboardActive: false, scrollActive: false, gesturesActive: false), false, "No features running"),

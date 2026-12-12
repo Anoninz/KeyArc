@@ -464,6 +464,7 @@ fn discovery_addresses_are_scoped_and_deduplicated() {
     let second: SocketAddr = "[fe80::1%4]:47823".parse().unwrap();
     let record = Candidate {
         id,
+        platform: None,
         name: "device".into(),
         major: 1,
         role: "receiver".into(),

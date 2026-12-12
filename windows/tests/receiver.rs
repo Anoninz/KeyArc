@@ -74,6 +74,9 @@ impl Backend for FakeDesktop {
     fn geometry(&self) -> Option<Geometry> {
         Some(GEOMETRY)
     }
+    fn cursor(&self) -> Option<(i32, i32)> {
+        Some((GEOMETRY.monitor.x, 500))
+    }
     fn already_down(&self, press: Press) -> bool {
         self.0.borrow().physical == Some(press)
     }
@@ -242,7 +245,71 @@ fn startup_recovers_uncertain_press_once_and_preserves_local_keys() {
 }
 
 #[test]
-fn tls_to_windows_driver_releases_on_disconnect() {
+fn tls_lease_survives_four_seconds_of_blocked_ui() {
+    use keyarc_windows::session;
+    let (_scratch, mut mac, mut win) = connected_pair();
+    let (resume, blocked) = std::sync::mpsc::sync_channel::<()>(1);
+    let receiver = session::spawn(move || {
+        let generation = win.receiving_generation();
+        assert_ne!(generation, 0);
+        session::drive(&mut win, |engine, _| {
+            assert_eq!(engine.receiving_generation(), generation);
+            Ok(matches!(
+                blocked.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ))
+        })
+    })
+    .unwrap();
+    let controller = thread::spawn(move || {
+        let lease = mac.input_mode();
+        let deadline = Instant::now() + Duration::from_millis(4200);
+        while Instant::now() < deadline {
+            mac.tick(Instant::now());
+            assert_eq!(mac.input_mode(), lease);
+            thread::sleep(Duration::from_millis(5));
+        }
+        mac
+    });
+    thread::sleep(Duration::from_secs(4));
+    let _mac = controller.join().unwrap();
+    resume.send(()).unwrap();
+    receiver.join().unwrap().unwrap();
+}
+
+fn pump(
+    mac: &mut Engine,
+    win: &mut Engine,
+    injector: &mut Injector<FakeDesktop, MemoryJournal>,
+    done: impl Fn(&Engine, &Engine) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done(mac, win) {
+        let now = Instant::now();
+        assert!(
+            now < deadline,
+            "Mac {:?}; Windows {:?}",
+            mac.snapshot(),
+            win.snapshot()
+        );
+        mac.tick(now);
+        win.tick(now);
+        while let Some(event) = mac.pop_event() {
+            if let Event::Platform { ticket, .. } = event {
+                mac.platform_result(PlatformResult { ticket, ok: true }, now);
+            }
+        }
+        while let Some(event) = win.pop_event() {
+            if let Event::Platform { ticket, action } = event {
+                let ok = injector.apply(action, 1);
+                win.platform_result(PlatformResult { ticket, ok }, now);
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn connected_pair() -> (tempfile::TempDir, Engine, Engine) {
     let scratch = tempfile::tempdir().unwrap();
     let controller = Identity::generate().unwrap();
     let receiver = Identity::generate().unwrap();
@@ -300,38 +367,6 @@ fn tls_to_windows_driver_releases_on_disconnect() {
     let desktop = FakeDesktop::new(journal.clone());
     let mut injector = Injector::new(desktop.clone(), journal.clone()).unwrap();
 
-    fn pump(
-        mac: &mut Engine,
-        win: &mut Engine,
-        injector: &mut Injector<FakeDesktop, MemoryJournal>,
-        done: impl Fn(&Engine, &Engine) -> bool,
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !done(mac, win) {
-            let now = Instant::now();
-            assert!(
-                now < deadline,
-                "Mac {:?}; Windows {:?}",
-                mac.snapshot(),
-                win.snapshot()
-            );
-            mac.tick(now);
-            win.tick(now);
-            while let Some(event) = mac.pop_event() {
-                if let Event::Platform { ticket, .. } = event {
-                    mac.platform_result(PlatformResult { ticket, ok: true }, now);
-                }
-            }
-            while let Some(event) = win.pop_event() {
-                if let Event::Platform { ticket, action } = event {
-                    let ok = injector.apply(action, 1);
-                    win.platform_result(PlatformResult { ticket, ok }, now);
-                }
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-    }
-
     pump(&mut mac, &mut win, &mut injector, |mac, _| {
         mac.snapshot().peer_ready
     });
@@ -348,6 +383,15 @@ fn tls_to_windows_driver_releases_on_disconnect() {
         matches!(mac.snapshot().input, InputMode::Remote { .. })
             && matches!(win.snapshot().input, InputMode::Receiving { .. })
     });
+    (scratch, mac, win)
+}
+
+#[test]
+fn tls_to_windows_driver_releases_on_disconnect() {
+    let (_scratch, mut mac, mut win) = connected_pair();
+    let journal = MemoryJournal::default();
+    let desktop = FakeDesktop::new(journal.clone());
+    let mut injector = Injector::new(desktop.clone(), journal.clone()).unwrap();
     let snap = mac.snapshot();
     let InputMode::Remote { epoch, .. } = snap.input else {
         panic!("missing lease");
@@ -410,6 +454,33 @@ fn tls_to_windows_driver_releases_on_disconnect() {
 }
 
 #[test]
+fn receiver_release_clears_edge_feedback() {
+    let journal = MemoryJournal::default();
+    let mut injector = Injector::new(FakeDesktop::new(journal.clone()), journal).unwrap();
+    assert!(injector.apply(
+        PlatformAction::PrepareReceiver {
+            edge: 4,
+            position: 0,
+            screen_gen: 1
+        },
+        1
+    ));
+    let edge = Config::default().edge;
+    assert_eq!(
+        injector.apply_with_edge(
+            PlatformAction::Inject(Input::Move { dx: -4, dy: 0 }),
+            1,
+            20,
+            &edge
+        ),
+        (true, None)
+    );
+    assert_eq!(injector.return_cue(&edge), Some((0, 0.25)));
+    assert!(injector.clear_all());
+    assert_eq!(injector.return_cue(&edge), None);
+}
+
+#[test]
 fn physical_return_edge_uses_cursor_feedback_and_latches_until_retracted() {
     use keyarc_windows::injector::{EdgeSample, ReturnEdge};
     let mut edge = ReturnEdge::new(0);
@@ -429,6 +500,19 @@ fn physical_return_edge_uses_cursor_feedback_and_latches_until_retracted() {
         now: 0,
     };
     assert_eq!(edge.sample(EdgeSample { ..sample }, &config), None);
+    assert!(edge.progress(&config).is_some_and(|v| v > 0.0 && v < 1.0));
+    assert_eq!(
+        edge.sample(
+            EdgeSample {
+                after: (-750, -200),
+                ..sample
+            },
+            &config
+        ),
+        None
+    );
+    assert_eq!(edge.progress(&config), None);
+    edge.sample(EdgeSample { ..sample }, &config);
     sample.now = 119;
     assert_eq!(edge.sample(EdgeSample { ..sample }, &config), None);
     sample.now = 120;
@@ -438,6 +522,7 @@ fn physical_return_edge_uses_cursor_feedback_and_latches_until_retracted() {
         Some(normalized as u16)
     );
     assert_eq!(edge.sample(EdgeSample { ..sample }, &config), None);
+    assert_eq!(edge.progress(&config), None);
     config.resistance = false;
     sample.after.0 = -790;
     assert_eq!(edge.sample(EdgeSample { ..sample }, &config), None);

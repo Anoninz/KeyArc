@@ -171,6 +171,8 @@ pub struct Candidate {
     pub name: String,
     pub major: u16,
     pub role: String,
+    /// Advisory only. Never use a discovery record for authorization.
+    pub platform: Option<String>,
     pub addresses: Vec<SocketAddr>,
 }
 
@@ -201,6 +203,7 @@ impl Candidates {
                 device.name.clone_from(&candidate.name);
                 device.major = candidate.major;
                 device.role.clone_from(&candidate.role);
+                device.platform.clone_from(&candidate.platform);
             }
             device.addresses = device
                 .addresses
@@ -248,6 +251,7 @@ impl Discovery {
             ("id", id.to_string()),
             ("v", wire::MAJOR.to_string()),
             ("role", role.name().into()),
+            ("platform", std::env::consts::OS.to_owned()),
         ];
         let registration =
             ServiceInfo::new(SERVICE_TYPE, instance, &host, "", port, &properties[..])?;
@@ -323,6 +327,10 @@ fn candidate(service: &ResolvedService) -> Option<Candidate> {
         name,
         major,
         role,
+        platform: service
+            .get_property_val_str("platform")
+            .filter(|os| matches!(*os, "macos" | "windows"))
+            .map(str::to_owned),
         addresses: addresses.into_iter().take(MAX_ADDRESSES).collect(),
     })
 }

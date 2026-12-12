@@ -28,12 +28,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var kvm = KVMController(router: inputRouter) { [weak self] enabled in
         guard let self else { return }
         self.sharingEnabled = enabled
+        self.updateSharingMenu()
         self.refreshListeners(retry: true)
     }
     private var sharingEnabled = false
     private var sharingState: [String: Any] = [:]
-    private let sharingMenu = NSMenu()
-    private let sharingMenuItem = NSMenuItem()
+    private lazy var sharingMenuItem = item("", action: #selector(runSharingMenuAction(_:)))
+    private var sharingActions: [NSMenuItem] = []
+    private var toggleItems: [NSMenuItem] { [reverseScrollItem, mouseGesturesItem, keyboardItem, sharingMenuItem, loginItem] }
     private var inputObservers: [(NotificationCenter, NSObjectProtocol)] = []
     private enum MouseFeature: String {
         case scroll = "reverseMouseScroll"
@@ -169,12 +171,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                self.editor?.window?.isVisible == true, self.editorPage != .sharing {
                 self.setEditorPage(.sharing)
             }
-            if self.editorPage == .sharing { self.editor?.updateState(self.editorState()) }
+            self.updateSharingMenu()
+            if self.editor?.window?.isVisible == true { self.editor?.updateState(self.editorState()) }
         }
         kvm.showPairInEditor = { [weak self] in self?.editor?.window?.isVisible == true }
         kvm.start()
-        sharingMenu.autoenablesItems = false
-        sharingMenuItem.submenu = sharingMenu
+        for toggle in toggleItems { toggle.view = MenuToggleRow(toggle) }
 
         let menu = NSMenu()
         menu.delegate = self
@@ -182,7 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reverseScrollItem.representedObject = MouseFeature.scroll.rawValue
         mouseGesturesItem.representedObject = MouseFeature.gestures.rawValue
         for item in [reverseScrollItem, mouseGesturesItem, .separator(),
-                     keyboardItem, .separator(), sharingMenuItem, loginItem, settingsItem, updateItem, quitItem] {
+                     keyboardItem, .separator(), sharingMenuItem, .separator(), loginItem, settingsItem, updateItem, quitItem] {
             menu.addItem(item)
         }
 
@@ -282,6 +284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !kvm.capturePanelOpen else { return false }
         showDefaultEditor()
         return false
     }
@@ -423,44 +426,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateSharingMenu() {
-        sharingMenu.removeAllItems()
-        sharingMenuItem.title = L("设备共享")
-        let open = NSMenuItem(title: L("设备共享设置…"), action: #selector(openSharingSettings), keyEquivalent: "")
-        open.target = self
-        sharingMenu.addItem(open)
-        let toggle = NSMenuItem(title: L(sharingEnabled ? "暂停设备共享" : "启用设备共享"),
-                                action: #selector(runSharingMenuAction(_:)), keyEquivalent: "")
-        toggle.target = self
-        toggle.representedObject = ["action": sharingEnabled ? "kvm.disable" : "kvm.enable"]
-        sharingMenu.addItem(toggle)
-        if sharingState["activeDeviceId"] is String || sharingState["handoffTarget"] is String {
-            let item = NSMenuItem(title: L("拉回本机"), action: #selector(runSharingMenuAction(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = ["action": "kvm.return"]
-            sharingMenu.addItem(item)
+        sharingMenuItem.title = L("启用设备共享")
+        sharingMenuItem.state = sharingEnabled ? .on : .off
+        sharingMenuItem.representedObject = ["action": sharingEnabled ? "kvm.disable" : "kvm.enable"]
+        (sharingMenuItem.view as? MenuToggleRow)?.refresh()
+        guard let menu = sharingMenuItem.menu else { return }
+        var rows: [(String, [String: String], Bool, Bool)] = []
+        let active = sharingState["activeDeviceId"] as? String
+        if sharingEnabled && (active != nil || sharingState["handoffTarget"] is String) {
+            rows.append((L("拉回本机"), ["action": "kvm.return"], true, false))
         }
-        if sharingEnabled, sharingState["role"] as? String != "receiver",
-           let states = sharingState["deviceStates"] as? [String: [String: Any]],
-           let devices = sharingState["devices"] as? [String: Any],
-           let peers = devices["trusted"] as? [String: [String: Any]] {
-            let targets = peers.compactMap { id, record -> (id: String, name: String)? in
-                guard states[id]?["session"] as? String == "ready",
-                      record["outboundControl"] as? Bool == true, let name = record["displayName"] as? String else { return nil }
-                return (id, name)
-            }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            for target in targets {
-                let item = NSMenuItem(title: L("切换到 {0}").replacingOccurrences(of: "{0}", with: target.name),
-                                      action: #selector(runSharingMenuAction(_:)), keyEquivalent: "")
-                item.target = self
-                item.state = sharingState["activeDeviceId"] as? String == target.id ? .on : .off
-                item.isEnabled = states[target.id]?["peerReady"] as? Bool == true
-                item.representedObject = ["action": "kvm.switch", "target": target.id]
-                sharingMenu.addItem(item)
+        for target in SharingMenu.targets(sharingState, enabled: sharingEnabled) {
+            rows.append((L("切到 {0}").replacingOccurrences(of: "{0}", with: target.name),
+                         ["action": "kvm.switch", "target": target.id], target.ready, active == target.id))
+        }
+        while sharingActions.count > rows.count { menu.removeItem(sharingActions.removeLast()) }
+        for (index, row) in rows.enumerated() {
+            if index == sharingActions.count {
+                let action = item(row.0, action: #selector(runSharingMenuAction(_:)))
+                menu.insertItem(action, at: menu.index(of: sharingMenuItem) + index + 1)
+                sharingActions.append(action)
             }
+            let action = sharingActions[index]
+            action.title = row.0
+            action.representedObject = row.1
+            action.isEnabled = row.2
+            action.state = row.3 ? .on : .off
         }
     }
-
-    @objc private func openSharingSettings() { showEditor(on: .sharing) }
 
     @objc private func runSharingMenuAction(_ sender: NSMenuItem) {
         guard let request = sender.representedObject as? [String: Any] else { return }
@@ -471,6 +464,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleEditorRequest(_ body: [String: Any], reply: @escaping EditorWindow.Reply) {
         let action = body["action"] as? String ?? ""
+        if action == "kvm.openDisplays" {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension"), NSWorkspace.shared.open(url) {
+                reply(editorState(), nil)
+            } else { reply(nil, L("无法打开显示器设置")) }
+            return
+        }
         let recheck = ["authorize", "recheck", "kvm.recheck"].contains(action)
         if recheck || KVMController.editorActions.contains(action) {
             if recheck {
@@ -1083,7 +1082,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         reverseScrollItem.title = L("反转鼠标滚轮")
-        mouseGesturesItem.title = L("启用鼠标手势")
+        mouseGesturesItem.title = L("启用右键手势")
         keyboardItem.title = L("启用键盘改键")
         loginItem.title = L("登录时启动")
         settingsItem.title = L("设置…")
@@ -1101,6 +1100,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let loginStatus = SMAppService.mainApp.status
         loginItem.state = loginStatus == .requiresApproval ? .mixed : (loginStatus == .enabled ? .on : .off)
         updateItem.isEnabled = !checkingForUpdate
+        updateSharingMenu()
+        for toggle in toggleItems { (toggle.view as? MenuToggleRow)?.refresh() }
         editor?.updateState(editorState())
     }
 

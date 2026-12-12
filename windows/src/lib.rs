@@ -1,4 +1,5 @@
 pub mod injector;
+pub mod session;
 
 pub mod ipc;
 

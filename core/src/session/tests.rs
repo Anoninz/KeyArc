@@ -766,6 +766,7 @@ fn both_to_receiver_with_discovery_and_legacy_screen_metadata() {
         "a.local.".into(),
         crate::discovery::Candidate {
             id: a.id,
+            platform: None,
             name: "A".into(),
             role: "both".into(),
             major: wire::MAJOR,

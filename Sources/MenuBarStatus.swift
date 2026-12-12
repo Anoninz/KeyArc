@@ -1,3 +1,78 @@
+import AppKit
+
+/// A menu-hosted view sends the original action without ending menu tracking.
+final class MenuToggleRow: NSView {
+    private weak var item: NSMenuItem?
+    private var tracking: NSTrackingArea?
+    private var hovered = false
+    init(_ item: NSMenuItem) {
+        self.item = item
+        super.init(frame: CGRect(x: 0, y: 0, width: 230, height: 24))
+        autoresizingMask = [.width]
+        setAccessibilityElement(true)
+        setAccessibilityRole(.checkBox)
+        refresh()
+    }
+    required init?(coder: NSCoder) { nil }
+    func refresh() {
+        guard let item else { return }
+        setAccessibilityLabel(item.title)
+        setAccessibilityEnabled(item.isEnabled)
+        setAccessibilityValue(item.state == .mixed ? 2 : item.state.rawValue)
+        let width = ceil((item.title as NSString).size(withAttributes: [.font: NSFont.menuFont(ofSize: 0)]).width) + 52
+        if frame.width < width { setFrameSize(NSSize(width: width, height: 24)) }
+        needsDisplay = true
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func viewDidMoveToWindow() { hovered = false; needsDisplay = true }
+    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { _ = accessibilityPerformPress() }
+    }
+    override func accessibilityPerformPress() -> Bool {
+        guard let item, item.isEnabled, let action = item.action else { return false }
+        return NSApp.sendAction(action, to: item.target, from: item)
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let item else { return }
+        let active = item.isEnabled && (hovered || item.isHighlighted)
+        if active {
+            NSColor.selectedContentBackgroundColor.setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 1), xRadius: 5, yRadius: 5).fill()
+        }
+        let color = active ? NSColor.selectedMenuItemTextColor : (item.isEnabled ? .labelColor : .disabledControlTextColor)
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.menuFont(ofSize: 0), .foregroundColor: color]
+        let y = floor((bounds.height - (item.title as NSString).size(withAttributes: attrs).height) / 2)
+        if item.state != .off { (item.state == .mixed ? "−" : "✓").draw(at: CGPoint(x: 11, y: y), withAttributes: attrs) }
+        item.title.draw(at: CGPoint(x: 30, y: y), withAttributes: attrs)
+    }
+}
+
+enum SharingMenu {
+    static func targets(_ state: [String: Any], enabled: Bool) -> [(id: String, name: String, ready: Bool)] {
+        guard enabled, state["role"] as? String != "receiver",
+              let states = state["deviceStates"] as? [String: [String: Any]],
+              let devices = state["devices"] as? [String: Any],
+              let peers = devices["trusted"] as? [String: [String: Any]] else { return [] }
+        let aliases = (state["config"] as? [String: Any])?["devices"] as? [String: [String: Any]]
+        return peers.compactMap { id, record -> (id: String, name: String, ready: Bool)? in
+            guard states[id]?["session"] as? String == "ready", record["outboundControl"] as? Bool == true,
+                  let name = record["displayName"] as? String else { return nil }
+            let alias = aliases?[id]?["alias"] as? String ?? ""
+            return (id, alias.isEmpty ? name : alias, states[id]?["peerReady"] as? Bool == true)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+}
+
 struct MenuBarStatus {
     let keyboardActive: Bool
     let scrollActive: Bool

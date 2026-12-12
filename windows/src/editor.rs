@@ -52,6 +52,11 @@ mod implementation {
         wp: WPARAM,
         lp: LPARAM,
     ) -> LRESULT {
+        // WM_CLOSE uses the default destruction path for this HWND alone.
+        // The settings window never owns the process or session message loop.
+        if message == windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY {
+            return LRESULT(0);
+        }
         unsafe { DefWindowProcW(hwnd, message, wp, lp) }
     }
 
@@ -230,7 +235,9 @@ mod implementation {
                 }
             }
             unsafe {
-                let _ = DestroyWindow(self.window);
+                if self.alive() {
+                    let _ = DestroyWindow(self.window);
+                }
             }
         }
     }
@@ -393,9 +400,6 @@ impl Editor {
         false
     }
     pub fn focused(&self) -> bool {
-        false
-    }
-    pub fn ready(&self) -> bool {
         false
     }
     pub fn navigation(&self) -> Option<u64> {

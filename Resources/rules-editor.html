@@ -66,6 +66,9 @@
   .nav-badge[data-state="todo"] { background: var(--muted); }
   .kvm-guide { display: grid; gap: 12px; padding: 14px 16px; }
   .kvm-guide-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  .kvm-conflict { display: grid; gap: 6px; padding: 12px; border-radius: 9px; background: var(--subtle); overflow-wrap: anywhere; }
+  .kvm-conflict button { justify-self: start; }
+  .status-chip[data-state="standby"]::before { background: var(--accent); }
   .kvm-guide-title { font-weight: 650; }
   .kvm-guide-ready { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
   .kvm-guide-ready .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--success); }
@@ -577,6 +580,7 @@
       <button type="button" id="keyboard-status" class="status-chip" disabled>键盘改键</button>
       <button type="button" id="scroll-status" class="status-chip" disabled>滚轮反转</button>
       <button type="button" id="gestures-status" class="status-chip" disabled>鼠标手势</button>
+      <button type="button" id="sharing-status" class="status-chip" disabled>设备共享</button>
     </div>
     <button type="button" id="status-summary" class="status-chip" aria-label="功能状态" disabled></button>
     <button type="button" id="app-version" class="edit" title="打开关于" disabled></button>
@@ -2119,6 +2123,7 @@
     { button: $("#keyboard-status"), page: "rules", target: "#rules-title" },
     { button: $("#scroll-status"), page: "mouse", target: "#scroll-title" },
     { button: $("#gestures-status"), page: "mouse", target: "#gesture-settings-title" },
+    { button: $("#sharing-status"), page: "sharing", target: "#sharing-title" },
   ];
   const compactStatus = $("#status-summary");
   const versionButton = $("#app-version");
@@ -2137,18 +2142,29 @@
   }
 
   function openStatusSettings({ button, page, target }) {
-    if (needsAttention(button.dataset.state)) return navigateTo("settings", "#permission");
+    if (page !== "sharing" && needsAttention(button.dataset.state)) return navigateTo("settings", "#permission");
     return navigateTo(page, target);
   }
 
   for (const status of sidebarStatuses) status.button.onclick = () => openStatusSettings(status);
   versionButton.onclick = () => navigateTo("about", "#about-title");
 
+  function sharingStatus(kvm) {
+    if (kvm?.available === false) return ["listener", "需要处理"];
+    if (!kvm?.config?.enabled) return ["paused", "未开启"];
+    if (kvm.needsPermission || kvm.permissionGranted === false || kvm.diagnostics?.emergencyHotkey === false ||
+        kvm.diagnostics?.tlsPins === "invalid" || kvm.pendingPair?.incoming || kvm.phase === "blocked" ||
+        (kvm.config.discovery?.mdns !== false && kvm.diagnostics?.discovery === false)) return ["listener", "需要处理"];
+    const online = kvm.activeDeviceId || Object.values(kvm.deviceStates ?? {}).some(device => device.session === "ready");
+    return online ? ["active", "已连接在线"] : ["standby", "待命"];
+  }
+
   function renderSidebarStatus(state, busy) {
-    const states = [state.remapping.state, state.settings.mouseScrollState, state.settings.mouseGestureState];
+    const [sharingState, sharingLabel] = sharingStatus(state.kvm);
+    const states = [state.remapping.state, state.settings.mouseScrollState, state.settings.mouseGestureState, sharingState];
     const descriptions = sidebarStatuses.map(({ button }, index) => {
       const status = states[index];
-      const description = t("{0}，{1}", button.textContent, t(statusText[status] ?? statusText.paused));
+      const description = t("{0}，{1}", button.textContent, t(button.id === "sharing-status" ? sharingLabel : statusText[status] ?? statusText.paused));
       button.dataset.state = status;
       button.disabled = busy;
       button.title = description;
@@ -2444,7 +2460,8 @@
       : [screen.logicalWidth ?? 0, screen.logicalHeight ?? 0];
     const abnormal = (!recorder.active() && kvm.diagnostics?.emergencyHotkey === false) || kvm.diagnostics?.discovery === false;
     const ready = enabled && permission && trusted > 0 && !abnormal;
-    const signature = JSON.stringify([windows, permission, enabled, trusted, hotkey, size, abnormal,
+    const conflict = !windows && Boolean(kvm.diagnostics?.universalControlActive || kvm.diagnostics?.otherMac);
+    const signature = JSON.stringify([windows, conflict, permission, enabled, trusted, hotkey, size, abnormal,
       kvm.role, kvmGuideExpanded, editorLanguage]);
     if (guideSignature === signature) return;
     guideSignature = signature;
@@ -2462,6 +2479,7 @@
     } else {
       steps.push({ title: t("授予输入权限"), state: permission ? "done" : "current",
         lines: [permission ? t("已授权") : t("需要授权"),
+          t("辅助功能与输入权限用于捕获本机键鼠和在受控时模拟输入。本地网络权限用于发现并连接附近设备。键芒不访问钥匙串。"),
           t("若刚替换安装包且开关已打开但仍提示未授权，请按引导小窗移除旧条目后重新拖入并点“重新检查”。"),
           (kvm.role === "receiver" || kvm.role === "both") ? t("受控端注入同样需要此输入权限。") : ""],
         actions: permission
@@ -2510,6 +2528,16 @@
       head.append(collapse);
     }
     card.append(head);
+    if (conflict) {
+      const note = document.createElement("div");
+      note.className = "kvm-conflict";
+      const title = document.createElement("strong");
+      title.textContent = t("检查苹果「通用控制」");
+      note.append(title, kvmHint(t("同时使用通用控制和键芒可能让键鼠输入在设备间循环，导致指针卡顿。")),
+        kvmHint(t("系统设置 → 显示器 → 高级 → 关闭「允许指针和键盘在附近的 Mac 或 iPad 之间移动」。")),
+        kvmButton("打开显示器设置", "kvm.openDisplays"));
+      card.append(note);
+    }
     if (!ready || kvmGuideExpanded) {
       steps.forEach((step, index) => card.append(
         kvmGuideStep(index + 1, step.title, step.state, step.lines, step.actions ?? [])));

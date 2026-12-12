@@ -33,6 +33,7 @@ final class MacInputInjector {
     private var entry: KVMTopology.Seam?
     private var bands: [KVMTopology.Band] = []
     private var pressure = KVMEdgePressure()
+    private(set) var returnCue: (seam: KVMTopology.Seam, point: CGPoint, progress: CGFloat)?
     private var lease: InputRouter.Lease?
     private var point: CGPoint?
 
@@ -55,6 +56,7 @@ final class MacInputInjector {
                  display: KVMTopology.Display, settings: KVMEdgePressure.Settings) -> Bool {
         guard keys.isEmpty && buttons.isEmpty else { return false }
         lease = nil
+        returnCue = nil
         pressure = KVMEdgePressure()
         entry = nil
         bands = []
@@ -76,6 +78,7 @@ final class MacInputInjector {
     func setEdges(_ bands: [KVMTopology.Band], for ticket: InputRouter.Lease) {
         guard lease == ticket else { return }
         self.bands = bands
+        returnCue = nil
         pressure = KVMEdgePressure()
     }
 
@@ -83,6 +86,7 @@ final class MacInputInjector {
                at now: UInt64) -> (Bool, (KVMSide, UInt16)?) {
         let ticket = InputRouter.Lease(generation: action.generation, epoch: action.epoch)
         guard lease == ticket else { return (action.tag == 5, nil) }
+        if action.tag == 5 || action.c == 2 { pressure.cancel(); returnCue = nil }
         if action.tag == 5 || action.c == 1 {
             if action.c == 1 {
                 return (action.a != 7 || key(action.b, state: action.tag == 5 ? 0 : action.flags), nil)
@@ -113,6 +117,8 @@ final class MacInputInjector {
 
     @discardableResult
     func releaseAll() -> Bool {
+        pressure.cancel()
+        returnCue = nil
         for button in Array(buttons) { _ = self.button(button, down: false) }
         // Preserve modifiers on non-modifier ups, then drop each modifier independently.
         for usage in keys.keys.sorted() { _ = key(usage, state: 0) }
@@ -199,6 +205,7 @@ final class MacInputInjector {
         }
         let seam = pressure.move(point: sample, delta: delta, dragging: held != nil,
                                  at: now, topology: edgeTopology, settings: settings)
+        returnCue = pressure.activeSeam.map { ($0, sample, pressure.progress) }
         return (true, seam.map { ($0.side, (bands.isEmpty ? $0 : $0.fullEdge).encode(sample)) })
     }
 }

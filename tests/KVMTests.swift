@@ -12,6 +12,13 @@ enum KVMTests {
         try topology()
         try arrangedTopology()
         try savedRouting()
+        try check(UniversalControl.matches("UniversalControl") && !UniversalControl.matches("USB") &&
+                  !UniversalControl.matches(nil), "Only Universal Control HID transport signals active input")
+        try check(UniversalControl.isMac(["platform": "macos", "name": "Desk"]) &&
+                  UniversalControl.isMac(["displayName": "Home MacBook Pro"]) &&
+                  !UniversalControl.isMac(["platform": "windows", "name": "Mac mini"]),
+                  "Discovery metadata takes priority over older peers’ names")
+        print("PASS Universal Control transport and Mac peer detection")
         try cursor()
         try hotkeys()
         try localYield()
@@ -517,7 +524,10 @@ enum KVMTests {
                   "X2 drag must retain its button and suppress edge return")
         try check(inject(2, 0, 5, 0).0 && inject(3, 0, -4, 0, at: 20).1 == nil,
                   "Edge return must honor the dwell and push thresholds")
+        try check(injector.returnCue?.seam.side == .left && injector.returnCue?.progress == 0.25,
+                  "A half push on the return edge must show partial progress")
         let returned = inject(3, 0, -4, 0, at: 140).1
+        try check(injector.returnCue == nil, "Returning must dismiss the cue")
         try check(location.x < 0 && returned?.0 == .left && abs(Int(returned?.1 ?? 0) - 32768) < 5,
                   "Return must carry the original edge and normalized coordinate")
 
@@ -537,6 +547,14 @@ enum KVMTests {
         let hotkeyReturn = inject(3, 0, -4, 0, at: 320).1
         try check(hotkeyReturn?.0 == .left && abs(Int(hotkeyReturn?.1 ?? 0) - 32768) < 5,
                   "Hotkey entry must return through the same default left edge as Windows")
+        _ = inject(3, 0, 30, 0, at: 650)
+        _ = inject(3, 0, -30, 0, at: 700)
+        try check(injector.returnCue != nil, "A new outward push must show feedback")
+        _ = inject(3, 0, 30, 0, at: 720)
+        try check(injector.returnCue == nil, "Leaving the edge must dismiss feedback")
+        _ = inject(3, 0, -30, 0, at: 740)
+        try check(injector.returnCue != nil && injector.releaseAll() && injector.returnCue == nil,
+                  "Ending a lease must discard pressure and feedback")
         print("PASS macOS receiver injection, modifier sides, wheels, edge return and release")
     }
 
