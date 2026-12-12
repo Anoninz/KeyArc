@@ -227,6 +227,22 @@ impl Config {
         self.topology.validate()
     }
 
+    /// Adopts the platform host name for a fresh install (or a stored empty
+    /// name). A name the user already persisted is never replaced.
+    pub fn initialize_device_name(&mut self, default: Option<&str>, existed: bool) -> bool {
+        if existed && !self.device_name.trim().is_empty() {
+            return false;
+        }
+        let Some(name) = default.and_then(sanitized_name) else {
+            return false;
+        };
+        if self.device_name == name {
+            return false;
+        }
+        self.device_name = name;
+        true
+    }
+
     fn decode_versioned(bytes: &[u8]) -> io::Result<(Self, bool)> {
         let mut config: Self = decode_json(bytes)?;
         let migrate = config.schema_version == 1;
@@ -270,6 +286,21 @@ impl Config {
         self.validate()?;
         write_json(path, self)
     }
+}
+
+fn sanitized_name(source: &str) -> Option<String> {
+    let mut name = String::new();
+    for ch in source.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if name.len() + ch.len_utf8() > wire::MAX_NAME {
+            break;
+        }
+        name.push(ch);
+    }
+    let name = name.trim_end().to_string();
+    (!name.trim().is_empty()).then_some(name)
 }
 
 pub(crate) fn invalid(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {

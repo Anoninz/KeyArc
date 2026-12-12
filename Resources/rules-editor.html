@@ -54,6 +54,39 @@
 .kvm-fields { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
 .kvm-fields label { display: grid; gap: 4px; }
 .kvm-fields input[type="number"] { width: 6em; }
+  .nav-badge {
+    margin-inline-start: auto;
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--attention);
+  }
+  .nav-badge[data-state="active"] { background: var(--success); }
+  .nav-badge[data-state="todo"] { background: var(--muted); }
+  .kvm-guide { display: grid; gap: 12px; padding: 14px 16px; }
+  .kvm-guide-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  .kvm-guide-title { font-weight: 650; }
+  .kvm-guide-ready { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .kvm-guide-ready .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--success); }
+  .kvm-guide-ready .hint { margin: 0; }
+  .kvm-step { display: grid; gap: 6px; padding-top: 12px; border-top: 1px solid var(--separator); }
+  .kvm-step:first-of-type { padding-top: 0; border-top: 0; }
+  .kvm-step-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .kvm-step-index {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 20px; height: 20px; border-radius: 50%;
+    background: var(--subtle); color: var(--muted); font-size: 11px; font-weight: 700;
+  }
+  .kvm-step[data-state="done"] .kvm-step-index { background: var(--success); color: light-dark(#fff, #171a20); }
+  .kvm-step[data-state="current"] .kvm-step-index { background: var(--attention); color: light-dark(#fff, #171a20); }
+  .kvm-step[data-state="todo"] .kvm-step-title { color: var(--muted); }
+  .kvm-step-title { font-weight: 600; }
+  .kvm-step-state { font-size: 12px; color: var(--muted); }
+  .kvm-step p { margin: 0; }
+  .kvm-step-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+  .kvm-empty { display: grid; gap: 8px; padding: 12px 14px; }
+  .kvm-empty p { margin: 0; }
   .sidebar .nav-button {
     display: flex;
     align-items: center;
@@ -469,7 +502,7 @@
       <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M6 10h12M12 3v7"/></svg>鼠标设置
     </button>
     <button type="button" class="nav-button" data-page="sharing">
-      <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 20h8m-4-3v3M7 11h10m-3-3 3 3-3 3"/></svg>设备共享
+      <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 20h8m-4-3v3M7 11h10m-3-3 3 3-3 3"/></svg>设备共享<span id="sharing-badge" class="nav-badge" hidden></span>
     </button>
     <button type="button" class="nav-button" data-page="about">
       <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5m0-8h.01"/></svg>关于
@@ -629,6 +662,9 @@
 
   <section class="page" id="sharing-page" aria-labelledby="sharing-title" hidden>
     <header class="page-header"><div><h1 id="sharing-title" tabindex="-1">设备共享</h1><p id="kvm-local-status" class="hint" role="status"></p></div></header>
+    <section class="settings-group" aria-label="设备共享初始化引导">
+      <div id="kvm-guide-card" class="settings-card kvm-guide"></div>
+    </section>
     <section class="settings-group">
       <div class="settings-card setting-row">
         <div class="setting-copy"><div id="kvm-local-name" class="field-title"></div><p id="kvm-active" class="hint"></p></div>
@@ -2054,6 +2090,13 @@
     return button;
   }
 
+  function kvmHint(text) {
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = text;
+    return hint;
+  }
+
   function kvmDeviceRow(label, detail) {
     const card = document.createElement("div");
     card.className = "settings-card setting-row";
@@ -2118,9 +2161,151 @@
     if (cfg) runKVM("kvm.saveSettings", { revision: cfg.revision, patch: { preferredReceiveDisplayId: event.target.value } });
   };
 
+  let kvmGuideExpanded = false;
+  let guideSignature;
+  const kvmRoleNames = { controller: "主控端", receiver: "受控端", both: "双向" };
+
+  function kvmGuideStep(index, title, state, lines, actions = []) {
+    const step = document.createElement("div");
+    step.className = "kvm-step";
+    step.dataset.state = state;
+    const head = document.createElement("div");
+    head.className = "kvm-step-head";
+    const badge = document.createElement("span");
+    badge.className = "kvm-step-index";
+    badge.textContent = state === "done" ? "✓" : String(index);
+    const name = document.createElement("span");
+    name.className = "kvm-step-title";
+    name.textContent = title;
+    const status = document.createElement("span");
+    status.className = "kvm-step-state";
+    status.textContent = state === "done" ? t("已完成") : state === "current" ? t("待完成") : "";
+    head.append(badge, name, status);
+    step.append(head);
+    for (const line of lines.filter(Boolean)) {
+      const copy = document.createElement("p");
+      copy.className = "hint";
+      copy.textContent = line;
+      step.append(copy);
+    }
+    if (actions.length) {
+      const row = document.createElement("div");
+      row.className = "kvm-step-actions";
+      for (const action of actions) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = t(action.label);
+        if (action.primary) button.className = "primary";
+        button.onclick = action.run;
+        row.append(button);
+      }
+      step.append(row);
+    }
+    return step;
+  }
+
+  function drawKVMGuide(kvm, cfg) {
+    const card = $("#kvm-guide-card");
+    if (!card) return;
+    const windows = (kvm.platform ?? "macos") === "windows";
+    const permission = windows ? true : Boolean(kvm.permissionGranted);
+    const enabled = Boolean(cfg.enabled);
+    const trusted = Object.keys(kvm.devices?.trusted ?? {}).length;
+    const hotkey = cfg.hotkeys?.return ? keyString(cfg.hotkeys.return) : "";
+    const screen = kvm.localScreen ?? {};
+    const displays = Array.isArray(kvm.displays) ? kvm.displays : [];
+    const receive = displays.find((display) => display.id === kvm.receiveDisplayId)
+      ?? displays.find((display) => display.primary) ?? displays[0];
+    const size = receive?.rect?.length === 4
+      ? [receive.rect[2], receive.rect[3]]
+      : [screen.logicalWidth ?? 0, screen.logicalHeight ?? 0];
+    const abnormal = kvm.diagnostics?.emergencyHotkey === false || kvm.diagnostics?.discovery === false;
+    const ready = enabled && permission && trusted > 0 && !abnormal;
+    const signature = JSON.stringify([windows, permission, enabled, trusted, hotkey, size, abnormal,
+      kvm.role, kvmGuideExpanded, editorLanguage]);
+    if (guideSignature === signature) return;
+    guideSignature = signature;
+    card.replaceChildren();
+    const steps = [];
+    if (windows) {
+      steps.push({ title: t("桌面与防火墙准备"), state: "done",
+        lines: [t("默认以普通权限运行，无需管理员；首次开启共享若弹出 Windows 防火墙提示，请勾选“专用网络”并点允许。")] });
+      steps.push({ title: t("开启设备共享"), state: enabled ? "done" : "current",
+        lines: [t("当前角色：{0}", t(kvmRoleNames[kvm.role] ?? "主控端")),
+          size[0] && size[1] ? t("接入屏 {0}×{1}", size[0], size[1]) : ""],
+        actions: enabled ? [] : [{ label: "开启设备共享", primary: true, run: () => runKVM("kvm.enable") }] });
+      steps.push({ title: t("等待发现与配对确认"), state: trusted > 0 ? "done" : (enabled ? "current" : "todo"),
+        lines: [t("发现或发起连接后，在弹窗点一次“允许”即可，后续会自动重连。")] });
+    } else {
+      steps.push({ title: t("授予输入权限"), state: permission ? "done" : "current",
+        lines: [permission ? t("已授权") : t("需要授权"),
+          t("若刚替换安装包且开关已打开但仍提示未授权，请按引导小窗移除旧条目后重新拖入并点“重新检查”。"),
+          (kvm.role === "receiver" || kvm.role === "both") ? t("受控端注入同样需要此输入权限。") : ""],
+        actions: permission
+          ? [{ label: "重新检查", run: () => runKVM("recheck") }]
+          : [{ label: "打开输入权限引导", primary: true, run: () => runKVM("authorize") },
+             { label: "重新检查", run: () => runKVM("recheck") }] });
+      steps.push({ title: t("开启设备共享（并允许本地网络）"), state: enabled ? "done" : "current",
+        lines: [enabled ? t("已开启") : t("未开启"),
+          t("开启后才会在局域网广播本机并发现其他设备；macOS 首次弹出“允许查找本地网络上的设备”时请点允许。")],
+        actions: enabled ? [] : [{ label: "开启设备共享", primary: true, run: () => runKVM("kvm.enable") }] });
+      steps.push({ title: t("在另一台设备开启共享并配对"), state: trusted > 0 ? "done" : (enabled && permission ? "current" : "todo"),
+        lines: [t("请在另一台 Mac 或 Windows 上也打开键芒、开启“设备共享”并保持同一局域网；几秒内会出现在下方“附近设备”，也可使用手动 IP:47823 配对。"),
+          hotkey ? t("紧急拉回：{0}。主控与被控端均可随时一键恢复本机控制。", hotkey) : ""] });
+    }
+    const head = document.createElement("div");
+    head.className = "kvm-guide-head";
+    const title = document.createElement("span");
+    title.className = "kvm-guide-title";
+    title.textContent = ready && !kvmGuideExpanded ? t("初始化完成") : t("初始化准备");
+    head.append(title);
+    if (ready && !kvmGuideExpanded) {
+      const row = document.createElement("div");
+      row.className = "kvm-guide-ready";
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      const copy = document.createElement("span");
+      copy.className = "hint";
+      copy.textContent = t("设备共享已开启 · 已信任 {0} 台设备", trusted);
+      const expand = document.createElement("button");
+      expand.type = "button";
+      expand.textContent = t("查看引导");
+      expand.onclick = () => {
+        kvmGuideExpanded = true;
+        drawKVMGuide(appState?.kvm ?? kvm, appState?.kvm?.config ?? cfg);
+      };
+      row.append(dot, copy, expand);
+      head.append(row);
+    } else if (ready) {
+      const collapse = document.createElement("button");
+      collapse.type = "button";
+      collapse.textContent = t("收起引导");
+      collapse.onclick = () => {
+        kvmGuideExpanded = false;
+        drawKVMGuide(appState?.kvm ?? kvm, appState?.kvm?.config ?? cfg);
+      };
+      head.append(collapse);
+    }
+    card.append(head);
+    if (!ready || kvmGuideExpanded) {
+      steps.forEach((step, index) => card.append(
+        kvmGuideStep(index + 1, step.title, step.state, step.lines, step.actions ?? [])));
+    }
+    const badge = $("#sharing-badge");
+    if (badge) {
+      const attention = enabled && (!permission || abnormal);
+      badge.hidden = !enabled;
+      badge.dataset.state = attention ? "attention" : ready ? "active" : "todo";
+      badge.title = t(attention ? "需要处理" : ready ? "初始化完成" : "待配对");
+      badge.setAttribute("role", "img");
+      badge.setAttribute("aria-label", badge.title);
+    }
+  }
+
   function renderKVM(kvm, refresh) {
     kvm ??= {};
     const cfg = kvm.config ?? {};
+    drawKVMGuide(kvm, cfg);
     screenLayout.update(kvm, editorLanguage);
     drawReceivePicker(kvm, cfg);
     const pending = kvm.pendingPair;
@@ -2141,7 +2326,7 @@
     $("#kvm-enabled").checked = Boolean(cfg.enabled);
     $("#kvm-enabled").disabled = !cfg.schemaVersion || runningAction;
     $("#kvm-active").textContent = [kvm.activeDeviceId && t("当前设备：{0}", kvm.devices?.trusted?.[kvm.activeDeviceId]?.displayName ?? kvm.activeDeviceId),
-      controls && cfg.hotkeys?.return && t("紧急热键：{0}", keyString(cfg.hotkeys.return))].filter(Boolean).join(" · ");
+      cfg.hotkeys?.return && t("紧急热键：{0}", keyString(cfg.hotkeys.return))].filter(Boolean).join(" · ");
     $("#kvm-return").hidden = !kvm.activeDeviceId && !kvm.handoffTarget;
     $("#kvm-prompt").hidden = !pending?.incoming;
     if (pending?.incoming) {
@@ -2155,9 +2340,14 @@
       $("#kvm-deny").onclick = () => runKVM("kvm.deny", { pairId: pending.id });
     }
     $("#kvm-diagnostics").textContent = JSON.stringify(kvm.diagnostics ?? {}, null, 2);
-    $("#kvm-emergency-warning").hidden = kvm.diagnostics?.emergencyHotkey !== false;
-    $("#kvm-switch-settings").hidden = !controls || !cfg.schemaVersion;
-    $("#kvm-side").disabled = Boolean(cfg.topology?.links?.length);
+    $("#kvm-emergency-warning").hidden = !cfg.enabled || kvm.diagnostics?.emergencyHotkey !== false;
+    $("#kvm-switch-settings").hidden = !cfg.schemaVersion;
+    for (const id of ["side", "edge-enabled", "resistance", "dwell", "push"]) {
+      const field = $("#kvm-" + id);
+      field.closest("label").hidden = !controls;
+      field.disabled = !controls;
+    }
+    $("#kvm-side").disabled = !controls || Boolean(cfg.topology?.links?.length);
     $("#kvm-receive-display").hidden = !cfg.schemaVersion || kvm.role === "controller";
     $("#kvm-receive-display").textContent = [t("受控屏幕：{0}。向入场边外推可返回主控。",
       cfg.preferredReceiveDisplayId ?? t("主显示器")), screenSummary(kvm.localScreen)].filter(Boolean).join(" ");
@@ -2222,7 +2412,19 @@
       row.card.append(kvmButton("忘记设备", "kvm.forget", { target: id }));
       trusted.append(row.card);
     }
-    if (!nearby.childElementCount) nearby.textContent = t("未发现新设备");
+    if (!nearby.childElementCount) {
+      const empty = document.createElement("div");
+      empty.className = "settings-card kvm-empty";
+      if (!cfg.enabled) {
+        empty.append(kvmHint(t("设备共享尚未开启，开启后将自动搜索同一局域网内已开启共享的设备。")));
+        empty.append(kvmButton("开启设备共享", "kvm.enable"));
+      } else if (kvm.devices?.discovered?.length) {
+        empty.append(kvmHint(t("已发现的设备都在“已信任设备”中。")));
+      } else {
+        empty.append(kvmHint(t("正在搜索同一局域网内已开启“设备共享”的设备……若未出现，请确认对方也已开启共享且允许本地网络/专用网络防火墙，或直接用下方手动 IP 配对。")));
+      }
+      nearby.append(empty);
+    }
     if (!trusted.childElementCount) trusted.textContent = t("尚未信任任何设备");
   }
 
@@ -2264,7 +2466,7 @@
     if (!cfg) return;
     try {
       runKVM("kvm.saveSettings", { revision: cfg.revision, patch: {
-        edge: { ...cfg.edge, side: $("#kvm-side").value, enabled: $("#kvm-edge-enabled").checked,
+        edge: cfg.role === "receiver" ? undefined : { ...cfg.edge, side: $("#kvm-side").value, enabled: $("#kvm-edge-enabled").checked,
           resistance: $("#kvm-resistance").checked, dwellMs: +$("#kvm-dwell").value, pushDp: +$("#kvm-push").value },
         hotkeys: { ...cfg.hotkeys, return: readKVMKey($("#kvm-emergency").value) },
       } });

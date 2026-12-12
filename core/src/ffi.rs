@@ -145,6 +145,7 @@ struct HostedOptions {
     certificate_der: Vec<u8>,
     private_key_pkcs8: Vec<u8>,
     bind_address: Option<std::net::SocketAddr>,
+    default_device_name: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -407,6 +408,7 @@ impl Handle {
                     certificate_der: Vec::new(),
                     private_key_pkcs8: Vec::new(),
                     bind_address: None,
+                    default_device_name: None,
                 };
                 (Identity::generate()?, options, Some(scratch))
             }
@@ -439,7 +441,14 @@ impl Handle {
                 TrustStore::new(self.options.trust_path.clone()).only_outbound_peer(),
             ) {
                 Ok(loaded) => config = loaded,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if let Some(name) = self.options.default_device_name.as_deref() {
+                        config.initialize_device_name(Some(name), false);
+                        if config.save(path).is_err() {
+                            return STORAGE;
+                        }
+                    }
+                }
                 Err(_) => return STORAGE,
             }
         }

@@ -103,6 +103,7 @@ final class KVMController {
     static let editorActions: Set<String> = [
         "kvm.state", "kvm.enable", "kvm.disable", "kvm.pair", "kvm.allow", "kvm.deny",
         "kvm.forget", "kvm.switch", "kvm.return", "kvm.saveSettings", "kvm.saveLayout", "kvm.doctor",
+        "kvm.recheck",
     ]
 
     var onViewState: ([String: Any]) -> Void = { _ in }
@@ -121,12 +122,16 @@ final class KVMController {
         let callback: (String?) -> Void = { error in DispatchQueue.main.async { reply(error) } }
         queue.async { [self] in
             guard handle != nil else {
-                callback(action == "kvm.state" || action == "kvm.doctor" ? nil : "设备共享不可用")
+                callback(["kvm.state", "kvm.doctor", "kvm.recheck"].contains(action) ? nil : "设备共享不可用")
                 return
             }
             let command = String(action.dropFirst(4))
             switch command {
             case "state", "doctor":
+                publishKVM()
+                callback(nil)
+            case "recheck":
+                updateReadiness()
                 publishKVM()
                 callback(nil)
             case "enable", "disable", "pair", "switch", "return":
@@ -194,7 +199,8 @@ final class KVMController {
     private func diagnostics() -> [String: Any] {
         ["ipcAvailable": true, "kvmAvailable": handle != nil,
          "eventTap": router.isRunning, "inputMonitoring": CGPreflightListenEventAccess(),
-         "accessibility": CGPreflightPostEventAccess(), "secureInput": IsSecureEventInputEnabled(),
+         "accessibility": hasCapturePermission, "secureInput": IsSecureEventInputEnabled(),
+         "captureReady": captureReady, "receiveReady": receiveReady,
          "emergencyHotkey": emergencyCode.load(ordering: .acquiring) == 0,
          "emergencyHotkeyOSStatus": emergencyCode.load(ordering: .acquiring),
          "interactive": inactive.isEmpty, "listener": snapshot["listening"] ?? NSNull(),
@@ -202,7 +208,9 @@ final class KVMController {
          "nativeCaptureWindow": nativeFallback.map { $0 ? "always" : "disabled" } ?? "onFailure",
          "tlsPins": snapshot["trustError"] as? Bool == true ? "invalid" : "available",
          "cursorOwner": cursor.owner.rawValue, "warpFailed": cursor.warpFailed,
-         "discovery": snapshot["discoveryError"] as? Bool != true, "firewall": "unknown"]
+         "discovery": Self.discoveryReady(enabled: enabled && (editorConfig["discovery"] as? [String: Bool])?["mdns"] != false, listening: snapshot["listening"],
+                                          discoveryError: snapshot["discoveryError"] as? Bool == true),
+         "firewall": "unknown"]
     }
 
     private func publishKVM() {
@@ -211,6 +219,9 @@ final class KVMController {
         let state: [String: Any] = [
             "role": settings.role, "capabilities": ["pair", "return"] + (settings.controls ? ["capture"] : [])
                 + (settings.receives ? ["receive"] : []),
+            "platform": "macos", "permissionGranted": hasCapturePermission,
+            "needsPermission": !hasCapturePermission,
+            "inputMonitoring": CGPreflightListenEventAccess(),
             "receiveDisplayId": receiveDisplay?.stableID as Any? ?? NSNull(),
             "localScreen": snapshot["localScreen"] ?? NSNull(), "peerScreen": snapshot["peerScreen"] ?? NSNull(), "available": handle != nil,
             "configRevision": config["revision"] ?? 0, "config": config, "localDevice": config["deviceName"] ?? "KeyArc",
@@ -305,10 +316,29 @@ final class KVMController {
         }
     }
 
+    /// Discovery only runs while sharing is enabled and the listener is bound.
+    static func discoveryReady(enabled: Bool, listening: Any?, discoveryError: Bool) -> Bool {
+        enabled && listening is String && !discoveryError
+    }
+
+    /// A friendly name for the first run. The core keeps a name the user has
+    /// already persisted; this is only the seed for a fresh configuration.
+    static func defaultDeviceName() -> String {
+        let candidates = [Host.current().localizedName, ProcessInfo.processInfo.hostName]
+        for candidate in candidates.compactMap({ $0 }) {
+            var name = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.lowercased().hasSuffix(".local") { name.removeLast(6) }
+            name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { return String(name.prefix(63)) }
+        }
+        return "Mac"
+    }
+
     private func open(_ folder: URL) throws {
         var credentials = try KVMIdentity.loadOrCreate()
         credentials["configPath"] = folder.appendingPathComponent("kvm.json").path
         credentials["trustPath"] = folder.appendingPathComponent("trust.json").path
+        credentials["defaultDeviceName"] = Self.defaultDeviceName()
         var json = try JSONSerialization.data(withJSONObject: credentials)
         defer { json.resetBytes(in: json.startIndex..<json.endIndex) }
         var core: OpaquePointer?
@@ -354,7 +384,10 @@ final class KVMController {
 
     func emergencyReturn() {
         invalidate()
-        queue.async { [self] in revoke() }
+        queue.async { [self] in
+            if settings.receives && canRelease { _ = injector.releaseAll() }
+            revoke()
+        }
     }
 
     func setSessionActive(_ active: Bool, source: String) {
@@ -488,9 +521,15 @@ final class KVMController {
     private var topologyReady: Bool {
         !topology.displays.isEmpty && topologyGeneration == displayGeneration.load(ordering: .acquiring)
     }
+    static func hasInputPermission() -> Bool {
+        if CGPreflightPostEventAccess() { return true }
+        if #available(macOS 27.3, *) { return false }
+        return AXIsProcessTrusted()
+    }
+    private var hasCapturePermission: Bool { Self.hasInputPermission() }
     private var captureReady: Bool {
         settings.controls && inactive.isEmpty && topologyReady && router.healthy && emergencyCode.load(ordering: .acquiring) == 0
-            && (CGPreflightPostEventAccess() || AXIsProcessTrusted()) && !IsSecureEventInputEnabled()
+            && hasCapturePermission && !IsSecureEventInputEnabled()
     }
 
     private func rebuildTopology() {
@@ -552,9 +591,13 @@ final class KVMController {
             ?? topology.displays.first
     }
 
+    private var canRelease: Bool {
+        inactive.isEmpty && hasCapturePermission && !IsSecureEventInputEnabled()
+    }
+
     private var receiveReady: Bool {
-        inactive.isEmpty && topologyReady && receiveDisplay != nil
-            && (CGPreflightPostEventAccess() || AXIsProcessTrusted()) && !IsSecureEventInputEnabled()
+        settings.receives && topologyReady && receiveDisplay != nil && canRelease
+            && emergencyCode.load(ordering: .acquiring) == 0
     }
 
     private static func panelPixels(_ id: CGDirectDisplayID) -> CGSize {
@@ -632,8 +675,6 @@ final class KVMController {
                                                   display: display, settings: settings.edge))
             return
         }
-        let canRelease = inactive.isEmpty && (CGPreflightPostEventAccess() || AXIsProcessTrusted())
-            && !IsSecureEventInputEnabled()
         guard action.tag == 5 ? canRelease : (receiveReady && settings.receives && enabled && !stopping) else {
             advertisedGeneration = 0
             acknowledge(action, false)
@@ -754,7 +795,7 @@ final class KVMController {
         value["topologyReady"] = topologyReady
         value["displayGeneration"] = displayGeneration.load(ordering: .acquiring)
         value["available"] = (captureReady || receiveReady) && enabled
-        value["permissions"] = ["capture": router.isRunning, "secureInput": IsSecureEventInputEnabled()]
+        value["permissions"] = ["capture": hasCapturePermission, "secureInput": IsSecureEventInputEnabled()]
         value["lastError"] = lastError as Any? ?? NSNull()
         return value
     }

@@ -471,8 +471,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleEditorRequest(_ body: [String: Any], reply: @escaping EditorWindow.Reply) {
         let action = body["action"] as? String ?? ""
-        if KVMController.editorActions.contains(action) {
-            kvm.editorRequest(body) { [weak self] error in
+        let recheck = ["authorize", "recheck", "kvm.recheck"].contains(action)
+        if recheck || KVMController.editorActions.contains(action) {
+            if recheck {
+                if action == "authorize" { requestInputPermission() }
+                refreshListeners(retry: true)
+                publishState()
+            }
+            kvm.editorRequest(recheck ? ["action": "kvm.recheck"] : body) { [weak self] error in
                 if let error { reply(nil, L(error)) }
                 else { reply(self?.editorState(), nil) }
             }
@@ -687,10 +693,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case "enable", "pause", "check":
             runRemappingAction(action)
-        case "authorize":
-            requestInputPermission()
-            refreshListeners(retry: true)
-            publishState()
         default:
             reply(nil, L("无法识别此操作。"))
             return
@@ -851,6 +853,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         refreshListeners(retry: true)
         publishState()
+        if action == "check" { kvm.editorRequest(["action": "kvm.recheck"]) { _ in } }
     }
 
     private func requestInputPermission() {
@@ -869,9 +872,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func hasInputPermission() -> Bool {
-        if CGPreflightPostEventAccess() { return true }
-        if #available(macOS 27.3, *) { return false }
-        return AXIsProcessTrusted()
+        KVMController.hasInputPermission()
     }
 
     private func refreshListeners(retry: Bool = false, checkNaturalScroll: Bool = true) {

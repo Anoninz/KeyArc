@@ -13,6 +13,7 @@ enum KVMTests {
         try arrangedTopology()
         try cursor()
         try hotkeys()
+        try permissions()
         try ipcStartup(URL(fileURLWithPath: CommandLine.arguments[1]))
         try ipc(URL(fileURLWithPath: CommandLine.arguments[1]))
         try editorActions()
@@ -23,6 +24,19 @@ enum KVMTests {
 
     static func check(_ test: @autoclosure () -> Bool, _ message: String) throws {
         guard test() else { throw Failure(message: message) }
+    }
+
+    static func permissions() throws {
+        try check(!KVMController.discoveryReady(enabled: false, listening: "[::]:47823", discoveryError: false),
+                  "Discovery must stay false while sharing is disabled")
+        try check(!KVMController.discoveryReady(enabled: true, listening: NSNull(), discoveryError: false),
+                  "Discovery must stay false without a bound listener")
+        try check(!KVMController.discoveryReady(enabled: true, listening: "[::]:47823", discoveryError: true),
+                  "Discovery must stay false after a discovery error")
+        try check(KVMController.discoveryReady(enabled: true, listening: "[::]:47823", discoveryError: false),
+                  "Discovery must be true once sharing is enabled and listening")
+        let name = KVMController.defaultDeviceName()
+        try check(!name.isEmpty && name.count <= 63, "Default device name must be a bounded host name")
     }
 
     static func topology() throws {
@@ -351,16 +365,16 @@ enum KVMTests {
         try check(actions.contains("kvm.allow") && actions.contains("kvm.saveSettings") &&
                   !actions.contains("kvm.connect") && !actions.contains("kvm.execute"), "Editor accepts only public UI actions")
         var replies: [String: String] = [:]
-        for command in ["kvm.state", "kvm.doctor", "kvm.enable", "kvm.allow", "kvm.execute"] {
+        for command in ["kvm.state", "kvm.doctor", "kvm.recheck", "kvm.enable", "kvm.allow", "kvm.execute"] {
             controller.editorRequest(["action": command, "pairId": UUID().uuidString]) {
                 replies[command] = $0 ?? ""
             }
         }
         let deadline = Date().addingTimeInterval(2)
-        while replies.count < 5 && Date() < deadline {
+        while replies.count < 6 && Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.005))
         }
-        try check(replies["kvm.state"] == "" && replies["kvm.doctor"] == "" &&
+        try check(replies["kvm.state"] == "" && replies["kvm.doctor"] == "" && replies["kvm.recheck"] == "" &&
                   replies["kvm.enable"] == "设备共享不可用" && replies["kvm.allow"] == "设备共享不可用" &&
                   replies["kvm.execute"] != "", "Editor UI states and mutations fail closed without a running core")
         print("PASS KVM editor action whitelist and unavailable-state replies")

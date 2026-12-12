@@ -35,6 +35,36 @@ use windows_sys::Win32::{
 use windows_sys::core::BOOL;
 
 const EMERGENCY_ID: i32 = 0x4b41;
+/// Registered by a receiver-only process, which never installs input hooks.
+pub const RECEIVER_EMERGENCY_ID: i32 = 0x4b42;
+
+fn shortcut(key: &keyarc_core::config::Hotkey) -> (u16, u32) {
+    (
+        key.hid,
+        key.mods
+            .iter()
+            .copied()
+            .fold(0, |flags, modifier| flags | modifier_mask(modifier)),
+    )
+}
+
+/// Registers a global emergency hotkey without touching the input hooks.
+pub fn register_hotkey(window: HWND, id: i32, key: &keyarc_core::config::Hotkey) -> bool {
+    let (hid, mods) = shortcut(key);
+    let vk = hid_to_windows(hid).map_or(0, |scan| unsafe {
+        MapVirtualKeyW(
+            u32::from(scan.make) | if scan.is_extended { 0xe000 } else { 0 },
+            MAPVK_VSC_TO_VK_EX,
+        )
+    });
+    vk != 0 && unsafe { RegisterHotKey(window, id, mods | MOD_NOREPEAT, vk) } != 0
+}
+
+pub fn unregister_hotkey(window: HWND, id: i32) {
+    unsafe {
+        UnregisterHotKey(window, id);
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Record {
@@ -116,26 +146,10 @@ impl Capture {
             queue: ArrayQueue::new(512),
             clip: Mutex::new(false),
         });
-        let shortcut = |key: &keyarc_core::config::Hotkey| {
-            (
-                key.hid,
-                key.mods
-                    .iter()
-                    .copied()
-                    .fold(0, |flags, m| flags | modifier_mask(m)),
-            )
-        };
         let emergency = shortcut(&hotkeys.emergency);
-        let vk = hid_to_windows(emergency.0).map_or(0, |scan| unsafe {
-            MapVirtualKeyW(
-                u32::from(scan.make) | if scan.is_extended { 0xe000 } else { 0 },
-                MAPVK_VSC_TO_VK_EX,
-            )
-        });
         let targets = hotkeys.switch.keys().cloned().collect();
         let bindings = hotkeys.switch.values().map(shortcut).collect();
-        let hotkey_registered = vk != 0
-            && unsafe { RegisterHotKey(window, EMERGENCY_ID, emergency.1 | MOD_NOREPEAT, vk) } != 0;
+        let hotkey_registered = register_hotkey(window, EMERGENCY_ID, &hotkeys.emergency);
         let mut thread = None;
         if hotkey_registered {
             let worker = shared.clone();
@@ -164,6 +178,10 @@ impl Capture {
 
     pub fn emergency_message(id: usize) -> bool {
         id == EMERGENCY_ID as usize
+    }
+
+    pub fn hotkey_registered(&self) -> bool {
+        self.hotkey_registered
     }
 
     pub fn ready(&self) -> bool {

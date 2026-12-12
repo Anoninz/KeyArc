@@ -663,7 +663,10 @@ unsafe extern "system" fn window_proc(
             }
             0
         }
-        WM_HOTKEY if Capture::emergency_message(wparam) => {
+        WM_HOTKEY
+            if Capture::emergency_message(wparam)
+                || wparam as i32 == crate::capture::RECEIVER_EMERGENCY_ID =>
+        {
             EMERGENCY_RETURN.store(true, Ordering::Release);
             0
         }
@@ -1190,6 +1193,7 @@ impl SettingsUi {
             "kvm": {
                 "configRevision": config.revision, "config": config, "localDevice": config.device_name,
                 "role": config.role, "capabilities": ["pair", "receive", "return", "capture"],
+                "platform": "windows", "permissionGranted": true, "needsPermission": false,
                 "localScreen": core.local_screen, "peerScreen": core.peer_screen,
                 "inputMode": status["mode"], "cursorOwner": status["owner"],
                 "activeDeviceId": status["activeDeviceId"],
@@ -1439,6 +1443,22 @@ impl SettingsUi {
     }
 }
 
+fn computer_name() -> String {
+    let mut buffer = [0u16; 256];
+    let mut size = buffer.len() as u32;
+    let ok = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetComputerNameExW(
+            windows_sys::Win32::System::SystemInformation::ComputerNameDnsHostname,
+            buffer.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    if ok != 0 {
+        return String::from_utf16_lossy(&buffer[..size as usize]);
+    }
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into())
+}
+
 fn system_language() -> &'static str {
     if unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff == 4 {
         "zh-Hans"
@@ -1459,12 +1479,16 @@ fn show_runtime_help(_: HWND) {
 }
 
 fn diagnostic_checks(engine: &Engine) -> Value {
+    let config = engine.configuration();
     json!({
-        "capture": if engine.configuration().role.controls() { "controller" } else { "receiverOnly" },
+        "capture": if config.role.controls() { "controller" } else { "receiverOnly" },
         "captureReady": CAPTURE_READY.load(Ordering::Acquire),
-        "emergencyHotkey": CAPTURE_READY.load(Ordering::Acquire), "interactive": INTERACTIVE.load(Ordering::Acquire),
+        "emergencyHotkey": EMERGENCY_REGISTERED.load(Ordering::Acquire),
+        "interactive": INTERACTIVE.load(Ordering::Acquire),
         "defaultDesktop": default_input_desktop(), "injectionReady": engine.snapshot().local_ready,
-        "listener": engine.listening(), "discovery": !engine.snapshot().discovery_error,
+        "listener": engine.listening(),
+        "discovery": config.enabled && config.discovery.mdns && engine.listening().is_some()
+            && !engine.snapshot().discovery_error,
         "tlsPins": if engine.snapshot().trust_error {"invalid"} else {"available"},
         "firewall": "unknown", "webView2": evergreen_version(), "loginItem": login::status().0,
         "updateRecoveryError": crate::update_win::startup_recovery_error(),
@@ -1472,9 +1496,56 @@ fn diagnostic_checks(engine: &Engine) -> Value {
 }
 
 static CAPTURE_READY: AtomicBool = AtomicBool::new(false);
+static EMERGENCY_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// A receiver-only process has no low-level hooks, but it still needs a way
+/// out of a remote lease. This registers just the global emergency hotkey.
+struct ReceiverHotkey {
+    window: HWND,
+    key: Option<keyarc_core::config::Hotkey>,
+    registered: bool,
+}
+
+impl Default for ReceiverHotkey {
+    fn default() -> Self {
+        Self {
+            window: ptr::null_mut(),
+            key: None,
+            registered: false,
+        }
+    }
+}
+
+impl ReceiverHotkey {
+    fn sync(&mut self, window: HWND, wanted: bool, key: &keyarc_core::config::Hotkey) {
+        self.window = window;
+        if wanted && (!self.registered || self.key.as_ref() != Some(key)) {
+            if self.registered {
+                crate::capture::unregister_hotkey(window, crate::capture::RECEIVER_EMERGENCY_ID);
+                self.registered = false;
+            }
+            self.registered =
+                crate::capture::register_hotkey(window, crate::capture::RECEIVER_EMERGENCY_ID, key);
+            self.key = Some(key.clone());
+        } else if !wanted && self.registered {
+            crate::capture::unregister_hotkey(window, crate::capture::RECEIVER_EMERGENCY_ID);
+            self.registered = false;
+            self.key = None;
+        }
+    }
+}
+
+impl Drop for ReceiverHotkey {
+    fn drop(&mut self) {
+        if self.registered {
+            crate::capture::unregister_hotkey(self.window, crate::capture::RECEIVER_EMERGENCY_ID);
+        }
+    }
+}
 
 #[derive(Default)]
 struct ControllerRuntime {
+    receiver_hotkey: ReceiverHotkey,
     worker: Option<Capture>,
     ticket: Option<Ticket>,
     entry: Option<POINT>,
@@ -1514,9 +1585,23 @@ impl ControllerRuntime {
             self.worker = None;
             engine.emergency_return(now);
         }
+        let config = engine.configuration();
+        self.receiver_hotkey.sync(
+            window,
+            running && config.enabled && !config.role.controls(),
+            &config.hotkeys.emergency,
+        );
         if available && self.worker.is_none() {
-            self.worker = Capture::start(window, engine.configuration().hotkeys.clone()).ok();
+            self.worker = Capture::start(window, config.hotkeys.clone()).ok();
         }
+        EMERGENCY_REGISTERED.store(
+            self.receiver_hotkey.registered
+                || self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.hotkey_registered()),
+            Ordering::Release,
+        );
         let epoch = DISPLAY_EPOCH.load(Ordering::Acquire);
         if self.topology != epoch || self.topology_sample.is_none_or(|at| now >= at) {
             self.topology_sample = Some(now + Duration::from_millis(500));
@@ -1843,16 +1928,20 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
     let control = Server::start(principal)?;
     let config_path = directory.join("kvm.json");
     let trust = TrustStore::new(directory.join("trust.json"));
-    let mut config = match Config::load_with_legacy_peer(&config_path, trust.only_outbound_peer()) {
+    let config = match Config::load_with_legacy_peer(&config_path, trust.only_outbound_peer()) {
         Ok(config) => config,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut fresh = Config {
+                role: Role::Receiver,
+                enabled: true,
+                ..Config::default()
+            };
+            fresh.initialize_device_name(Some(&computer_name()), false);
+            fresh.save(&config_path)?;
+            fresh
+        }
         Err(e) => return Err(e),
     };
-    if !config_path.exists() {
-        config.role = Role::Receiver;
-        config.enabled = true;
-        config.device_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
-    }
     let identity = load_identity(&directory)?;
     let mut receive_settings = ReceiveSettings::from_config(&config);
     let shared_receive = Arc::new(Mutex::new(receive_settings.clone()));
@@ -1898,6 +1987,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
             receive_ready = false;
         }
         let capture_ready = capture.pump(&mut engine, window.handle, now, shutdown.is_none());
+        let escape_ready = EMERGENCY_REGISTERED.load(Ordering::Acquire);
         if shutdown.is_none() {
             let action = TRAY_COMMAND.swap(0, Ordering::AcqRel);
             match action {
@@ -1949,7 +2039,7 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                 }) => {
                     receive_ready = ready;
                     screen_generation = generation;
-                    last_readiness = (receive_ready, capture_ready, generation);
+                    last_readiness = (receive_ready && escape_ready, capture_ready, generation);
                     engine.platform_changed(last_readiness.0, capture_ready, generation, now);
                     if let Some(screen) = screen {
                         engine.screen_changed(screen);
@@ -1979,7 +2069,11 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
                 }
             }
         }
-        let readiness = (receive_ready, capture_ready, screen_generation);
+        let readiness = (
+            receive_ready && escape_ready,
+            capture_ready,
+            screen_generation,
+        );
         if last_readiness != readiness {
             engine.platform_changed(readiness.0, readiness.1, readiness.2, now);
             last_readiness = readiness;

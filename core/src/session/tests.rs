@@ -597,6 +597,44 @@ fn check_lease(controller: &mut TestMachine, receiver: &mut TestMachine, request
 }
 
 #[test]
+fn receiver_only_emergency_return_revokes_lease_and_releases_injected_keys() {
+    let (mut controller, mut receiver) = pair_and_ready();
+    test_switch(&mut controller, receiver.id, 3);
+    pump_until(&mut controller, &mut receiver, |left, right| {
+        left.complete(3) == Some(Outcome::Ok)
+            && matches!(right.engine.snapshot().input, InputMode::Receiving { .. })
+    });
+    let snap = controller.engine.snapshot();
+    let InputMode::Remote { epoch, .. } = snap.input else {
+        panic!("missing active lease");
+    };
+    let key = Input::Key {
+        page: wire::HID_KEYBOARD,
+        usage: 0xe0,
+        action: wire::KeyAction::Down,
+    };
+    controller
+        .engine
+        .accept_input(snap.generation, epoch, key, Instant::now());
+    pump_until(&mut controller, &mut receiver, |_, right| {
+        right.injected.last() == Some(&key)
+    });
+    receiver.engine.emergency_return(Instant::now());
+    let up = Input::Key {
+        page: wire::HID_KEYBOARD,
+        usage: 0xe0,
+        action: wire::KeyAction::Up,
+    };
+    pump_until(&mut controller, &mut receiver, |left, right| {
+        left.engine.snapshot().input == InputMode::Local
+            && !left.engine.snapshot().release_pending
+            && right.engine.snapshot().input == InputMode::Local
+            && !right.engine.snapshot().release_pending
+            && right.released.last() == Some(&up)
+    });
+}
+
+#[test]
 fn both_roles_reuse_one_tls_session_for_either_direction_and_report_logical_screen() {
     let mut a = TestMachine::new(Role::Both);
     let mut b = TestMachine::new(Role::Both);

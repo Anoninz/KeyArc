@@ -543,6 +543,7 @@ fn ffi_hosted_options_use_real_config_and_trust_paths() {
     let options = serde_json::to_vec(&serde_json::json!({
         "config": config,
         "configPath": config_path,
+        "defaultDeviceName": "First Mac",
         "trustPath": trust_path,
         "bindAddress": "127.0.0.1:0",
         "certificateDer": identity.certificate_der(),
@@ -558,6 +559,14 @@ fn ffi_hosted_options_use_real_config_and_trust_paths() {
             0
         );
         assert_eq!(keyarc_core_start(handle), 0);
+        let mut saved = Config::load(&config_path).unwrap();
+        assert!(!saved.enabled);
+        assert_eq!(saved.device_name, "First Mac");
+        assert_eq!(keyarc_core_stop(handle), 0);
+        saved.device_name = "Custom Mac".into();
+        saved.save(&config_path).unwrap();
+        assert_eq!(keyarc_core_start(handle), 0);
+        assert_eq!(Config::load(&config_path).unwrap(), saved);
         let request = |id, command: &[u8], expected_tag| {
             let mut record = KvmAction::default();
             let mut required = 0;
@@ -694,4 +703,35 @@ fn layout_validation_rejects_overlap_dangling_and_unreachable_nodes() {
         rect: [6000, 0, 1920, 1080],
     });
     assert!(isolated.validate().is_err());
+}
+
+#[test]
+fn device_name_defaults_once_and_preserves_existing_names() {
+    let mut fresh = Config::default();
+    assert!(fresh.initialize_device_name(Some("  Anoninz’s MacBook  "), false));
+    assert_eq!(fresh.device_name, "Anoninz’s MacBook");
+    // A persisted name wins even when another host name is supplied.
+    assert!(!fresh.initialize_device_name(Some("Other Mac"), true));
+    assert_eq!(fresh.device_name, "Anoninz’s MacBook");
+    // An empty stored name is filled on the next start.
+    let mut empty = Config {
+        device_name: String::new(),
+        ..Config::default()
+    };
+    assert!(empty.initialize_device_name(Some("Mac"), true));
+    assert_eq!(empty.device_name, "Mac");
+    // Control characters are dropped and the name stays valid and bounded.
+    let long = format!("  A\u{0}{}  ", "x".repeat(100));
+    let mut capped = Config {
+        device_name: String::new(),
+        ..Config::default()
+    };
+    assert!(capped.initialize_device_name(Some(&long), false));
+    assert!(capped.validate().is_ok());
+    assert!(capped.device_name.len() <= wire::MAX_NAME);
+    assert!(!capped.device_name.contains('\u{0}'));
+    // No host name available keeps the built-in default untouched.
+    let mut untouched = Config::default();
+    assert!(!untouched.initialize_device_name(None, false));
+    assert_eq!(untouched.device_name, "KeyArc");
 }
