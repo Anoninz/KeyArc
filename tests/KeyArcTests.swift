@@ -53,6 +53,8 @@ private struct KeyArcTests {
         do {
             try testRecognizer()
             print("PASS MouseGestureRecognizer")
+            try testScreenSharingSource()
+            print("PASS screen sharing mouse event source")
             try testRemapper()
             print("PASS KeyboardRemapper")
             try testInputRouter()
@@ -427,6 +429,28 @@ private struct KeyArcTests {
                    "Non-excluded apps allow gesture recognition")
         try expect(MouseGestureRecognizer.shouldBypass(flags: .maskAlternate, frontmostBundleID: "com.apple.Safari", excludedBundleIDs: excluded),
                    "Held modifier keys bypass mouse gesture recognition")
+    }
+
+    private static func testScreenSharingSource() throws {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let agentPath = "/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent"
+        var resolvedPIDs: [Int32] = []
+        let matchingPath: (Int32) -> String? = { pid in
+            resolvedPIDs.append(pid)
+            return agentPath
+        }
+        for invalidPID in [0, -Int64(pid), Int64(Int32.max) + 1] {
+            try expect(!MouseGestureRecognizer.isScreenSharingSource(invalidPID, executablePath: matchingPath),
+                       "Invalid source PIDs must not bypass gesture recognition")
+        }
+        try expect(resolvedPIDs.isEmpty, "Invalid source PIDs must not trigger process lookup")
+        try expect(MouseGestureRecognizer.isScreenSharingSource(Int64(pid), executablePath: matchingPath),
+                   "The exact screen sharing agent path bypasses gesture recognition")
+        try expect(resolvedPIDs == [pid], "Process lookup receives the event source PID")
+        for otherPath in [nil, "/tmp/ScreensharingAgent", agentPath + ".other"] {
+            try expect(!MouseGestureRecognizer.isScreenSharingSource(Int64(pid), executablePath: { _ in otherPath }),
+                       "A failed lookup or different executable path allows gesture recognition")
+        }
     }
 
     private static func testRemapper() throws {

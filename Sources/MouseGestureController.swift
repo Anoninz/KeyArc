@@ -40,6 +40,9 @@ final class MouseGestureController {
         case .rightMouseDown:
             cancel()
             interaction = .idle
+            if MouseGestureRecognizer.isScreenSharingSource(event.getIntegerValueField(.eventSourceUnixProcessID)) {
+                return event
+            }
             let escape: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
             guard !bypassFrontmost, event.flags.intersection(escape).isEmpty else { return event }
             interaction = .tracking(event)

@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 
 enum GestureDirection: String, CaseIterable, Codable {
@@ -96,6 +97,21 @@ struct MouseGestureRecognizer {
     mutating func cancel() {
         anchor = nil
         steps = GestureSteps()
+    }
+
+    static func isScreenSharingSource(_ sourcePID: Int64, executablePath: (pid_t) -> String? = processExecutablePath) -> Bool {
+        guard sourcePID > 0, let pid = pid_t(exactly: sourcePID) else { return false }
+        return executablePath(pid) == "/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent"
+    }
+
+    private static func processExecutablePath(_ pid: pid_t) -> String? {
+        // The SDK defines PROC_PIDPATHINFO_MAXSIZE as 4 * MAXPATHLEN, but Swift cannot import it.
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        return buffer.withUnsafeMutableBufferPointer { path in
+            guard let baseAddress = path.baseAddress,
+                  Darwin.proc_pidpath(pid, baseAddress, UInt32(path.count)) > 0 else { return nil }
+            return String(validatingCString: baseAddress)
+        }
     }
 
     static func shouldBypass(flags: CGEventFlags, frontmostBundleID: String?, excludedBundleIDs: Set<String>) -> Bool {
