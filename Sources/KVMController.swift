@@ -32,7 +32,45 @@ enum UniversalControl {
     }
 }
 
+// Mac-only preferences. Keep them out of the strict versioned kvm.json schema.
+struct WindowsPointerPreferences {
+    let defaults: UserDefaults
+    private let key = "kvmWindowsPointerPercentByUUID"
+
+    private static func validPercent(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let percent = Int(exactly: number.doubleValue), (10...400).contains(percent) else { return nil }
+        return percent
+    }
+
+    var values: [String: Int] {
+        (defaults.dictionary(forKey: key) ?? [:]).compactMapValues(Self.validPercent)
+    }
+
+    func remove(_ id: UUID) {
+        var next = values
+        if next.removeValue(forKey: id.uuidString.lowercased()) != nil { defaults.set(next, forKey: key) }
+    }
+
+    func save(_ patch: [String: Any], revision: UInt64, config: [String: Any],
+              trusted: [String: [String: Any]], states: [String: [String: Any]]) -> String? {
+        guard revision == config["revision"] as? UInt64 else { return "设置已变化，请刷新后重试" }
+        guard patch.count == 1, let pointer = patch["windowsPointer"] as? [String: Any],
+              pointer.count == 2, let id = pointer["id"] as? String, UUID(uuidString: id) != nil,
+              let percent = Self.validPercent(pointer["percent"]) else { return "请求参数无效" }
+        guard let role = config["role"] as? String, ["controller", "both"].contains(role),
+              trusted[id]?["outboundControl"] as? Bool == true,
+              states[id]?["session"] as? String == "ready",
+              states[id]?["platform"] as? String == "windows" else { return "设备离线、忙碌或设置已变化" }
+        var next = values
+        next[id.lowercased()] = percent == 100 ? nil : percent
+        defaults.set(next, forKey: key)
+        return nil
+    }
+}
+
 final class KVMController {
+    private let pointerPreferences = WindowsPointerPreferences(defaults: .standard)
     private var universalControlActive = false
     private var nextHIDCheck: UInt64 = 0
     private var knownMacs = Set<String>()
@@ -64,6 +102,11 @@ final class KVMController {
 
     private struct Capture {
         let lease: InputRouter.Lease
+        let actionID: UInt64
+        let token: UInt64
+        let switchID: UInt64?
+        let afterRequest: UInt64
+        let deadline: UInt64
         let target: String
         let entry: CGPoint
         let seam: KVMTopology.Seam?
@@ -95,11 +138,11 @@ final class KVMController {
     private let revocation = Atomic<UInt64>(0)
     private let emergencyCode = Atomic<Int32>(-1)
     private let injector = MacInputInjector()
-    private let cursor = CursorCoordinator(backend: QuartzCursor())
+    private let cursor: CursorCoordinator
     private lazy var hotkey = KVMHotKey { [weak self] in self?.emergencyReturn() }
     private let recordingShortcut = Atomic<Bool>(false)
     private var registeredKey: InputRouter.Hotkey?
-    private lazy var captureWindow = CaptureWindow { [weak self] in self?.emergencyReturn() }
+    private lazy var captureWindow = CaptureWindow()
     private var ipc: KVMIPC.Server?
     private var displayCallbackInstalled = false
     private var observedPath = false
@@ -131,8 +174,74 @@ final class KVMController {
     private var identityError: String?
     private var localReturnAt: UInt64 = 0
     private var panel: (id: UUID, window: NSWindow)?
-    private var capturePolicy = CapturePolicy.default
-    private var usingCaptureWindow = false
+    private var acquiringAction: KeyArcKvmAction?
+    // A may still own the cursor while B is refused before Acquire. Keep
+    // request diagnostics independent of A's release and late callbacks.
+    private final class SwitchReport {
+        let start = KVMIPC.now()
+        var fields: [String: Any]
+        private var restoredBeforeAckResult = false
+        init(source: String, target: String, readiness: [String: Any]) {
+            fields = ["source": source, "target": target, "activation": "notRequested",
+                      "active": NSNull(), "key": NSNull(), "elapsedMs": 0, "rollback": "notNeeded",
+                      "readinessChange": readiness, "result": "requested"]
+        }
+
+        func reject(_ reason: String) {
+            fields["reason"] = reason
+            fields["result"] = "rejected"
+            fields["elapsedMs"] = KVMIPC.now() &- start
+        }
+
+        func restored(waitingForCore: Bool) {
+            guard fields["reason"] == nil else { return }
+            let reason = fields["endReason"] as? String
+            // Rust can enqueue Restore before the command result. Only this
+            // provisional cancellation can be refined by a later core error.
+            restoredBeforeAckResult = waitingForCore && reason == nil && fields["result"] as? String == "awaitingAck"
+            fields["result"] = reason ?? "cancelled"
+            if let reason, reason != "cancelled" { fields["reason"] = reason }
+            fields["elapsedMs"] = KVMIPC.now() &- start
+        }
+
+        func completed(_ result: String) {
+            fields["coreResult"] = result
+            let phase = fields["result"] as? String
+            if phase == "awaitingAck" || restoredBeforeAckResult {
+                restoredBeforeAckResult = false
+                if result != "ok", result != "cancelled", fields["reason"] == nil, fields["endReason"] == nil {
+                    reject(result)
+                }
+                return
+            }
+            guard phase == "requested" else { return }
+            if result == "ok" || result == "cancelled" {
+                fields["result"] = result
+                fields["elapsedMs"] = KVMIPC.now() &- start
+            } else {
+                reject(result)
+            }
+        }
+    }
+    private var latestSwitch: SwitchReport?
+    private var submittedSwitch: SwitchReport?
+    private var captureReport: SwitchReport?
+    private var attempt: [String: Any] {
+        get { captureReport?.fields ?? [:] }
+        set { captureReport?.fields = newValue }
+    }
+    private var retryTarget: String? {
+        guard latestSwitch?.fields["reason"] != nil else { return nil }
+        return latestSwitch?.fields["target"] as? String
+    }
+    private var readinessChange: [String: Any] = [:]
+
+    @discardableResult
+    private func beginSwitch(source: String, target: String) -> SwitchReport {
+        let report = SwitchReport(source: source, target: target, readiness: readinessChange)
+        latestSwitch = report
+        return report
+    }
     private var pending: [UInt64: Pending] = [:]
     private var replies: [String: (request: KVMIPC.Request, value: [String: Any], until: UInt64)] = [:]
     private let onEnabled: (Bool) -> Void
@@ -151,7 +260,7 @@ final class KVMController {
     private var editorRequests: [UInt64: (String?) -> Void] = [:]
     private var configRequests: [UInt64: (String?) -> Void] = [:]
 
-    func editorRequest(_ body: [String: Any], reply: @escaping (String?) -> Void) {
+    func editorRequest(_ body: [String: Any], source: String = "editor", reply: @escaping (String?) -> Void) {
         guard let action = body["action"] as? String, Self.editorActions.contains(action) else {
             reply("无法识别此操作。")
             return
@@ -159,6 +268,10 @@ final class KVMController {
         let callback: (String?) -> Void = { error in DispatchQueue.main.async { reply(error) } }
         queue.async { [self] in
             guard handle != nil else {
+                if action == "kvm.switch", let target = body["target"] as? String {
+                    beginSwitch(source: source, target: target).reject("coreUnavailable")
+                    publishKVM()
+                }
                 callback(["kvm.state", "kvm.doctor", "kvm.recheck"].contains(action) ? nil : "设备共享不可用")
                 return
             }
@@ -176,7 +289,7 @@ final class KVMController {
                 let request = KVMIPC.Request(v: 1, id: UUID().uuidString, cmd: command, args: target)
                 guard request.valid else { callback("请求参数无效"); return }
                 let connection = KVMIPC.Connection(deadline: KVMIPC.now() + (command == "pair" ? 65_000 : (command == "switch" ? 3500 : 2_000)))
-                self.command(request, connection: connection) { response in
+                self.command(request, connection: connection, source: source) { response in
                     self.publishKVM()
                     callback(Self.editorError(response))
                 }
@@ -193,7 +306,10 @@ final class KVMController {
                     callback("请求参数无效")
                     return
                 }
-                submitEditor(["cmd": "forget", "peer": id.uuidString], callback)
+                submitEditor(["cmd": "forget", "peer": id.uuidString]) { [weak self] error in
+                    if error == nil { self?.pointerPreferences.remove(id) }
+                    callback(error)
+                }
             case "saveLayout":
                 guard let revision = body["configRevision"] as? UInt64,
                       let topology = body["topology"] as? [String: Any] else {
@@ -204,6 +320,14 @@ final class KVMController {
             case "saveSettings":
                 guard let revision = body["revision"] as? UInt64, let patch = body["patch"] as? [String: Any] else {
                     callback("请求参数无效")
+                    return
+                }
+                if patch["windowsPointer"] != nil {
+                    let states = snapshot["devices"] as? [String: [String: Any]] ?? [:]
+                    let error = pointerPreferences.save(patch, revision: revision, config: editorConfig,
+                                                        trusted: trusted, states: states)
+                    if error == nil { publishKVM() }
+                    callback(error)
                     return
                 }
                 invalidate()
@@ -243,7 +367,11 @@ final class KVMController {
          "emergencyHotkeyOSStatus": emergencyCode.load(ordering: .acquiring),
          "interactive": inactive.isEmpty, "listener": snapshot["listening"] ?? NSNull(),
          "network": path.currentPath.status == .satisfied,
-         "nativeCaptureWindow": capturePolicy.rawValue,
+         "nativeCaptureWindow": "required", "lastCapture": latestSwitch?.fields ?? [:],
+         "lastError": lastError as Any? ?? NSNull(),
+         "readinessChange": readinessChange,
+         "captureBlockedBy": captureBlock as Any? ?? NSNull(),
+         "receiveBlockedBy": receiveBlock as Any? ?? NSNull(),
          "universalControlActive": universalControlActive,
          "otherMac": !knownMacs.isEmpty || discovered.contains(where: UniversalControl.isMac) || trusted.values.contains(where: UniversalControl.isMac),
          "tlsPins": snapshot["trustError"] as? Bool == true ? "invalid" : "available",
@@ -256,6 +384,7 @@ final class KVMController {
     private func publishKVM() {
         var config = editorConfig
         if !config.isEmpty { config["enabled"] = enabled }
+        let live = status()
         let state: [String: Any] = [
             "role": settings.role, "capabilities": ["pair", "return"] + (settings.controls ? ["capture"] : [])
                 + (settings.receives ? ["receive"] : []),
@@ -265,12 +394,16 @@ final class KVMController {
             "receiveDisplayId": receiveDisplay?.stableID as Any? ?? NSNull(),
             "localScreen": snapshot["localScreen"] ?? NSNull(), "peerScreen": snapshot["peerScreen"] ?? NSNull(), "available": handle != nil,
             "configRevision": config["revision"] ?? 0, "config": config, "localDevice": config["deviceName"] ?? "KeyArc",
-            "inputMode": status()["mode"] ?? "local", "cursorOwner": cursor.owner.rawValue,
-            "activeDeviceId": status()["activeDeviceId"] ?? NSNull(), "phase": snapshot["state"] ?? "offline",
-            "reason": (identityError ?? lastError) as Any? ?? NSNull(), "devices": devices, "onlineDeviceId": snapshot["peerId"] ?? NSNull(),
+            "inputMode": live["mode"] ?? "local", "cursorOwner": cursor.owner.rawValue,
+            "activeDeviceId": live["activeDeviceId"] ?? NSNull(), "phase": snapshot["state"] ?? "offline",
+            "transitionPeer": requestedSwitch?.intent.target ?? capture?.target ?? snapshot["peer"] ?? NSNull(),
+            "retryTarget": retryTarget as Any? ?? NSNull(),
+            "retryReason": latestSwitch?.fields["reason"] ?? NSNull(),
+            "reason": live["reason"] ?? NSNull(), "devices": devices, "onlineDeviceId": snapshot["peerId"] ?? NSNull(),
             "pendingPair": editorPair as Any? ?? NSNull(), "diagnostics": diagnostics(),
             "displays": localDisplays(),
             "deviceStates": snapshot["devices"] ?? [:],
+            "windowsPointerPercent": pointerPreferences.values.filter { trusted[$0.key] != nil },
             "handoffTarget": snapshot["handoffTarget"] ?? NSNull(),
             "topology": ["ready": topologyReady, "generation": displayGeneration.load(ordering: .acquiring)],
         ]
@@ -315,6 +448,56 @@ final class KVMController {
     }
 
     #if KVM_TESTS
+    func simulateAckRollback(result: String, resultFirst: Bool, reason: String? = nil,
+                             localCancel: Bool = false, newerTarget: Bool = false)
+        -> (report: [String: Any], retry: String?, owner: CursorCoordinator.Owner) {
+        let report = beginSwitch(source: "edge", target: "a")
+        report.fields["result"] = "awaitingAck"
+        captureReport = report
+        submittedSwitch = report
+        switchRequestID = 42
+        let active = Capture(lease: .init(generation: 2, epoch: 3), actionID: 19, token: 0,
+                             switchID: 42, afterRequest: 0, deadline: .max, target: "a", entry: .zero, seam: nil)
+        capture = active
+        activatingAction = active.actionID
+        panelAction.store(active.actionID, ordering: .releasing)
+        topologyGeneration = displayGeneration.load(ordering: .acquiring)
+        precondition(cursor.acquire(display: 7))
+        if newerTarget { beginSwitch(source: "menu", target: "b").reject("offline") }
+        if resultFirst { completed(42, result: result) }
+        let callbackBeforeRestore = resultFirst && result == "timed_out"
+        if callbackBeforeRestore { finishActivation(active, ok: true) }
+        if localCancel { invalidate() }
+        if let reason { attempt["endReason"] = reason }
+        _ = restore(position: nil, preservingSwitch: !localCancel)
+        if !resultFirst { completed(42, result: result) }
+        if !callbackBeforeRestore { finishActivation(active, ok: true) }
+        return (report.fields, retryTarget, cursor.owner)
+    }
+
+    func simulateEarlyRefusals() -> [[String: Any]] {
+        let previous = beginSwitch(source: "edge", target: "a")
+        previous.fields["result"] = "remote"
+        captureReport = previous
+        let next = beginSwitch(source: "hotkey", target: "b")
+        next.fields["request"] = UInt64(42)
+        submittedSwitch = next
+        switchRequestID = 42
+        completed(42, result: "offline")
+        attempt["rollback"] = "restored"
+        let offline = latestSwitch?.fields ?? [:]
+        enabled = true
+        // No display topology installed. This must fail before sending any command.
+        _ = switchTo(.init(target: "c", seam: nil, position: 0, displayGeneration: 1), source: "menu")
+        completed(42, result: "ok")
+        return [previous.fields, offline, latestSwitch?.fields ?? [:]]
+    }
+
+    func simulateHistory(_ error: String) -> [String: Any] {
+        lastError = error
+        return status()
+    }
+
     func simulateSavedConfig(_ config: [String: Any], display: KVMTopology.Display, snapshot: [String: Any]) {
         self.snapshot = snapshot
         topology = KVMTopology(displays: [display], side: .left, corners: 24)
@@ -325,8 +508,9 @@ final class KVMController {
     }
     #endif
 
-    init(router: InputRouter, onEnabled: @escaping (Bool) -> Void) {
+    init(router: InputRouter, cursorBackend: CursorBackend = QuartzCursor(), onEnabled: @escaping (Bool) -> Void) {
         self.router = router
+        self.cursor = CursorCoordinator(backend: cursorBackend)
         self.onEnabled = onEnabled
     }
 
@@ -374,7 +558,6 @@ final class KVMController {
         let inputSettings = (try? Data(contentsOf: config)).flatMap {
             try? JSONDecoder().decode(Settings.self, from: $0)
         } ?? Settings()
-        capturePolicy = CapturePolicy(UserDefaults.standard.object(forKey: "kvmNativeCaptureWindow") as? Bool)
         registerEmergency(inputSettings.hotkeys.emergency)
         displayCallbackInstalled = CGDisplayRegisterReconfigurationCallback(
             Self.displayChanged, Unmanaged.passUnretained(self).toOpaque()) == .success
@@ -541,15 +724,16 @@ final class KVMController {
             displayCallbackInstalled = false
         }
         invalidate()
-        let core = queue.sync {
+        let (core, restored) = queue.sync {
             stopping = true
             router.observeReceiver(0) { _ in }
-            router.returnLocal()
+            router.restoreAsync()
+            if capture != nil { _ = restore(position: nil) }
             for _ in 0..<3 where cursor.owner != .local { _ = restore(position: nil) }
-            return handle
+            return (handle, cursor.owner == .local)
         }
         returnOverlay?.dismiss()
-        captureWindow.close()
+        if restored, let id = captureWindow.actionID { captureWindow.close(actionID: id) }
         guard let core else { return }
         _ = keyarc_core_stop(core)
         queue.sync {
@@ -566,13 +750,25 @@ final class KVMController {
     private func revoke(reason: String? = nil) {
         updateReturnCue()
         if let reason { lastError = reason }
+        if capture != nil, let reason { attempt["endReason"] = reason }
         _ = restore(position: nil)
         _ = send(["cmd": "return"])
     }
 
     private func restore(position: UInt16?, preservingSwitch: Bool = false, destination: KVMTopology.Destination? = nil) -> Bool {
+        let revokedPanel = panelAction.exchange(0, ordering: .acquiringAndReleasing)
+        activatingAction = nil
         router.restoreAsync()
-        if capture != nil { localReturnAt = KVMIPC.now() }
+        let endedSwitch = capture?.switchID
+        let cancelled = acquiringAction
+        acquiringAction = nil
+        if let capture {
+            localReturnAt = KVMIPC.now()
+            if cancelled != nil || cursor.owner == .acquiring {
+                captureReport?.restored(waitingForCore: preservingSwitch && captureReport === submittedSwitch &&
+                    capture.switchID == switchRequestID && capture.token == revocation.load(ordering: .acquiring))
+            }
+        }
         let live = topologyGeneration == displayGeneration.load(ordering: .acquiring)
             ? topology : KVMTopology.read(side: settings.edge.side, corners: settings.edge.cornerDp)
         let target = destination.flatMap { target in
@@ -586,16 +782,21 @@ final class KVMController {
             live.returnPoint(entry: state.entry, seam: state.seam, position: position, primary: CGMainDisplayID())
         }
         let ok = cursor.restore(point: point, fallbackDisplay: CGMainDisplayID(), validDisplays: Set(live.displays.map(\.id)))
+        if capture != nil {
+            attempt["rollback"] = ok ? "restored" : cursor.owner == .local ? "warpFailed" : "retrying"
+            if attempt["quartz"] != nil { attempt["quartz"] = cursor.results }
+        }
+        if let id = cursor.panelToClose(revoked: revokedPanel) {
+            DispatchQueue.main.async { [weak self] in self?.captureWindow.close(actionID: id) }
+        }
         if cursor.owner == .local {
             capture = nil
             if !preservingSwitch { requestedSwitch = nil }
-            if usingCaptureWindow {
-                usingCaptureWindow = false
-                DispatchQueue.main.async { [weak self] in self?.captureWindow.close() }
-            }
         } else {
             retryRestore = KVMIPC.now() + 100
         }
+        if let cancelled { acknowledge(cancelled, false) }
+        if let endedSwitch, pending[endedSwitch]?.coreSucceeded == true { complete(endedSwitch, 7) }
         if !ok { lastError = "cursorRestore" }
         return ok
     }
@@ -619,9 +820,29 @@ final class KVMController {
         return AXIsProcessTrusted()
     }
     private var hasCapturePermission: Bool { Self.hasInputPermission() }
-    private var captureReady: Bool {
-        settings.controls && inactive.isEmpty && topologyReady && router.healthy && emergencyCode.load(ordering: .acquiring) == 0
-            && hasCapturePermission && !IsSecureEventInputEnabled()
+    private var captureBlock: String? {
+        if !settings.controls { return "receiverOnly" }
+        if let source = inactive.sorted().first { return source }
+        if !topologyReady { return "displayChanged" }
+        if recordingShortcut.load(ordering: .acquiring) { return "recording" }
+        if emergencyCode.load(ordering: .acquiring) != 0 { return "hotkeyUnavailable" }
+        if !router.healthy { return router.isRunning ? "tapStalled" : "tapStopped" }
+        if !hasCapturePermission { return "accessibility" }
+        if IsSecureEventInputEnabled() { return "secureInput" }
+        return nil
+    }
+
+    private var captureReady: Bool { captureBlock == nil }
+
+    private var currentReason: String? {
+        if let identityError { return identityError }
+        if cursor.owner == .restoring { return "cursorRestore" }
+        guard enabled, !recordingShortcut.load(ordering: .acquiring) else { return nil }
+        if let source = inactive.sorted().first { return source }
+        if !topologyReady { return "displayChanged" }
+        if IsSecureEventInputEnabled() { return "secureInput" }
+        if settings.controls ? !captureReady : !receiveReady { return "platformUnavailable" }
+        return nil
     }
 
     private func rebuildTopology() {
@@ -678,7 +899,7 @@ final class KVMController {
                     self.invalidate()
                     self.revoke()
                 } else if intent.seam == nil || revision == (self.editorConfig["revision"] as? UInt64 ?? 0) {
-                    _ = self.switchTo(intent)
+                    _ = self.switchTo(intent, source: intent.seam == nil ? "hotkey" : "edge")
                 }
             }
         }
@@ -694,10 +915,18 @@ final class KVMController {
         inactive.isEmpty && hasCapturePermission && !IsSecureEventInputEnabled()
     }
 
-    private var receiveReady: Bool {
-        settings.receives && topologyReady && receiveDisplay != nil && canRelease
-            && emergencyCode.load(ordering: .acquiring) == 0
+    private var receiveBlock: String? {
+        if !settings.receives { return "controllerOnly" }
+        if let source = inactive.sorted().first { return source }
+        if !topologyReady || receiveDisplay == nil { return "displayChanged" }
+        if recordingShortcut.load(ordering: .acquiring) { return "recording" }
+        if emergencyCode.load(ordering: .acquiring) != 0 { return "hotkeyUnavailable" }
+        if !hasCapturePermission { return "accessibility" }
+        if IsSecureEventInputEnabled() { return "secureInput" }
+        return nil
     }
+
+    private var receiveReady: Bool { receiveBlock == nil }
 
     private static func panelPixels(_ id: CGDirectDisplayID) -> CGSize {
         let modes = CGDisplayCopyAllDisplayModes(id, nil) as? [CGDisplayMode] ?? []
@@ -741,15 +970,19 @@ final class KVMController {
 
     private func updateReadiness() {
         guard let handle else { return }
-        let secure = IsSecureEventInputEnabled()
-        let ready = captureReady
+        let blocker = captureBlock
+        let ready = blocker == nil
         let receiver = receiveReady
         let generation = displayGeneration.load(ordering: .acquiring)
         guard ready != lastReady || receiver != lastReceiveReady || advertisedGeneration != generation else { return }
+        let reason = settings.controls && !ready ? (blocker ?? "captureUnavailable")
+            : settings.receives && !receiver ? (receiveBlock ?? "receiveUnavailable") : "ready"
+        readinessChange = ["capture": ready, "receive": receiver, "reason": reason,
+                           "previousCapture": lastReady, "previousReceive": lastReceiveReady]
+        if capture != nil { attempt["readinessChange"] = readinessChange }
         if (lastReady && !ready) || (lastReceiveReady && !receiver) {
             invalidate()
-            let recording = recordingShortcut.load(ordering: .acquiring)
-            revoke(reason: secure ? "secureInput" : recording ? nil : "platformUnavailable")
+            revoke(reason: reason)
         }
         let flags: UInt16 = (ready ? 2 : 0) | (receiver ? 1 : 0)
         var result = KeyArcKvmPlatformResult(generation: 0, action_id: 0, epoch: 0,
@@ -821,10 +1054,22 @@ final class KVMController {
         }
     }
 
-    private func switchTo(_ intent: InputRouter.SwitchIntent) -> UInt64? {
-        guard captureReady, enabled, cursor.owner != .restoring,
-              intent.displayGeneration == topologyGeneration else { return nil }
-        guard switchRequestID == 0, cursor.owner != .acquiring else { return nil }
+    private func switchTo(_ intent: InputRouter.SwitchIntent, source: String) -> UInt64? {
+        let report = beginSwitch(source: source, target: intent.target)
+        if let pendingTarget = requestedSwitch?.intent.target ?? (cursor.owner == .remote ? nil : capture?.target),
+           pendingTarget != intent.target {
+            report.reject("targetChanged")
+            invalidate()
+            revoke(reason: "targetChanged")
+            return nil
+        }
+        guard switchRequestID == 0, cursor.owner != .acquiring, cursor.owner != .restoring else {
+            report.reject("busy")
+            return nil
+        }
+        guard enabled else { report.reject("disabled"); return nil }
+        if let blocker = captureBlock { report.reject(blocker); return nil }
+        guard intent.displayGeneration == topologyGeneration else { report.reject("displayChanged"); return nil }
         var target = intent
         if intent.seam == nil, settings.topology?.usesLegacyEdge != false, settings.edge.enabled,
            let point = CGEvent(source: nil)?.location,
@@ -835,15 +1080,16 @@ final class KVMController {
         }
         let side = target.seam.map { Int($0.side.opposite.rawValue) } ?? 4
         let id = send(["cmd": "switch", "target": target.target, "edge": side, "position": Int(target.position)])
-        if let id {
-            switchRequestID = id
-            switchDeadline = KVMIPC.now() + 3150
-            requestedSwitch = (target, revocation.load(ordering: .acquiring))
-        }
+        guard let id else { report.reject("submissionFailed"); return nil }
+        switchRequestID = id
+        report.fields["request"] = id
+        submittedSwitch = report
+        switchDeadline = report.start + 3150
+        requestedSwitch = (target, revocation.load(ordering: .acquiring))
         return id
     }
 
-    private func command(_ request: KVMIPC.Request, connection: KVMIPC.Connection,
+    private func command(_ request: KVMIPC.Request, connection: KVMIPC.Connection, source: String = "cli",
                          reply: @escaping ([String: Any]) -> Void) {
         guard connection.active else { return }
         let now = KVMIPC.now()
@@ -860,9 +1106,14 @@ final class KVMController {
             finish(0, ["checks": diagnostics()])
             return
         }
-        guard handle != nil, !stopping else { finish(3); return }
-
         let command: String = request.cmd == "switch" && request.target == "local" ? "return" : request.cmd
+        func reject(_ code: Int, _ reason: String) {
+            if command == "switch" {
+                beginSwitch(source: source, target: request.target ?? "").reject(reason)
+            }
+            finish(code)
+        }
+        guard handle != nil, !stopping else { reject(3, "coreUnavailable"); return }
         var coreID: UInt64?
         var targetPeer: String?
         switch command {
@@ -876,21 +1127,21 @@ final class KVMController {
                 return
             }
         case "enable":
-            guard !settings.controls || emergencyCode.load(ordering: .acquiring) == 0 else { finish(7); return }
+            guard emergencyCode.load(ordering: .acquiring) == 0 else { finish(7); return }
             coreID = send(["cmd": "enable"])
         case "pair", "switch":
-            guard enabled, inactive.isEmpty else { finish(7); return }
-            guard let target = request.target else { finish(2); return }
+            guard enabled, inactive.isEmpty else { reject(7, inactive.sorted().first ?? "disabled"); return }
+            guard let target = request.target else { reject(2, "invalid"); return }
             let matches = KVMIPC.matchingDevices(target, aliases: settings.devices.mapValues(\.alias),
                                                 trusted: trusted, discovered: discovered)
-            if matches.count > 1 { finish(2); return }
+            if matches.count > 1 { reject(2, "ambiguousTarget"); return }
             let match = matches.first
             if command == "switch" {
-                guard captureReady else { finish(7); return }
-                guard let match else { finish(2); return }
-                guard trusted[match] != nil else { finish(4); return }
+                if let blocker = captureBlock { reject(7, blocker); return }
+                guard let match else { reject(2, "unknownTarget"); return }
+                guard trusted[match] != nil else { reject(4, "unauthorized"); return }
                 targetPeer = match
-                coreID = switchTo(.init(target: match, seam: nil, position: 0, displayGeneration: topologyGeneration))
+                coreID = switchTo(.init(target: match, seam: nil, position: 0, displayGeneration: topologyGeneration), source: source)
             } else {
                 let configured = match.flatMap { settings.devices[$0]?.manualEndpoints.first }
                 let address = match.flatMap { id in
@@ -920,7 +1171,7 @@ final class KVMController {
         value["owner"] = cursor.owner.rawValue
         let receiving = snapshot["mode"] as? String == "receiving"
         value["mode"] = receiving ? "receiving" : cursor.owner == .remote ? "remote"
-            : (cursor.owner == .acquiring ? "transitioning" : "local")
+            : (capture != nil || snapshot["mode"] as? String == "transitioning" || requestedSwitch != nil ? "transitioning" : "local")
         if cursor.owner == .remote, let capture { value["activeDeviceId"] = capture.target }
         else { value["activeDeviceId"] = receiving ? (snapshot["peer"] ?? NSNull()) : NSNull() }
         value["displays"] = localDisplays()
@@ -928,6 +1179,7 @@ final class KVMController {
         value["displayGeneration"] = displayGeneration.load(ordering: .acquiring)
         value["available"] = (captureReady || receiveReady) && enabled
         value["permissions"] = ["capture": hasCapturePermission, "secureInput": IsSecureEventInputEnabled()]
+        value["reason"] = currentReason as Any? ?? NSNull()
         value["lastError"] = (identityError ?? lastError) as Any? ?? NSNull()
         return value
     }
@@ -962,6 +1214,13 @@ final class KVMController {
                 topologyRefreshAt = 0
                 rebuildTopology()
             }
+            if let capture, acquiringAction != nil {
+                if capture.token != revocation.load(ordering: .acquiring) {
+                    revoke(reason: "cancelled")
+                } else if now >= capture.deadline {
+                    revoke(reason: "foregroundTimeout")
+                }
+            }
             if now >= nextReadiness {
                 nextReadiness = now + (capture == nil && snapshot["mode"] as? String != "receiving" ? 100 : 20)
                 updateReadiness()
@@ -969,13 +1228,15 @@ final class KVMController {
             if cursor.owner == .restoring && now >= retryRestore { _ = restore(position: nil, preservingSwitch: true) }
             if switchRequestID != 0 && now >= switchDeadline {
                 let expired = switchRequestID
+                submittedSwitch?.reject("switchDeadline")
+                submittedSwitch = nil
                 switchRequestID = 0
                 requestedSwitch = nil
                 send(["cmd": "cancel", "request": expired])
                 if cursor.owner == .acquiring { invalidate(); revoke(reason: "switchDeadline") }
             }
             if now >= nextStatus {
-                nextStatus = now + (cursor.owner == .acquiring || switchRequestID != 0 ? 5 : 100)
+                nextStatus = now + (acquiringAction != nil || cursor.owner == .acquiring || switchRequestID != 0 ? 5 : 100)
                 _ = send(["cmd": "status"])
             }
             if now >= devicesAt {
@@ -985,7 +1246,8 @@ final class KVMController {
             }
             for (id, entry) in pending where now >= entry.deadline || !entry.connection.active {
                 _ = send(["cmd": "cancel", "request": id])
-                if entry.request.cmd == "switch" && entry.request.target != "local" && cursor.owner != .remote {
+                if entry.request.cmd == "switch", entry.request.target != "local", cursor.owner != .remote,
+                   id == switchRequestID || capture?.switchID == id {
                     invalidate()
                     revoke(reason: "switchDeadline")
                 }
@@ -1047,7 +1309,7 @@ final class KVMController {
             case 103 where !stopping:
                 if let state = try? JSONSerialization.jsonObject(with: Data(pollBuffer.prefix(required))) as? [String: Any] {
                     if state["mode"] != nil {
-                        updateSnapshot(state)
+                        updateSnapshot(state, request: action.request_id)
                         if now >= nextView { nextView = now + 100; publishKVM() }
                     }
                     else if state["config"] != nil {
@@ -1090,6 +1352,12 @@ final class KVMController {
             return
         }
         if id == switchRequestID {
+            submittedSwitch?.completed(result)
+            submittedSwitch = nil
+            if result != "ok", acquiringAction != nil, capture?.target == requestedSwitch?.intent.target {
+                attempt["endReason"] = result
+                _ = restore(position: nil)
+            }
             switchRequestID = 0
             requestedSwitch = nil
         }
@@ -1101,8 +1369,13 @@ final class KVMController {
             setSharingEnabled(entry.request.cmd == "enable")
         }
         if code == 0, entry.request.cmd == "switch", entry.request.target != "local" {
-            pending[id]?.coreSucceeded = true
-            if cursor.owner != .remote || capture?.target != entry.targetPeer { nextStatus = 0; return }
+            guard let capture, capture.target == entry.targetPeer else { complete(id, 7); return }
+            if cursor.owner != .remote {
+                guard cursor.owner == .acquiring, capture.switchID == id else { complete(id, 7); return }
+                pending[id]?.coreSucceeded = true
+                nextStatus = 0
+                return
+            }
         }
         if entry.request.cmd == "return" || entry.request.target == "local" || entry.request.cmd == "disable" {
             let release = KVMIPC.now() &- localReturnAt < 150 &&
@@ -1116,7 +1389,7 @@ final class KVMController {
 
     private var switchRequestID: UInt64 = 0
     private var switchDeadline: UInt64 = 0
-    private var activating: InputRouter.Lease?
+    private var activatingAction: UInt64?
 
     private func setSharingEnabled(_ value: Bool) {
         guard enabled != value else { return }
@@ -1127,7 +1400,7 @@ final class KVMController {
         DispatchQueue.main.async { notify(value) }
     }
 
-    private func updateSnapshot(_ state: [String: Any]) {
+    private func updateSnapshot(_ state: [String: Any], request: UInt64) {
         let previousPeer = snapshot["edgePeerId"] as? String
         let previousReady = readyPeers(snapshot)
         snapshot = state
@@ -1137,100 +1410,155 @@ final class KVMController {
         } else if previousPeer != state["edgePeerId"] as? String || previousReady != readyPeers(state) {
             updateSwitching()
         }
-        if state["mode"] as? String == "remote", let capture,
-           capture.lease.generation == state["generation"] as? UInt64,
-           capture.lease.epoch == state["epoch"] as? UInt32,
-           let id = state["peer"] as? String, let peer = UUID(uuidString: id) {
-            guard cursor.owner == .acquiring, activating != capture.lease else { return }
+        // Status replies already queued before Acquire may still describe the old lease.
+        if let capture, request > capture.afterRequest, cursor.owner != .restoring, cursor.owner != .remote,
+           !Self.matches(state, lease: capture.lease, target: capture.target) {
+            attempt["endReason"] = "leaseChanged"
+            _ = restore(position: nil, preservingSwitch: true)
+            return
+        }
+        if state["mode"] as? String == "remote", let capture, request > capture.afterRequest,
+           let peer = UUID(uuidString: capture.target) {
+            let id = capture.target
+            guard cursor.owner == .acquiring, activatingAction != capture.actionID else { return }
             let lease = capture.lease
-            guard captureReady else { invalidate(); revoke(reason: "captureRevoked"); return }
-            activating = lease
-            let token = revocation.load(ordering: .acquiring)
-            router.activateAsync(lease, peer: peer) { [weak self] ok in
-                guard let self else { return }
-                self.queue.async {
-                    if self.activating == lease { self.activating = nil }
-                    guard self.capture?.lease == lease else { return }
-                    if ok && self.captureReady && token == self.revocation.load(ordering: .acquiring) {
-                        self.cursor.commit()
-                        for (id, entry) in self.pending where entry.coreSucceeded && entry.targetPeer == capture.target {
-                            self.complete(id, 0, data: self.status())
-                        }
-                    } else {
-                        self.invalidate()
-                        self.revoke(reason: "captureRevoked")
-                        for (id, entry) in self.pending where entry.coreSucceeded && entry.targetPeer == capture.target {
-                            self.complete(id, 7)
-                        }
-                    }
-                }
+            guard captureReady, capture.token == revocation.load(ordering: .acquiring) else {
+                invalidate()
+                revoke(reason: "captureRevoked")
+                return
+            }
+            activatingAction = capture.actionID
+            let peers = state["devices"] as? [String: [String: Any]]
+            let motion = InputRouter.PointerMotion(percent: pointerPreferences.values[id],
+                                                   platform: peers?[id]?["platform"] as? String)
+            router.activateAsync(lease, peer: peer, pointer: motion) { [weak self] ok in
+                self?.queue.async { [weak self] in self?.finishActivation(capture, ok: ok) }
             }
         }
     }
 
+    private func finishActivation(_ expected: Capture, ok: Bool) {
+        // A failed Quartz restore retains capture solely to retry cleanup.
+        // Its late router callback must not commit or revoke a newer action.
+        guard cursor.owner == .acquiring, expected.actionID != 0, activatingAction == expected.actionID,
+              panelAction.load(ordering: .acquiring) == expected.actionID,
+              let capture, capture.actionID == expected.actionID, capture.token == expected.token,
+              capture.lease == expected.lease, capture.target == expected.target,
+              attempt["result"] as? String == "awaitingAck" else { return }
+        activatingAction = nil
+        guard ok, captureReady, expected.token == revocation.load(ordering: .acquiring) else {
+            invalidate()
+            revoke(reason: "captureRevoked")
+            return
+        }
+        cursor.commit()
+        attempt["result"] = "remote"
+        attempt["elapsedMs"] = KVMIPC.now() &- attemptStart
+        if let id = capture.switchID, pending[id]?.coreSucceeded == true {
+            complete(id, 0, data: status())
+        }
+    }
+
+    static func matches(_ state: [String: Any], lease: InputRouter.Lease, target: String) -> Bool {
+        let mode = state["mode"] as? String
+        return (mode == "transitioning" || mode == "remote") &&
+            state["peer"] as? String == target && state["generation"] as? UInt64 == lease.generation &&
+            state["epoch"] as? UInt32 == lease.epoch
+    }
+
+    static func activationBudget(_ remaining: Int32) -> UInt64 {
+        // Leave time for the platform result, Activate and Ack on this same lease.
+        UInt64(max(0, Int(remaining) - 200))
+    }
+
+    private let panelAction = Atomic<UInt64>(0)
+    private var attemptStart: UInt64 = 0
+
     private func acquire(_ action: KeyArcKvmAction, adjacent: String?) {
+        let now = KVMIPC.now()
         let rev = revocation.load(ordering: .acquiring)
         let target = adjacent ?? requestedSwitch?.intent.target
         let seam = adjacent == nil ? requestedSwitch?.intent.seam : nil
-        guard !stopping, let target, captureReady,
+        guard capture == nil, cursor.owner == .local else { acknowledge(action, false); return }
+        let report = adjacent.map { beginSwitch(source: "adjacent", target: $0) } ?? submittedSwitch
+        guard let report else { acknowledge(action, false); return }
+        captureReport = report
+        attemptStart = report.start
+        let budget = Self.activationBudget(action.a)
+        report.fields.merge(["action": action.action_id, "generation": action.generation, "epoch": action.epoch,
+                             "remainingMs": action.a, "budgetMs": budget, "result": "preparing",
+                             "elapsedMs": now &- attemptStart]) { _, new in new }
+        guard !stopping, enabled, let target, captureReady, budget > 0,
               adjacent != nil || requestedSwitch?.revocation == rev,
               let point = CGEvent(source: nil)?.location,
-              let display = topology.displays.first(where: { $0.rect.contains(point) }) ?? topology.displays.first,
-              cursor.owner == .local else { acknowledge(action, false); return }
+              let display = topology.displays.first(where: { $0.rect.contains(point) }) ?? topology.displays.first else {
+            if let blocker = captureBlock { report.reject(blocker) }
+            else if budget == 0 { report.reject("leaseDeadline") }
+            else { report.fields["result"] = "cancelled" }
+            acknowledge(action, false)
+            return
+        }
         let lease = InputRouter.Lease(generation: action.generation, epoch: action.epoch)
-        capture = Capture(lease: lease, target: target, entry: point, seam: seam)
-        let token = rev
-        router.prepareAsync(lease, ifCurrent: { [weak self] in
-            self?.revocation.load(ordering: .acquiring) == token
-        }, result: { [weak self] ok in
+        let deadline = now + budget
+        capture = Capture(lease: lease, actionID: action.action_id, token: rev, switchID: adjacent == nil ? switchRequestID : nil,
+                          afterRequest: sequence, deadline: deadline,
+                          target: target, entry: point, seam: seam)
+        acquiringAction = action
+        panelAction.store(action.action_id, ordering: .releasing)
+        let current: () -> Bool = { [weak self] in
+            self?.revocation.load(ordering: .acquiring) == rev &&
+                self?.panelAction.load(ordering: .acquiring) == action.action_id
+        }
+        router.prepareAsync(lease, ifCurrent: current) { [weak self] ok in
             self?.queue.async { [weak self] in
-                guard let self, self.capture?.lease == lease else { return }
-                guard ok, self.captureReady, token == self.revocation.load(ordering: .acquiring) else {
-                    _ = self.restore(position: nil)
-                    self.acknowledge(action, false)
+                guard let self, self.acquiringAction?.action_id == action.action_id else { return }
+                guard ok, current(), self.captureReady else {
+                    self.revoke(reason: self.captureBlock ?? "routerCancelled")
                     return
                 }
-                self.acquireCursor(action, lease: lease, token: token, display: display.id)
-            }
-        })
-    }
-
-    enum CapturePolicy: String {
-        case `default`, enabled, disabled
-
-        init(_ override: Bool?) {
-            self = override.map { $0 ? .enabled : .disabled } ?? .default
-        }
-
-        func prepare(open: (@escaping (Bool) -> Void) -> Void, finish: @escaping (Bool) -> Void) {
-            if self == .disabled { finish(true) }
-            else { open(finish) }
-        }
-    }
-
-    private func acquireCursor(_ action: KeyArcKvmAction, lease: InputRouter.Lease, token: UInt64,
-                               display: CGDirectDisplayID) {
-        let policy = capturePolicy
-        usingCaptureWindow = policy != .disabled
-        DispatchQueue.main.async { [weak self] in
-            guard let self, token == self.revocation.load(ordering: .acquiring) else { return }
-            let finish: (Bool) -> Void = { [weak self] front in
-                guard let self else { return }
-                self.queue.sync {
-                    guard self.capture?.lease == lease else { return }
-                    let eligible = Thread.isMainThread && front && !self.stopping && self.captureReady &&
-                        token == self.revocation.load(ordering: .acquiring)
-                    let acquired = eligible && self.cursor.acquire(display: display)
-                    if !acquired || token != self.revocation.load(ordering: .acquiring) {
-                        _ = self.restore(position: nil)
-                        self.acknowledge(action, false)
-                    } else {
-                        self.acknowledge(action, true)
-                    }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.captureWindow.open(actionID: action.action_id, until: deadline, current: current, lost: { [weak self] in
+                        guard let self, current() else { return }
+                        self.invalidate()
+                        self.queue.async {
+                            guard self.capture?.lease == lease else { return }
+                            let remote = self.cursor.owner == .remote
+                            self.revoke(reason: remote ? "lostAfterCapture" : "lostWhilePreparing")
+                        }
+                    }, report: { [weak self] report in
+                        self?.queue.async { [weak self] in
+                            self?.finishCapture(action, display: display.id, report: report, current: current)
+                        }
+                    })
                 }
             }
-            policy.prepare(open: self.captureWindow.open, finish: finish)
         }
+    }
+
+    private func finishCapture(_ action: KeyArcKvmAction, display: CGDirectDisplayID,
+                               report: CaptureWindow.Report, current: () -> Bool) {
+        guard attempt["action"] as? UInt64 == action.action_id else { return }
+        attempt["activation"] = report.activation
+        attempt["active"] = report.active
+        attempt["key"] = report.key
+        attempt["foreground"] = report.result
+        guard acquiringAction?.action_id == action.action_id, let capture else { return }
+        guard report.result == "confirmed", report.active, report.key, current(), !stopping,
+              captureReady, KVMIPC.now() < capture.deadline else {
+            revoke(reason: captureBlock ?? (report.result == "confirmed" ? "captureRevoked" : report.result))
+            return
+        }
+        let acquired = cursor.acquire(display: display)
+        attempt["quartz"] = cursor.results
+        attempt["elapsedMs"] = KVMIPC.now() &- attemptStart
+        guard acquired, current(), captureReady, KVMIPC.now() < capture.deadline else {
+            revoke(reason: acquired ? "captureRevoked" : "quartzFailed")
+            return
+        }
+        acquiringAction = nil
+        attempt["result"] = "awaitingAck"
+        acknowledge(action, true)
     }
 
     private func acknowledge(_ action: KeyArcKvmAction, _ ok: Bool) {
@@ -1270,69 +1598,162 @@ final class KVMController {
     private enum Error: Swift.Error { case core }
 }
 
+// Main-thread state machine. Neither activation nor a key notification alone grants capture.
+struct ForegroundGate {
+    enum Phase { case idle, activating, keying, verifying, confirmed, finished }
+    enum Effect: Equatable { case none, activate, makeKey, verify, confirmed, failed(String), lost }
+    enum Event { case start, active, key, nextTurn, resign, cancel, timeout }
+    private(set) var phase = Phase.idle
+
+    mutating func step(_ event: Event, active: Bool, key: Bool, current: Bool = true) -> Effect {
+        guard phase != .finished else { return .none }
+        if phase == .confirmed {
+            guard event == .resign || event == .cancel else { return .none }
+            phase = .finished
+            return event == .resign && current ? .lost : .none
+        }
+        func failure(_ event: Event) -> String? {
+            if !current || event == .cancel { return "cancelled" }
+            if event == .timeout { return active ? "keyTimeout" : "activationTimeout" }
+            if event == .resign { return "lostWhilePreparing" }
+            return nil
+        }
+        if let reason = failure(event) {
+            phase = .finished
+            return .failed(reason)
+        }
+        switch (phase, event) {
+        case (.idle, .start):
+            phase = active ? .keying : .activating
+            return active ? .makeKey : .activate
+        case (.activating, .active) where active:
+            phase = .keying
+            return .makeKey
+        case (.keying, .key) where active && key:
+            phase = .verifying
+            return .verify
+        case (.verifying, .nextTurn):
+            guard active && key else { phase = .finished; return .failed("lostWhilePreparing") }
+            phase = .confirmed
+            return .confirmed
+        default: return .none
+        }
+    }
+}
+
 private final class CaptureWindow: NSObject, NSWindowDelegate {
     private final class Panel: NSPanel { override var canBecomeKey: Bool { true } }
-    private let lost: () -> Void
+    struct Report {
+        let result: String
+        let activation: String
+        let active: Bool
+        let key: Bool
+    }
     private var window: Panel?
+    private(set) var actionID: UInt64?
     var isOpen: Bool { window != nil }
     private var prior: NSRunningApplication?
-    private var ready: ((Bool) -> Void)?
+    private var gate = ForegroundGate()
+    private var activation = "notRequested"
+    private var deadline: UInt64 = 0
+    private var current: (() -> Bool)?
+    private var report: ((Report) -> Void)?
+    private var lost: (() -> Void)?
 
-    init(lost: @escaping () -> Void) { self.lost = lost }
-
-    func open(_ completion: @escaping (Bool) -> Void) {
-        guard window == nil else { completion(NSApp.isActive && window?.isKeyWindow == true); return }
-        ready = completion
+    func open(actionID: UInt64, until deadline: UInt64, current: @escaping () -> Bool,
+              lost: @escaping () -> Void, report: @escaping (Report) -> Void) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard window == nil, current(), KVMIPC.now() < deadline else {
+            report(Report(result: "cancelled", activation: "notRequested", active: NSApp.isActive, key: false))
+            return
+        }
+        self.actionID = actionID
+        self.deadline = deadline
+        self.current = current
+        self.lost = lost
+        self.report = report
+        gate = ForegroundGate()
+        activation = NSApp.isActive ? "alreadyActive" : "notRequested"
         prior = NSWorkspace.shared.frontmostApplication
-        let window = Panel(contentRect: CGRect(x: 0, y: 0, width: 2, height: 2),
-                           styleMask: [.borderless], backing: .buffered, defer: false)
-        window.level = .floating
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.ignoresMouseEvents = true
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.delegate = self
-        self.window = window
-        NotificationCenter.default.addObserver(self, selector: #selector(checkActivation(_:)),
+        let panel = Panel(contentRect: CGRect(x: 0, y: 0, width: 2, height: 2),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isExcludedFromWindowsMenu = true
+        panel.delegate = self
+        window = panel
+        NotificationCenter.default.addObserver(self, selector: #selector(activated),
                                                name: NSApplication.didBecomeActiveNotification, object: NSApp)
-        // Designate only the invisible panel before activating the accessory.
-        window.isExcludedFromWindowsMenu = true
-        window.makeKeyAndOrderFront(nil)
-        NSRunningApplication.current.activate(options: [])
-        window.makeKey()
-        checkActivation()
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self, weak window] in
-            guard let self, let window, self.window === window else { return }
-            self.finish(NSApp.isActive && window.isKeyWindow)
+        NotificationCenter.default.addObserver(self, selector: #selector(resigned),
+                                               name: NSApplication.didResignActiveNotification, object: NSApp)
+        panel.orderFront(nil)
+        handle(.start)
+        let remaining = deadline - min(deadline, KVMIPC.now())
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(remaining))) {
+            [weak self, weak panel] in
+            guard let self, let panel, self.window === panel else { return }
+            self.handle(.timeout)
         }
     }
 
-    private func finish(_ front: Bool) {
-        let result = ready
-        ready = nil
-        result?(front)
+    private func handle(_ event: ForegroundGate.Event) {
+        guard let panel = window else { return }
+        let active = NSApp.isActive
+        let key = panel.isKeyWindow
+        let expired = gate.phase != .confirmed && KVMIPC.now() >= deadline
+        switch gate.step(expired ? .timeout : event, active: active, key: key, current: current?() == true) {
+        case .activate:
+            activation = "NSApp.activate (void)"
+            NSApp.activate()
+        case .makeKey:
+            panel.makeKey()
+            handle(.key)
+        case .verify:
+            DispatchQueue.main.async { [weak self, weak panel] in
+                guard let self, let panel, self.window === panel else { return }
+                self.handle(.nextTurn)
+            }
+        case .confirmed: finish("confirmed", active: active, key: key)
+        case .failed(let reason): finish(reason, active: active, key: key)
+        case .lost: lost?()
+        case .none: break
+        }
     }
 
-    @objc private func checkActivation(_ notification: Notification? = nil) {
-        if NSApp.isActive && window?.isKeyWindow == true { finish(true) }
+    private func finish(_ result: String, active: Bool, key: Bool) {
+        let callback = report
+        report = nil
+        callback?(Report(result: result, activation: activation, active: active, key: key))
     }
 
-    func windowDidBecomeKey(_ notification: Notification) { checkActivation(notification) }
+    @objc private func activated() { handle(.active) }
+    @objc private func resigned() { handle(.resign) }
+    func windowDidBecomeKey(_ notification: Notification) {
+        if notification.object as? Panel === window { handle(.key) }
+    }
+    func windowDidResignKey(_ notification: Notification) {
+        if notification.object as? Panel === window { handle(.resign) }
+    }
 
-    func close() {
-        NotificationCenter.default.removeObserver(self, name: NSApplication.didBecomeActiveNotification, object: NSApp)
-        finish(false)
-        let wasActive = NSApp.isActive
-        window?.delegate = nil
-        window?.orderOut(nil)
+    func close(actionID: UInt64) {
+        guard self.actionID == actionID, let panel = window else { return }
+        self.actionID = nil
+        NotificationCenter.default.removeObserver(self)
+        handle(.cancel)
+        let restoreFocus = NSApp.isActive && panel.isKeyWindow
+        panel.delegate = nil
+        panel.orderOut(nil)
         window = nil
-        if wasActive, prior?.processIdentifier != NSRunningApplication.current.processIdentifier {
+        current = nil
+        lost = nil
+        if restoreFocus, prior?.processIdentifier != NSRunningApplication.current.processIdentifier {
             prior?.activate(options: [])
         }
         prior = nil
     }
-
-    func windowDidResignKey(_ notification: Notification) { lost() }
 }
 
 enum KVMIdentity {

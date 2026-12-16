@@ -452,11 +452,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let menu = sharingMenuItem.menu else { return }
         var rows: [(String, [String: String], Bool, Bool)] = []
         let active = sharingState["activeDeviceId"] as? String
-        if sharingEnabled && (active != nil || sharingState["handoffTarget"] is String) {
-            rows.append((L("拉回本机"), ["action": "kvm.return"], true, false))
+        if sharingEnabled, let action = SharingMenu.returnLabel(sharingState) {
+            rows.append((L(action), ["action": "kvm.return"], true, false))
+        }
+        if let reason = sharingState["retryReason"] as? String, sharingEnabled {
+            let hint = L(SharingMenu.retryHint(reason))
+            rows.append((L("上次切换失败 · {0}").replacingOccurrences(of: "{0}", with: hint), [:], false, false))
         }
         for target in SharingMenu.targets(sharingState, enabled: sharingEnabled) {
-            rows.append((L("切到 {0}").replacingOccurrences(of: "{0}", with: target.name),
+            let retry = sharingState["retryTarget"] as? String == target.id
+            rows.append((L(retry ? "重试切到 {0}" : "切到 {0}").replacingOccurrences(of: "{0}", with: target.name),
                          ["action": "kvm.switch", "target": target.id], target.ready, active == target.id))
         }
         while sharingActions.count > rows.count { menu.removeItem(sharingActions.removeLast()) }
@@ -476,8 +481,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func runSharingMenuAction(_ sender: NSMenuItem) {
         guard let kvm, let request = sender.representedObject as? [String: Any] else { return }
-        kvm.editorRequest(request) { [weak self] error in
-            if let error { self?.showAlert(error) }
+        kvm.editorRequest(request, source: "menu") { [weak self] error in
+            guard let error else { return }
+            if request["action"] as? String == "kvm.switch" {
+                // The controller publishes the reason and retry target before replying.
+                // A modal alert would steal focus from the user or a still-active peer.
+                self?.updateSharingMenu()
+            } else {
+                self?.showAlert(error)
+            }
         }
     }
 

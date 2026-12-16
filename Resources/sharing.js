@@ -143,7 +143,27 @@
     return { start, end, active: () => session?.button };
   }
 
-  const api = { format, fromEvent, conflict, syncField, createRecorder };
+  function safetyLabel(role) {
+    return role === "receiver" ? "停止被控" : role === "both" ? "结束当前控制" : "紧急拉回本机";
+  }
+
+  function returnLabel(kvm, id) {
+    const switching = !!kvm.handoffTarget || kvm.inputMode === "transitioning";
+    const target = switching ? kvm.handoffTarget ?? kvm.transitionPeer ?? kvm.activeDeviceId : kvm.activeDeviceId;
+    if (id && (target ? id !== target : !kvm.deviceStates?.[id]?.active)) return "";
+    if (switching) return "取消切换";
+    if (kvm.inputMode === "receiving") return "停止被控";
+    if (kvm.inputMode === "remote") return "拉回本机";
+    return "";
+  }
+
+  function pointerLabel(kvm, id) {
+    if (kvm.platform !== "macos" || kvm.role === "receiver" || !kvm.devices?.trusted?.[id]?.outboundControl) return "";
+    const platform = kvm.deviceStates?.[id]?.platform;
+    return platform === "windows" ? "Windows 指针速度" : "";
+  }
+
+  const api = { safetyLabel, returnLabel, pointerLabel, format, fromEvent, conflict, syncField, createRecorder };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.keyArcSharing = api;
 })(globalThis);

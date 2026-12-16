@@ -978,7 +978,11 @@ fn both_roles_reuse_one_tls_session_for_either_direction_and_report_logical_scre
     check_lease(dialer, listener, 3, 1);
     test_switch(listener, caller_id, 4);
     assert!(listener.engine.epoch_request.is_some());
+    let waiting = serde_json::to_value(listener.engine.snapshot()).unwrap();
+    assert_eq!(waiting["mode"], "local");
+    assert_eq!(waiting["handoffTarget"], caller_id.to_string());
     check_lease(listener, dialer, 4, 2);
+    assert_eq!(listener.engine.handoff_target(), None);
     assert_eq!(
         dialer
             .engine
@@ -1156,7 +1160,29 @@ fn receiving_and_pairing_confirmation_are_mutually_exclusive() {
 }
 
 #[test]
-fn epoch_request_timeout_clears_pending_and_late_grant_cannot_start_capture() {
+fn both_return_paths_cancel_a_visible_epoch_request_and_ignore_late_grants() {
+    for tray in [false, true] {
+        let (mut dialer, mut listener) = ready_both_directions();
+        test_switch(&mut listener, dialer.id, 10);
+        assert_eq!(listener.engine.handoff_target(), Some(dialer.id));
+        assert_eq!(listener.engine.snapshot().input, InputMode::Local);
+        if tray {
+            listener.engine.emergency_return(Instant::now());
+        } else {
+            listener.engine.command(11, Command::Return, Instant::now());
+        }
+        assert_eq!(listener.engine.snapshot().handoff_target, None);
+        pump_until(&mut dialer, &mut listener, |_, listener| {
+            listener.complete(10) == Some(Outcome::Cancelled)
+                && listener.engine.links.iter().any(|link| link.max_epoch == 1)
+        });
+        assert_eq!(listener.engine.snapshot().input, InputMode::Local);
+        assert_eq!(listener.engine.handoff_target(), None);
+        assert!(tray || listener.complete(11) == Some(Outcome::Ok));
+    }
+}
+
+fn ready_both_directions() -> (TestMachine, TestMachine) {
     let mut a = TestMachine::new(Role::Both);
     let mut b = TestMachine::new(Role::Both);
     pair_roles(&mut a, &mut b);
@@ -1168,16 +1194,17 @@ fn epoch_request_timeout_clears_pending_and_late_grant_cannot_start_capture() {
             && a.engine.snapshot().peer_ready
             && b.engine.snapshot().peer_ready
     });
-    let (dialer, listener) = if a
-        .engine
-        .links
-        .iter()
-        .any(|link| link.ready_since.is_some() && link.dialer())
-    {
-        (&mut a, &mut b)
+    if a.engine.links[0].dialer() {
+        (a, b)
     } else {
-        (&mut b, &mut a)
-    };
+        (b, a)
+    }
+}
+
+#[test]
+fn epoch_request_timeout_clears_pending_and_late_grant_cannot_start_capture() {
+    let (mut initiator, mut responder) = ready_both_directions();
+    let (dialer, listener) = (&mut initiator, &mut responder);
     test_switch(listener, dialer.id, 10);
     assert!(listener.engine.epoch_request.is_some());
 
@@ -1680,4 +1707,61 @@ fn migrated_primary_seam_is_bound_once_and_never_moves_to_a_replacement() {
         "display:a"
     );
     assert!(!host.engine.displays.contains("display:a"));
+}
+
+#[test]
+fn authenticated_platform_supports_legacy_peers() {
+    let (left, right) = pair_and_ready();
+    let mut hello = right.engine.hello().unwrap();
+    let known = hello.caps & !(wire::HOST_WINDOWS | wire::HOST_MACOS);
+    assert_eq!(
+        left.engine.device_states()[&right.id].platform,
+        hello.platform()
+    );
+    hello.caps = known;
+    assert_eq!(hello.platform(), None);
+    let legacy = hello.clone();
+    hello.caps |= wire::HOST_WINDOWS;
+    assert_eq!(hello.platform(), Some("windows"));
+    assert_eq!(legacy.negotiate(&hello), legacy.negotiate(&legacy));
+    hello.caps |= wire::HOST_MACOS;
+    assert_eq!(hello.platform(), None);
+    hello.caps = known | wire::HOST_MACOS;
+    assert_eq!(hello.platform(), Some("macos"));
+}
+
+#[test]
+fn mac_pointer_speed_never_enters_the_strict_shared_config() {
+    use crate::config::{Device, Hotkey, Modifier, SettingsPatch, Side};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kvm.json");
+    let id = Uuid::from_u128(42);
+    let mut config = Config::default();
+    config.devices.insert(
+        id,
+        Device {
+            alias: "Desk".into(),
+            manual_endpoints: vec!["192.0.2.1:47823".into()],
+        },
+    );
+    config.hotkeys.switch.insert(
+        id.to_string(),
+        Hotkey {
+            mods: vec![Modifier::Control],
+            hid: 40,
+        },
+    );
+    config.topology = crate::topology::Topology::legacy(id, Side::Left);
+    config.save(&path).unwrap();
+    let mut json = serde_json::to_value(&config).unwrap();
+    let device = &mut json["devices"][id.to_string()];
+    assert_eq!(
+        *device,
+        serde_json::json!({"alias":"Desk", "manualEndpoints":["192.0.2.1:47823"]})
+    );
+    device["windowsPointerPercent"] = serde_json::json!(125);
+    assert!(Config::from_json(&serde_json::to_vec(&json).unwrap()).is_err());
+    let patch = serde_json::json!({"windowsPointer": {"id": id, "percent": 125}});
+    assert!(serde_json::from_value::<SettingsPatch>(patch).is_err());
+    assert_eq!(Config::load(&path).unwrap(), config);
 }

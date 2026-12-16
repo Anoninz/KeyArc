@@ -115,6 +115,7 @@ impl KvmInput {
 }
 
 struct Envelope {
+    capture_deadline: Option<Instant>,
     action: KvmAction,
     bytes: Vec<u8>,
 }
@@ -123,6 +124,7 @@ impl Envelope {
     fn json(action: KvmAction, value: &impl serde::Serialize) -> Self {
         Self {
             action,
+            capture_deadline: None,
             bytes: serde_json::to_vec(value).unwrap_or_default(),
         }
     }
@@ -599,7 +601,12 @@ fn run(mut engine: Engine, shared: Arc<Shared>, port: u16) -> bool {
             let Some(event) = engine.pop_event() else {
                 break;
             };
-            let envelope = pack(&event);
+            let mut envelope = pack(&event);
+            if envelope.action.tag == 2
+                && let Event::Platform { ticket, .. } = &event
+            {
+                envelope.capture_deadline = engine.capture_deadline(*ticket);
+            }
             let urgent = matches!(envelope.action.tag, 3 | 5);
             let queue = if urgent {
                 &shared.urgent_actions
@@ -740,6 +747,7 @@ fn pack(event: &Event) -> Envelope {
             }
             Envelope {
                 action: record,
+                capture_deadline: None,
                 bytes: Vec::new(),
             }
         }
@@ -1045,7 +1053,13 @@ pub unsafe extern "C" fn keyarc_core_poll(
         }
     }
     unsafe {
-        record.write(event.action);
+        let mut action = event.action;
+        if let Some(deadline) = event.capture_deadline {
+            action.a = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as i32;
+        }
+        record.write(action);
     }
     if urgent.is_none() {
         *cached = None;
@@ -1139,6 +1153,40 @@ unsafe fn read_bytes<'a>(pointer: *const u8, len: usize, limit: usize) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_budget_is_measured_at_poll_and_saturates_at_zero() {
+        let mut handle =
+            Box::new(Handle::new(CreateOptions::Standalone(Config::default())).unwrap());
+        handle
+            .shared
+            .platform_generation
+            .store(9, Ordering::Release);
+        for ms in [700, 0] {
+            let event = Envelope {
+                action: KvmAction {
+                    generation: 9,
+                    tag: 2,
+                    ..Default::default()
+                },
+                capture_deadline: Some(Instant::now() + Duration::from_millis(ms)),
+                bytes: vec![],
+            };
+            assert!(handle.shared.actions.push(event).is_ok());
+            let mut action = KvmAction::default();
+            let mut required = 0;
+            let code = unsafe {
+                keyarc_core_poll(&mut *handle, &mut action, ptr::null_mut(), 0, &mut required)
+            };
+            assert_eq!(code, OK);
+            assert_eq!(action.tag, 2);
+            if ms == 0 {
+                assert_eq!(action.a, 0)
+            } else {
+                assert!((1..=700).contains(&action.a))
+            }
+        }
+    }
 
     #[test]
     fn emergency_return_invalidates_a_switch_already_in_the_ffi_queue() {
@@ -1244,6 +1292,7 @@ mod tests {
                     tag,
                     ..KvmAction::default()
                 },
+                capture_deadline: None,
                 bytes: Vec::new(),
             }
         }

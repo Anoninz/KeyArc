@@ -59,7 +59,8 @@ enum {
 /* Prepare receiver: a/b/c are edge, normalized position, screen generation
  * (read c as uint32_t). Inject/release: c is the input tag, a/b/flags are
  * the corresponding input fields. Restore capture: a is normalized return
- * position, or -1 for the entry display center. Tag 2 can carry a JSON peer UUID
+ * position, or -1 for the entry display center. Tag 2: a is the remaining lease budget
+ * in ms at poll time. It can carry a JSON peer UUID
  * for an adjacent-device handoff. Tag 3 can carry a JSON display destination,
  * and tag 6 carries the negotiated array of edge/span pairs. Tag 7 reports
  * receiving generation (zero ends observation), no ack. Tags >= 100

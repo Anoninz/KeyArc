@@ -20,6 +20,10 @@ enum KVMTests {
                   "Discovery metadata takes priority over older peers’ names")
         print("PASS Universal Control transport and Mac peer detection")
         try cursor()
+        try pointerSpeed()
+        try pointerPreferences()
+        try earlyRefusals()
+        try ackRollback()
         try hotkeys()
         try localYield()
         try permissions()
@@ -151,14 +155,14 @@ enum KVMTests {
     final class MockCursor: CursorBackend {
         var calls: [String] = []
         var failures: Set<String> = []
-        func step(_ name: String) -> Bool {
+        func step(_ name: String) -> CGError {
             calls.append(name)
-            return !failures.contains(name)
+            return failures.contains(name) ? .failure : .success
         }
-        func associate(_ enabled: Bool) -> Bool { step(enabled ? "associate" : "disassociate") }
-        func hide(_ display: CGDirectDisplayID) -> Bool { step("hide:\(display)") }
-        func show(_ display: CGDirectDisplayID) -> Bool { step("show:\(display)") }
-        func warp(_ point: CGPoint) -> Bool { step("warp") }
+        func associate(_ enabled: Bool) -> CGError { step(enabled ? "associate" : "disassociate") }
+        func hide(_ display: CGDirectDisplayID) -> CGError { step("hide:\(display)") }
+        func show(_ display: CGDirectDisplayID) -> CGError { step("show:\(display)") }
+        func warp(_ point: CGPoint) -> CGError { step("warp") }
     }
 
     static func savedRouting() throws {
@@ -228,23 +232,191 @@ enum KVMTests {
         print("PASS multiple arranged seams, normalized coordinates and stable display reattachment")
     }
 
+    static func earlyRefusals() throws {
+        let reports = KVMController(router: InputRouter(testing: true)) { _ in }.simulateEarlyRefusals()
+        try check(reports[0]["target"] as? String == "a" && reports[0]["result"] as? String == "remote" &&
+                  reports[0]["rollback"] as? String == "restored", "Keep the previous lease separate")
+        for (report, source, target, reason) in [(reports[1], "hotkey", "b", "offline"),
+                                                 (reports[2], "menu", "c", "displayChanged")] {
+            try check(report["source"] as? String == source && report["target"] as? String == target &&
+                      report["reason"] as? String == reason && report["result"] as? String == "rejected" &&
+                      report["activation"] as? String == "notRequested" && report["rollback"] as? String == "notNeeded",
+                      "Each refusal identifies the latest request without inheriting an old capture or callback")
+        }
+        try check(reports[1]["coreResult"] as? String == "offline" && reports[2]["coreResult"] == nil,
+                  "Distinguish a Rust rejection from a local refusal")
+        let state: [String: Any] = ["role": "both", "retryTarget": "b",
+            "deviceStates": ["b": ["session": "offline"]],
+            "devices": ["trusted": ["b": ["displayName": "Desk", "outboundControl": true]]]]
+        let offline = SharingMenu.targets(state, enabled: true)
+        var online = state
+        online["deviceStates"] = ["b": ["session": "ready", "peerReady": true]]
+        try check(offline.first?.id == "b" && offline.first?.ready == false &&
+                  SharingMenu.targets(online, enabled: true).first?.ready == true &&
+                  SharingMenu.retryHint("offline") == "设备离线" && SharingMenu.retryHint("displayChanged") == "本机未就绪",
+                  "Show offline failure and re-enable retry after readiness returns")
+        print("PASS independent request diagnostics, offline and menu refusal, delayed result and retry")
+    }
+
+    static func ackRollback() throws {
+        func controller(_ backend: MockCursor = MockCursor()) -> KVMController {
+            KVMController(router: InputRouter(testing: true), cursorBackend: backend) { _ in }
+        }
+        for resultFirst in [false, true] {
+            let timeout = controller().simulateAckRollback(result: "timed_out", resultFirst: resultFirst)
+            try check(timeout.report["coreResult"] as? String == "timed_out" &&
+                      timeout.report["result"] as? String == "rejected" &&
+                      timeout.report["reason"] as? String == "timed_out" && timeout.report["endReason"] == nil &&
+                      timeout.report["rollback"] as? String == "restored" &&
+                      timeout.owner == .local && timeout.retry == "a",
+                      "Restore and the Ack timeout must agree in either order")
+        }
+        let specific = controller().simulateAckRollback(result: "timed_out", resultFirst: false,
+                                                        reason: "lostWhilePreparing")
+        let cancelled = controller().simulateAckRollback(result: "timed_out", resultFirst: false, localCancel: true)
+        let newer = controller().simulateAckRollback(result: "timed_out", resultFirst: false, newerTarget: true)
+        try check(specific.report["reason"] as? String == "lostWhilePreparing" &&
+                  cancelled.report["result"] as? String == "cancelled" && cancelled.report["reason"] == nil &&
+                  cancelled.retry == nil && newer.retry == "b" && newer.report["target"] as? String == "a",
+                  "A late core failure preserves the local cause, explicit cancellation and newest retry target")
+        print("PASS Ack timeout and restore in either order, cancellation and newer request isolation")
+
+        let fake = MockCursor()
+        fake.failures = ["associate"]
+        let stalled = controller(fake).simulateAckRollback(result: "ok", resultFirst: true)
+        try check(stalled.owner == .restoring && stalled.report["rollback"] as? String == "retrying" &&
+                  stalled.report["result"] as? String == "cancelled" && stalled.report["endReason"] == nil &&
+                  fake.calls.filter { $0 == "associate" }.count == 1,
+                  "A late successful router activation cannot commit a retained capture or start another rollback")
+        print("PASS stale activation after incomplete cursor restoration")
+    }
+
+    static func pointerPreferences() throws {
+        let domain = "KeyArcTests.Pointer." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let store = WindowsPointerPreferences(defaults: defaults)
+        let pc = UUID().uuidString.lowercased()
+        let other = UUID().uuidString.lowercased()
+        let config: [String: Any] = [
+            "role": "both", "revision": UInt64(3),
+            "devices": [pc: ["alias": "Desk", "manualEndpoints": ["192.0.2.1:47823"]]],
+            "hotkeys": ["switch": [pc: ["hid": 40]]], "topology": ["remoteNodes": [["id": "peer:" + pc]]]
+        ]
+        let before = try JSONSerialization.data(withJSONObject: config, options: .sortedKeys)
+        func save(_ percent: Any, id: String = pc, platform: String = "windows",
+                  allowed: Bool = true, revision: UInt64 = 3, mixed: Bool = false) -> String? {
+            var patch: [String: Any] = ["windowsPointer": ["id": id, "percent": percent]]
+            if mixed { patch["role"] = "controller" }
+            return store.save(patch, revision: revision, config: config,
+                              trusted: [id: ["outboundControl": allowed]],
+                              states: [id: ["session": "ready", "platform": platform]])
+        }
+        try check(store.values.isEmpty && save(125) == nil && save(400, id: other) == nil,
+                  "Store speeds in a separate, UUID-keyed Mac domain")
+        let reopened = WindowsPointerPreferences(defaults: UserDefaults(suiteName: domain)!)
+        try check(reopened.values == [pc: 125, other: 400], "Independent speeds survive reopening")
+        for invalid in [9, 401, 100.5, true, "135", NSNull()] as [Any] {
+            try check(save(invalid) != nil, "Reject invalid local speed patches")
+        }
+        try check(save(135, platform: "macos") != nil && save(135, platform: "") != nil &&
+                  save(135, allowed: false) != nil && save(135, revision: 2) != nil &&
+                  save(135, mixed: true) != nil && save(135, id: "unknown") != nil &&
+                  store.values[pc] == 125, "Require current revision, UUID, Windows, authorization and a speed-only patch")
+        let after = try JSONSerialization.data(withJSONObject: config, options: .sortedKeys)
+        try check(before == after && save(100) == nil && store.values == [other: 400],
+                  "Reset only this peer without modifying core settings")
+        store.remove(UUID(uuidString: other)!)
+        try check(store.values.isEmpty, "Forgetting a device clears its preference")
+        print("PASS Mac-only speed persistence, authorization, strict patch and per-device reset")
+    }
+
+    static func pointerSpeed() throws {
+        for platform in [nil, "macos", "other"] as [String?] {
+            var inert = InputRouter.PointerMotion(percent: 150, platform: platform)
+            try check(inert.move(11, -9) == (11, -9), "Stored speed ignored unless Windows confirmed")
+        }
+        for percent in [nil, -1, 0, 9, 401, Int.max] as [Int?] {
+            var inert = InputRouter.PointerMotion(percent: percent, platform: "windows")
+            try check(inert.move(11, -9) == (11, -9), "Legacy and invalid settings are neutral")
+        }
+        var maximum = InputRouter.PointerMotion(percent: 400, platform: "windows")
+        try check(maximum.move(Int64.max, Int64.min) == (Int32.max, Int32.min), "Saturate extreme deltas")
+        var slow = InputRouter.PointerMotion(percent: 10, platform: "windows")
+        for _ in 0..<9 { try check(slow.move(1,-1) == (0,0), "Retain fractional motion") }
+        try check(slow.move(1,-1) == (1,-1), "Exact tenths")
+        let router = InputRouter(testing: true)
+        var sent: [KeyArcKvmInput] = []
+        router.attach(send: { sent.append($0); return .accepted }, revoked: {})
+        func move(_ type: CGEventType, _ x: Int64, _ y: Int64) {
+            let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: .left)!
+            event.setIntegerValueField(.mouseEventDeltaX, value: x)
+            event.setIntegerValueField(.mouseEventDeltaY, value: y)
+            _ = router.route(event, type: type)
+        }
+        for generation in 1...2 {
+            let lease = InputRouter.Lease(generation: UInt64(generation), epoch: UInt32(generation))
+            try check(router.prepare(lease) && router.activate(lease, peer: UUID(),
+                pointer: .init(percent: 125, platform: "windows")), "Pointer lease")
+            move(.mouseMoved, 3, -1)
+            try check(sent.last?.a == 3 && sent.last?.b == -1, "Fresh target starts without old remainder")
+            move(.leftMouseDragged, 1, -3)
+            try check(sent.last?.a == 2 && sent.last?.b == -4, "Drag shares movement fractions independently per axis")
+            move(.mouseMoved, 3, -3)
+            router.returnLocal()
+        }
+        let controller = KVMController(router: router) { _ in }
+        let historical = controller.simulateHistory("platformUnavailable")
+        try check(historical["reason"] is NSNull && historical["lastError"] as? String == "platformUnavailable",
+                  "Historical platform failures never become current while sharing is disabled")
+        try check(SharingMenu.returnLabel(["inputMode": "local", "handoffTarget": "b"]) == "取消切换" &&
+                  SharingMenu.returnLabel(["inputMode": "receiving"]) == "停止被控" &&
+                  SharingMenu.returnLabel(["inputMode": "remote"]) == "拉回本机" &&
+                  SharingMenu.returnLabel(["inputMode": "remote", "handoffTarget": "b"]) == "取消切换" &&
+                  SharingMenu.returnLabel(["inputMode": "transitioning"]) == "取消切换", "Mac menu follows direction")
+        print("PASS Mac menu and Windows pointer speed, drag, fractions, lease reset, legacy and invalid settings")
+    }
+
     static func cursor() throws {
         let fake = MockCursor()
         let cursor = CursorCoordinator(backend: fake)
-        let policy = KVMController.CapturePolicy(nil)
-        try check(policy == .default && KVMController.CapturePolicy(true) == .enabled,
-                  "Default and forced capture must request a foreground window")
-        var activation: ((Bool) -> Void)?
-        var acquired = false
-        let finish: (Bool) -> Void = { front in
-            acquired = front && cursor.acquire(display: 7)
+        var gate = ForegroundGate()
+        try check(gate.step(.start, active: false, key: false) == .activate &&
+                  gate.step(.key, active: false, key: true) == .none &&
+                  gate.step(.active, active: true, key: false) == .makeKey &&
+                  gate.step(.key, active: true, key: true) == .verify && fake.calls.isEmpty,
+                  "Wait for activation, key, then another turn")
+        try check(gate.step(.nextTurn, active: true, key: true) == .confirmed &&
+                  cursor.acquire(display: 7) && fake.calls == ["disassociate", "hide:7"],
+                  "Acquire only after foreground confirmation")
+        try check(gate.step(.resign, active: false, key: false) == .lost &&
+                  gate.step(.resign, active: false, key: false) == .none,
+                  "Revoke once after confirmation")
+        for event in [ForegroundGate.Event.cancel, .timeout, .resign] {
+            var denied = ForegroundGate()
+            _ = denied.step(.start, active: false, key: false)
+            guard case .failed = denied.step(event, active: false, key: false) else {
+                throw Failure(message: "Denial must complete")
+            }
+            try check(denied.step(.active, active: true, key: true) == .none &&
+                      denied.step(.cancel, active: true, key: true) == .none, "Ignore late activation and double cleanup")
         }
-        policy.prepare(open: { activation = $0 }, finish: finish)
-        try check(activation != nil && fake.calls.isEmpty, "Wait for activation before cursor capture")
-        activation?(false)
-        try check(!acquired && fake.calls.isEmpty && cursor.owner == .local, "Activation timeout leaves cursor local")
-        policy.prepare(open: { $0(true) }, finish: finish)
-        try check(acquired && fake.calls == ["disassociate", "hide:7"], "Acquire only after foreground confirmation")
+        for valid in [true, false] {
+            var fast = ForegroundGate()
+            try check(fast.step(.start, active: true, key: false) == .makeKey &&
+                      fast.step(.key, active: true, key: true) == .verify &&
+                      fast.step(.nextTurn, active: true, key: false, current: valid) ==
+                        .failed(valid ? "lostWhilePreparing" : "cancelled"), "Active fast path still verifies focus and token")
+        }
+        try check(KVMController.activationBudget(1500) == 1300 && KVMController.activationBudget(190) == 0,
+                  "Use the remaining budget, never a fresh lease")
+        let lease = InputRouter.Lease(generation: 2, epoch: 3)
+        let status: [String: Any] = ["mode": "transitioning", "peer": "A", "generation": UInt64(2), "epoch": UInt32(3)]
+        try check(KVMController.matches(status, lease: lease, target: "A") &&
+                  !KVMController.matches(status, lease: lease, target: "B") &&
+                  !KVMController.matches(status, lease: .init(generation: 2, epoch: 4), target: "A"),
+                  "Do not carry a foreground result into another target or lease")
+        print("PASS activation order, denial, stale callbacks, loss, budget and lease identity")
         cursor.commit()
         let edge = KVMTopology.Seam(display: .init(id: 7, rect: CGRect(x: 0, y: 0, width: 800, height: 600)),
                                     side: .right, span: 24...576)
@@ -255,13 +427,11 @@ enum KVMTests {
                   "Repeated return warps once eight points inside the seam and balances cursor ownership")
         fake.calls.removeAll()
         fake.failures = ["disassociate"]
-        var opened = false
-        KVMController.CapturePolicy(false).prepare(open: { _ in opened = true }, finish: finish)
-        try check(!opened && !acquired && fake.calls == ["disassociate"], "Opt-out skips the window and detach failure skips hide")
+        try check(!cursor.acquire(display: 7) && fake.calls == ["disassociate"] &&
+                  cursor.results["detach"] == CGError.failure.rawValue, "Detach failure records CGError and skips hide")
         fake.calls.removeAll()
         fake.failures = ["hide:7"]
-        policy.prepare(open: { $0(true) }, finish: finish)
-        try check(!acquired && cursor.owner == .local &&
+        try check(!cursor.acquire(display: 7) && cursor.results["hide"] == CGError.failure.rawValue && cursor.owner == .local &&
                   fake.calls == ["disassociate", "hide:7", "associate"], "Hide failure rolls back detach only")
         fake.calls.removeAll()
         fake.failures.removeAll()
@@ -272,11 +442,14 @@ enum KVMTests {
         try check(!cursor.restore(point: .zero, fallbackDisplay: 1, validDisplays: [1]) &&
                   fake.calls == ["disassociate", "hide:7", "warp", "associate", "show:1"],
                   "All restoration steps must run after partial failures")
-        try check(cursor.owner == .restoring && !cursor.acquire(display: 1), "Debts block a subsequent lease")
+        try check(cursor.owner == .restoring && !cursor.acquire(display: 1) &&
+                  cursor.panelToClose(revoked: 42) == nil, "Debts hold the panel and block a subsequent lease")
         fake.failures.removeAll()
         try check(cursor.restore(point: .zero, fallbackDisplay: 1, validDisplays: [1]) &&
                   fake.calls.suffix(2) == ["associate", "show:1"] && cursor.owner == .local && !cursor.warpFailed,
                   "Only outstanding association and visibility are retried and recovery clears the old warp error")
+        try check(cursor.panelToClose(revoked: 0) == 42 && cursor.panelToClose(revoked: 0) == nil,
+                  "Successful retry closes exactly the originally revoked panel once")
         try check(cursor.acquire(display: 1), "Another capture can follow recovery")
         fake.failures = ["warp"]
         try check(!cursor.restore(point: .zero, fallbackDisplay: 1) && cursor.owner == .local && cursor.warpFailed,

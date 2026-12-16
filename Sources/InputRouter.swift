@@ -283,6 +283,31 @@ final class InputRouter {
     private var delivered = Presses()
     private var quarantine = Presses()
     private var lastFlags: CGEventFlags = []
+    // Integer hundredths retain subpixel motion exactly, including direction changes.
+    struct PointerMotion {
+        private let percent: Int64
+        private var x: Int64 = 0
+        private var y: Int64 = 0
+
+        init(percent: Int? = nil, platform: String? = nil) {
+            if platform == "windows", let percent, (10...400).contains(percent) {
+                self.percent = Int64(percent)
+            } else {
+                self.percent = 100
+            }
+        }
+
+        mutating func move(_ dx: Int64, _ dy: Int64) -> (Int32, Int32) {
+            func axis(_ delta: Int64, _ remainder: inout Int64) -> Int32 {
+                let total = Int64(Int32(clamping: delta)) * percent + remainder
+                remainder = total % 100
+                return Int32(clamping: total / 100)
+            }
+            return (axis(dx, &x), axis(dy, &y))
+        }
+    }
+
+    private var pointer = PointerMotion()
     private var wheelX = 0.0
     private var wheelY = 0.0
     private var revoked = false
@@ -334,8 +359,8 @@ final class InputRouter {
         onOwnerAsync { result(ifCurrent() && self.prepare(lease)) }
     }
 
-    func activateAsync(_ lease: Lease, peer: UUID, result: @escaping (Bool) -> Void) {
-        onOwnerAsync { result(self.activate(lease, peer: peer)) }
+    func activateAsync(_ lease: Lease, peer: UUID, pointer: PointerMotion, result: @escaping (Bool) -> Void) {
+        onOwnerAsync { result(self.activate(lease, peer: peer, pointer: pointer)) }
     }
 
     func restoreAsync() {
@@ -408,12 +433,13 @@ final class InputRouter {
     }
 
     @discardableResult
-    func activate(_ lease: Lease, peer: UUID) -> Bool {
+    func activate(_ lease: Lease, peer: UUID, pointer: PointerMotion = .init()) -> Bool {
         onOwner {
             guard self.captureAllowed.load(ordering: .acquiring) else { return false }
             guard self.mode == .pending(lease) else {
                 return self.mode == .remote(peer: peer, lease: lease)
             }
+            self.pointer = pointer
             self.mode = .remote(peer: peer, lease: lease)
             return true
         }
@@ -424,6 +450,7 @@ final class InputRouter {
             guard let current = self.mode.lease, lease == nil || lease == current else { return }
             self.invalidateCapture()
             self.quarantine.include(self.physical)
+            self.pointer = PointerMotion()
             self.mode = .local
             self.pressure.switched(at: DispatchTime.now().uptimeNanoseconds / 1_000_000)
             self.wheelX = 0
@@ -577,6 +604,7 @@ final class InputRouter {
             let result = send(record)
             guard result != .accepted else { return true }
             quarantine.include(physical)
+            pointer = PointerMotion()
             mode = .local
             invalidateCapture()
             // During a handoff the old generation can be stale before the
@@ -602,8 +630,9 @@ final class InputRouter {
             // Caps Lock press for each transition without holding a remote key.
             if enqueue(1, 1, 7, 0x39) { _ = enqueue(1, 0, 7, 0x39) }
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            _ = enqueue(3, 0, Int32(clamping: event.getIntegerValueField(.mouseEventDeltaX)),
-                        Int32(clamping: event.getIntegerValueField(.mouseEventDeltaY)))
+            let (x, y) = pointer.move(event.getIntegerValueField(.mouseEventDeltaX),
+                                      event.getIntegerValueField(.mouseEventDeltaY))
+            if x != 0 || y != 0 { _ = enqueue(3, 0, x, y) }
         case .scrollWheel:
             let continuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
             func wheel(_ line: CGEventField, _ fixed: CGEventField, sign: Double = 1,

@@ -88,7 +88,13 @@ pub fn remove(window: HWND) {
 
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
-pub fn show_menu(enabled: bool, receiving: bool, output: &'static AtomicU32) {
+pub fn show_menu(
+    enabled: bool,
+    mode: keyarc_core::session::InputMode,
+    handoff: bool,
+    chinese: bool,
+    output: &'static AtomicU32,
+) {
     if MENU_OPEN.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -112,7 +118,12 @@ pub fn show_menu(enabled: bool, receiving: bool, output: &'static AtomicU32) {
                     ptr::null_mut(),
                 );
                 if !owner.is_null() {
-                    let selected = menu(owner, enabled, receiving);
+                    let selected = menu(
+                        owner,
+                        enabled,
+                        keyarc_windows::ui::return_label(mode, handoff, chinese),
+                        chinese,
+                    );
                     DestroyWindow(owner);
                     if selected != 0 {
                         output.store(selected, Ordering::Release);
@@ -126,7 +137,8 @@ pub fn show_menu(enabled: bool, receiving: bool, output: &'static AtomicU32) {
     }
 }
 
-fn menu(window: HWND, enabled: bool, receiving: bool) -> u32 {
+fn menu(window: HWND, enabled: bool, action: Option<&str>, chinese: bool) -> u32 {
+    let label = |zh: &'static str, en: &'static str| if chinese { zh } else { en };
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -136,24 +148,20 @@ fn menu(window: HWND, enabled: bool, receiving: bool) -> u32 {
             (
                 TOGGLE,
                 if enabled {
-                    "Pause sharing"
+                    label("暂停共享", "Pause sharing")
                 } else {
-                    "Enable sharing"
+                    label("启用共享", "Enable sharing")
                 },
                 true,
             ),
-            (SETTINGS, "Settings…", true),
+            (SETTINGS, label("设置…", "Settings…"), true),
             (
                 RETURN,
-                if receiving {
-                    "Return control"
-                } else {
-                    "Status: local"
-                },
-                receiving,
+                action.unwrap_or(label("当前使用本机", "Status: local")),
+                action.is_some(),
             ),
-            (COPY, "Copy diagnostics", true),
-            (EXIT, "Quit", true),
+            (COPY, label("复制诊断信息", "Copy diagnostics"), true),
+            (EXIT, label("退出", "Quit"), true),
         ] {
             if matches!(id, TOGGLE | RETURN | COPY) && !crate::platform::device_sharing() {
                 continue;

@@ -58,6 +58,32 @@ final class MenuToggleRow: NSView {
 }
 
 enum SharingMenu {
+    static func returnLabel(_ state: [String: Any]) -> String? {
+        if state["handoffTarget"] is String { return "取消切换" }
+        switch state["inputMode"] as? String {
+        case "transitioning": return "取消切换"
+        case "receiving": return "停止被控"
+        case "remote": return "拉回本机"
+        default: return nil
+        }
+    }
+
+    static func retryHint(_ reason: String) -> String {
+        switch reason {
+        case "offline", "transport": return "设备离线"
+        case "busy": return "设备忙碌，请稍后重试"
+        case "activationTimeout", "keyTimeout", "foregroundTimeout", "lostWhilePreparing": return "未获得前台焦点"
+        case "timed_out", "switchDeadline", "leaseDeadline": return "请求已超时"
+        case "unauthorized", "pin_changed": return "设备未授权或配对被拒绝"
+        case "platform": return "对端未就绪"
+        case "secureInput": return "安全输入已开启"
+        case "hotkeyUnavailable": return "紧急热键注册失败，请更换组合键。"
+        case "coreUnavailable", "disabled": return "设备共享不可用"
+        case "accessibility", "tapStalled", "tapStopped", "displayChanged", "recording": return "本机未就绪"
+        default: return "切换失败"
+        }
+    }
+
     static func targets(_ state: [String: Any], enabled: Bool) -> [(id: String, name: String, ready: Bool)] {
         guard enabled, state["role"] as? String != "receiver",
               let states = state["deviceStates"] as? [String: [String: Any]],
@@ -65,10 +91,11 @@ enum SharingMenu {
               let peers = devices["trusted"] as? [String: [String: Any]] else { return [] }
         let aliases = (state["config"] as? [String: Any])?["devices"] as? [String: [String: Any]]
         return peers.compactMap { id, record -> (id: String, name: String, ready: Bool)? in
-            guard states[id]?["session"] as? String == "ready", record["outboundControl"] as? Bool == true,
+            let online = states[id]?["session"] as? String == "ready"
+            guard online || state["retryTarget"] as? String == id, record["outboundControl"] as? Bool == true,
                   let name = record["displayName"] as? String else { return nil }
             let alias = aliases?[id]?["alias"] as? String ?? ""
-            return (id, alias.isEmpty ? name : alias, states[id]?["peerReady"] as? Bool == true)
+            return (id, alias.isEmpty ? name : alias, online && states[id]?["peerReady"] as? Bool == true)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 }

@@ -21,6 +21,9 @@ pub const EDGE_REPORT: u64 = 1 << 9;
 pub const SCREEN_INFO: u64 = 1 << 10;
 pub const SCREEN_NAME: u64 = 1 << 11;
 pub const RECEIVER_LEAVE: u64 = 1 << 12;
+// Informational Hello flags, never required or negotiated as features.
+pub const HOST_WINDOWS: u64 = 1 << 13;
+pub const HOST_MACOS: u64 = 1 << 14;
 pub const CLIPBOARD_RESERVED: u64 = 1 << 32;
 pub const REQUIRED: u64 = PHYSICAL_KEYS | RELATIVE_POINTER | LEASE_V1;
 
@@ -43,6 +46,14 @@ pub struct Negotiated {
 }
 
 impl Hello {
+    pub fn platform(&self) -> Option<&'static str> {
+        match self.caps & (HOST_WINDOWS | HOST_MACOS) {
+            HOST_WINDOWS => Some("windows"),
+            HOST_MACOS => Some("macos"),
+            _ => None,
+        }
+    }
+
     pub fn negotiate(&self, peer: &Self) -> Result<Negotiated, Error> {
         if self.major != MAJOR || peer.major != MAJOR {
             return Err(Error::Version);

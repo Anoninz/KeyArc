@@ -509,7 +509,7 @@
   #kvm-role button { min-height: 26px; padding: 3px 10px; font-size: 12px; background: transparent; border: 0; border-radius: 6px; }
   #kvm-role button[aria-pressed="true"] { background: var(--surface); font-weight: 600; box-shadow: 0 1px 4px #0002; }
   #kvm-role button:hover { color: var(--accent); }
-  #role-hint { margin: 0; padding: 0 14px 12px; }
+  #role-hint, #kvm-safety-hint { margin: 0; padding: 0 14px 12px; }
   #kvm-receive-picker .hint { margin: 3px 0 0; }
   #kvm-preferred-display, #receive-only { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
   #kvm-layout + .settings-card { margin-top: 8px; }
@@ -769,9 +769,10 @@
           <span id="receive-only"></span><select id="kvm-preferred-display"></select>
         </div>
         <div class="setting-row">
-          <span>紧急拉回本机</span>
+          <span id="kvm-safety-label"></span>
           <div class="controls"><kbd id="kvm-emergency"></kbd><button type="button" class="record-key" id="record-emergency">录制</button></div>
         </div>
+        <p class="hint" id="kvm-safety-hint" hidden></p>
         <p id="kvm-emergency-warning" class="setting-approval" role="status" hidden>紧急热键注册失败，请更换组合键。</p>
       </div>
     </section>
@@ -2388,7 +2389,7 @@
     const grant = kvmButton("更新控制授权", "kvm.pair", { target: id });
     const control = document.createElement("button");
     control.type = "button";
-    control.onclick = () => appState.kvm.deviceStates?.[id]?.active
+    control.onclick = () => sharing.returnLabel(appState.kvm, id)
       ? runKVM("kvm.return") : runKVM("kvm.switch", { target: id });
     const shortcut = document.createElement("div");
     shortcut.className = "setting-row paired-shortcut";
@@ -2424,8 +2425,40 @@
     const technical = document.createElement("p");
     technical.className = "path";
     details.append(summary, form, technical);
-    card.append(header, warning, shortcut, details);
-    return { card, shortcut, caption, name, status, alias, save, record, binding, control, grant, forget, warning, summary, clear, technical };
+    const speedRow = document.createElement("form");
+    speedRow.className = "setting-row paired-shortcut";
+    const speedLabel = document.createElement("label");
+    const speed = document.createElement("input");
+    speed.type = "number";
+    speed.id = "speed-" + id;
+    speedLabel.htmlFor = speed.id;
+    speed.min = "10";
+    speed.max = "400";
+    speed.required = true;
+    speed.style.width = "72px";
+    const apply = document.createElement("button");
+    apply.type = "submit";
+    const reset = document.createElement("button");
+    reset.type = "button";
+    speedRow.onsubmit = (event) => {
+      event.preventDefault();
+      if (speed.checkValidity()) saveSharing({ windowsPointer: { id, percent: speed.valueAsNumber } });
+    };
+    reset.onclick = () => {
+      delete speed.dataset.dirty;
+      speed.value = "100";
+      saveSharing({ windowsPointer: { id, percent: 100 } });
+    };
+    const speedControls = document.createElement("div");
+    speedControls.className = "controls";
+    speedControls.append(speed, "%", apply, reset);
+    const speedCopy = document.createElement("div");
+    speedCopy.className = "setting-copy";
+    const speedHint = kvmHint("");
+    speedCopy.append(speedLabel, speedHint);
+    speedRow.append(speedCopy, speedControls);
+    card.append(header, warning, shortcut, speedRow, details);
+    return { card, speedRow, speedLabel, speedHint, speed, apply, reset, shortcut, caption, name, status, alias, save, record, binding, control, grant, forget, warning, summary, clear, technical };
   }
 
   function drawPaired(kvm, known, controls, statusNames) {
@@ -2460,13 +2493,22 @@
       const canSwitch = controls && device.outboundControl;
       row.clear.hidden = !key || !canSwitch;
       row.binding.textContent = canSwitch ? sharing.format(key, kvm.platform) : "";
-      row.shortcut.hidden = row.control.hidden = !canSwitch;
+      const action = sharing.returnLabel(kvm, id);
+      row.shortcut.hidden = !canSwitch;
+      row.control.hidden = !action && !canSwitch;
+      const speedLabel = sharing.pointerLabel(kvm, id);
+      row.speedRow.hidden = !speedLabel;
+      row.speedLabel.textContent = t(speedLabel);
+      row.speedHint.textContent = t("移动和拖拽速度可设为 10% 到 400%。保存后，下次切换时生效。");
+      row.apply.textContent = t("保存");
+      row.reset.textContent = t("复位");
+      sharing.syncField(row.speed, String(kvm.windowsPointerPercent?.[id] ?? 100));
       row.caption.textContent = t("切到此设备快捷键");
       row.shortcut.title = t("按下快捷键，一键切换到这台设备。");
       if (recorder.active() !== row.record) row.record.textContent = t("设快捷键");
       row.record.setAttribute("aria-label", t("为 {0} 设置切换快捷键", row.name.textContent));
-      row.control.textContent = state?.active ? t("拉回本机") : t("切到此设备");
-      row.control.disabled = !state?.active && (!state?.peerReady || !cfg.enabled);
+      row.control.textContent = t(action || "切到此设备");
+      row.control.disabled = !action && (!state?.peerReady || !cfg.enabled);
       row.forget.textContent = t("忘记设备");
       const candidate = kvm.devices?.discovered?.find((entry) => entry.id === id);
       row.grant.hidden = !candidate || !((controls && candidate.role !== "controller" && !device.outboundControl)
@@ -2476,6 +2518,8 @@
       row.warning.hidden = state?.session !== "blocked";
       row.warning.textContent = t("连接被拒绝。请核对设备指纹，必要时忘记设备并重新配对。");
       row.technical.textContent = [device.displayName, "UUID · " + id, "SHA-256 · " + device.leafSha256,
+        kvm.platform === "macos" && canSwitch && !state?.platform
+          ? t("连接后可识别设备系统。若仍未识别，请更新两端的键芒。") : "",
         screenSummary(state?.peerScreen), state?.rttMs != null ? state.rttMs + " ms" : ""].filter(Boolean).join("\n");
     }
     $("#paired-empty").hidden = pairedRows.size > 0;
@@ -2609,9 +2653,9 @@
           t("开启后才会在局域网广播本机并发现其他设备；macOS 首次弹出“允许查找本地网络上的设备”时请点允许。")],
         actions: enabled ? [] : [{ label: "开启设备共享", primary: true, run: () => runKVM("kvm.enable") }] });
       steps.push({ title: t("在另一台设备开启共享并配对"), state: trusted > 0 ? "done" : (enabled && permission ? "current" : "todo"),
-        lines: [t("请在另一台 Mac 或 Windows 上也打开键芒、开启“设备共享”并保持同一局域网；几秒内会出现在下方“附近设备”，也可使用手动 IP:47823 配对。"),
-          hotkey ? t("紧急拉回：{0}。主控与被控端均可随时一键恢复本机控制。", hotkey) : ""] });
+        lines: [t("请在另一台 Mac 或 Windows 上也打开键芒、开启“设备共享”并保持同一局域网；几秒内会出现在下方“附近设备”，也可使用手动 IP:47823 配对。")] });
     }
+    if (hotkey) steps.at(-1).lines.push(t(sharing.safetyLabel(kvm.role)) + " · " + hotkey);
     const head = document.createElement("div");
     head.className = "kvm-guide-head";
     const title = document.createElement("span");
@@ -2693,7 +2737,7 @@
         identityStorage: "无法读写设备身份文件 identity.json。",
         secureInput: "安全输入已开启", inactiveSession: "会话已暂停", sleep: "会话已暂停",
         screenSleep: "屏幕已休眠", displayChanged: "正在重新识别显示器",
-        networkChanged: "网络连接已变化", platformUnavailable: "当前平台或权限不可用" })[kvm.reason] ?? kvm.reason ?? ""),
+        networkChanged: "网络连接已变化", cursorRestore: "正在恢复本机指针", platformUnavailable: "当前平台或权限不可用" })[kvm.reason] ?? kvm.reason ?? ""),
     ].filter(Boolean).join(" · ");
     $("#role-hint").textContent = ({
       controller: t("用本机的键盘和鼠标控制其他设备。"),
@@ -2711,7 +2755,12 @@
     $("#kvm-active").textContent = active && activeName ? t("当前设备：{0}", activeName) : "";
     $("#kvm-emergency").textContent = sharing.format(cfg.hotkeys?.return, kvm.platform);
     $("#record-emergency").disabled = !cfg.schemaVersion;
-    $("#kvm-return").hidden = !kvm.activeDeviceId && !kvm.handoffTarget;
+    $("#kvm-safety-label").textContent = t(sharing.safetyLabel(kvm.role));
+    $("#kvm-safety-hint").hidden = kvm.role !== "receiver";
+    $("#kvm-safety-hint").textContent = t("断开本次控制，两台设备各自使用自己的键鼠。");
+    const returnLabel = sharing.returnLabel(kvm);
+    $("#kvm-return").hidden = !returnLabel;
+    $("#kvm-return").textContent = t(returnLabel);
     $("#kvm-prompt").hidden = !pending?.incoming;
     if (pending?.incoming) {
       const grant = { both: "双方均可控制对方", inbound: "对方可以控制本机", outbound: "本机可以控制对方" };

@@ -187,7 +187,7 @@ console.log("PASS setup guide markup, scenario copy, and complete English transl
 function loadEditor() {
   const elements = new Map();
   const element = () => ({
-    dataset: {}, children: [], textContent: "", hidden: false, ownerDocument: {},
+    dataset: {}, children: [], textContent: "", hidden: false, ownerDocument: {}, style: {}, classList: { add() {} },
     addEventListener() {}, append() {}, replaceChildren() {}, focus() {}, scrollIntoView() {},
     getAttribute(name) { return this[name]; }, setAttribute(name, value) { this[name] = value; },
     removeAttribute(name) { delete this[name]; }, querySelector: element, insertRow: element, insertCell: element,
@@ -206,23 +206,62 @@ function loadEditor() {
     if (name) { node.dataset.page = name; nav.push(node); }
   }
   const document = {
-    createTreeWalker: () => ({ nextNode: () => false }), createElement: element,
+    documentElement: {}, createTreeWalker: () => ({ nextNode: () => false }), createElement: element,
     querySelector: get, querySelectorAll: selector => selector === ".nav-button" ? nav : [],
     addEventListener() {},
   };
   const requests = [];
   const window = {
-    addEventListener() {}, keyArcSharing: require("../Resources/sharing.js"),
+    addEventListener() {}, keyArcEnglish: english, keyArcSharing: require("../Resources/sharing.js"),
     keyArcLayout: { create: () => ({ update() {} }) },
     webkit: { messageHandlers: { keyboardRules: { postMessage: body => { requests.push(body); } } } },
   };
   const context = { document, window, NodeFilter: { SHOW_TEXT: 4 }, Option: class {}, ResizeObserver: class { observe() {} } };
   runInNewContext(bridge, context);
   for (const [, source] of page.matchAll(/<script>([\s\S]*?)<\/script>/g)) runInNewContext(source, context);
-  return { get, window, requests, sharingStatus: context.sharingStatus };
+  return { get, window, requests, rows: runInNewContext("pairedRows", context), sharingStatus: context.sharingStatus };
 }
 
 const { sharingStatus } = loadEditor();
+
+(async () => {
+  const { window, requests, rows, get } = loadEditor();
+  let serial = 0;
+  for (const language of ["zh-Hans", "en"]) {
+    const translate = source => language === "en" ? english[source] : source;
+    for (const [role, label, inputMode, action] of [
+      ["controller", "紧急拉回本机", "remote", "拉回本机"],
+      ["receiver", "停止被控", "receiving", "停止被控"],
+      ["both", "结束当前控制", "transitioning", "取消切换"],
+    ]) {
+      const kvm = { role, inputMode, platform: "macos",
+        activeDeviceId: inputMode === "transitioning" ? null : "pc", transitionPeer: "pc",
+        devices: { trusted: { pc: { displayName: "Desk", outboundControl: role !== "receiver" } } },
+        deviceStates: { pc: { session: "ready", platform: "windows", active: inputMode !== "transitioning" } },
+        windowsPointerPercent: { pc: 135 },
+        config: { enabled: true, schemaVersion: 2, revision: 9, devices: { pc: { alias: "Desk" } } } };
+      window.showAppState({ serial: ++serial, page: "sharing", language, kvm,
+        capabilities: { pages: ["rules", "sharing", "settings"] }, settings: {}, remapping: { state: "active" },
+        rules: { rules: [] }, gestures: { entries: [] }, updates: {}, permission: {} });
+      assert.equal(get("#kvm-safety-label").textContent, translate(label));
+      assert.equal(get("#kvm-safety-hint").hidden, role !== "receiver");
+      assert.equal(get("#kvm-return").textContent, translate(action));
+      const row = rows.get("pc");
+      assert.equal(row.control.hidden, false);
+      assert.equal(row.control.disabled, false);
+      assert.equal(row.control.textContent, translate(action));
+      assert.equal(row.speedRow.hidden, role === "receiver");
+      assert.equal(row.speed.value, "135");
+    }
+  }
+  rows.get("pc").reset.onclick();
+  await new Promise(setImmediate);
+  const reset = requests.find(request => request.action === "kvm.saveSettings");
+  assert.equal(reset.revision, 9);
+  assert.equal(reset.patch.windowsPointer.id, "pc");
+  assert.equal(reset.patch.windowsPointer.percent, 100);
+  console.log("PASS rendered bilingual safety actions, receiver row, speed and reset request");
+})().catch(error => { console.error(error); process.exitCode = 1; });
 
 (async () => {
   const local = ["rules", "mouse", "settings", "about"];
@@ -288,7 +327,40 @@ assert.doesNotMatch(page + sharingSource + readFileSync(resolve(root, "Resources
 assert.doesNotMatch(sharingMarkup, /layout-(dock|align|side|target)|已信任设备|切换设置/);
 assert.equal(english["已配对设备"], "Paired Devices");
 assert.ok(sharingMarkup.indexOf('id="kvm-edge-enabled"') < sharingMarkup.indexOf('id="kvm-trusted"'));
-assert.match(page, /row\.control\.textContent = state\?\.active \? t\("拉回本机"\) : t\("切到此设备"\)/);
+for (const [role, zh, en] of [
+  ["receiver", "停止被控", "Stop remote control"],
+  ["both", "结束当前控制", "End current control"],
+  ["controller", "紧急拉回本机", "Return control to this device"],
+]) {
+  assert.equal(sharing.safetyLabel(role), zh);
+  assert.equal(english[zh], en);
+  for (const [inputMode, action] of [["remote", "拉回本机"], ["receiving", "停止被控"],
+       ["transitioning", "取消切换"], ["local", ""]]) {
+    const state = { inputMode, role, activeDeviceId: "peer" };
+    assert.equal(sharing.returnLabel(state), action);
+    assert.equal(sharing.returnLabel(state, "peer"), action);
+    assert.equal(sharing.returnLabel(state, "other"), "");
+    if (action) assert.ok(english[action]);
+  }
+}
+const handoff = { inputMode: "remote", activeDeviceId: "a", handoffTarget: "b" };
+assert.equal(sharing.returnLabel(handoff, "b"), "取消切换");
+assert.equal(sharing.returnLabel(handoff, "a"), "");
+const waitingForGrant = { inputMode: "local", activeDeviceId: null, handoffTarget: "b" };
+assert.equal(sharing.returnLabel(waitingForGrant), "取消切换");
+assert.equal(sharing.returnLabel(waitingForGrant, "b"), "取消切换");
+assert.equal(sharing.returnLabel(waitingForGrant, "a"), "");
+assert.equal(sharing.returnLabel({inputMode:"transitioning", transitionPeer:"a"}, "a"), "取消切换");
+const speedState = { platform:"macos", role:"both", devices:{trusted:{a:{outboundControl:true,displayName:"Windows PC"}}} };
+speedState.windowsPointerPercent = { a: 150 };
+assert.equal(sharing.pointerLabel(speedState,"a"), "");
+speedState.deviceStates = {a:{platform:"macos"}};
+assert.equal(sharing.pointerLabel(speedState,"a"), "");
+speedState.deviceStates.a.platform = "windows";
+assert.equal(sharing.pointerLabel(speedState,"a"), "Windows 指针速度");
+assert.equal(sharing.pointerLabel({...speedState,platform:"windows"},"a"), "");
+assert.match(page, /row.control.textContent = t\(action \|\| "切到此设备"\)/);
+console.log("PASS role labels, directional controls, handoff precedence and Windows speed eligibility");
 assert.match(page, /picker\.hidden = displays\.length <= 1/);
 assert.match(page, /display\.displayName \|\| t\("显示器 \{0\}"/);
 assert.match(page, /row\.caption\.textContent = t\("切到此设备快捷键"\)/);

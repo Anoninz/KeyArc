@@ -169,6 +169,7 @@ pub struct Snapshot {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceState {
+    pub platform: Option<&'static str>,
     pub session: SessionState,
     pub peer_ready: bool,
     pub rtt_ms: Option<u64>,
@@ -605,7 +606,12 @@ impl Engine {
     }
 
     pub fn handoff_target(&self) -> Option<Uuid> {
-        self.handoff.as_ref().map(lease::Handoff::target)
+        // Non-dialers can be waiting for EpochGrant without a lease or a
+        // Handoff. Return still cancels that request on both platforms.
+        self.handoff
+            .as_ref()
+            .map(lease::Handoff::target)
+            .or_else(|| self.epoch_request.as_ref().map(lease::EpochRequest::target))
     }
 
     pub fn peer_ready(&self, peer: Uuid) -> bool {
@@ -672,6 +678,10 @@ impl Engine {
                 (
                     peer,
                     DeviceState {
+                        platform: link
+                            .filter(|link| link.ready_since.is_some())
+                            .and_then(|link| link.remote_hello.as_ref())
+                            .and_then(Hello::platform),
                         session,
                         peer_ready: link
                             .filter(|link| link.ready_since.is_some() && self.capture_allowed(link))
@@ -774,7 +784,14 @@ impl Engine {
             minor: wire::MINOR,
             device_id: self.identity.id(),
             nonce: random_bytes()?,
-            caps: wire::REQUIRED | role | self.extensions,
+            caps: wire::REQUIRED
+                | role
+                | self.extensions
+                | match std::env::consts::OS {
+                    "macos" => wire::HOST_MACOS,
+                    "windows" => wire::HOST_WINDOWS,
+                    _ => 0,
+                },
             max_frame: wire::MAX_FRAME as u16,
             name: self.config.device_name.clone(),
         })

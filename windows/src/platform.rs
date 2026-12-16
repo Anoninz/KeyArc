@@ -1535,6 +1535,7 @@ impl SettingsUi {
                 "localScreen": core.local_screen, "peerScreen": core.peer_screen,
                 "inputMode": status["mode"], "cursorOwner": status["owner"],
                 "activeDeviceId": status["activeDeviceId"],
+                "transitionPeer": if status["mode"] == "transitioning" { &status["peer"] } else { &Value::Null },
                 "phase": core.state, "reason": if INTERACTIVE.load(Ordering::Acquire) && default_input_desktop() { "" } else { "安全桌面或会话已暂停" },
                 "onlineDeviceId": core.peer_id, "handoffTarget": core.handoff_target,
                 "devices": {"trusted": engine.peers(), "discovered": engine.candidates()}, "deviceStates": core.devices,
@@ -2483,11 +2484,10 @@ fn run_session(
             match action {
                 SHOW_TRAY_MENU => tray::show_menu(
                     engine.configuration().enabled,
-                    matches!(
-                        engine.input_mode(),
-                        keyarc_core::session::InputMode::Receiving { .. }
-                            | keyarc_core::session::InputMode::Remote { .. }
-                    ) || engine.handoff_target().is_some(),
+                    engine.input_mode(),
+                    engine.handoff_target().is_some(),
+                    ui.language == "zh-Hans"
+                        || ui.language == "system" && system_language() == "zh-Hans",
                     &TRAY_COMMAND,
                 ),
                 tray::SETTINGS => {

@@ -4,6 +4,22 @@ use serde_json::{Map, Value, json};
 pub const PAGE: &str = "https://keyarc.invalid/";
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
+pub fn return_label(
+    mode: keyarc_core::session::InputMode,
+    handoff: bool,
+    chinese: bool,
+) -> Option<&'static str> {
+    use keyarc_core::session::InputMode;
+    let (zh, en) = match mode {
+        _ if handoff => ("取消切换", "Cancel switch"),
+        InputMode::Transitioning { .. } => ("取消切换", "Cancel switch"),
+        InputMode::Receiving { .. } => ("停止被控", "Stop remote control"),
+        InputMode::Remote { .. } => ("拉回本机", "Return control to this device"),
+        InputMode::Local => return None,
+    };
+    Some(if chinese { zh } else { en })
+}
+
 pub fn pages(sharing: bool) -> &'static [&'static str] {
     if sharing {
         &["rules", "mouse", "sharing", "settings", "about"]
@@ -256,4 +272,34 @@ mod tests {
         assert!(login_command("D:\\a\"b.exe").is_none());
         assert!(login_command(&format!("D:\\{}\\KeyArc.exe", "你".repeat(260))).is_none());
     }
+}
+
+#[test]
+fn tray_actions_follow_input_direction() {
+    use keyarc_core::session::InputMode::*;
+    let peer = Default::default();
+    for (mode, zh, en) in [
+        (
+            Remote { peer, epoch: 1 },
+            "拉回本机",
+            "Return control to this device",
+        ),
+        (
+            Receiving { peer, epoch: 1 },
+            "停止被控",
+            "Stop remote control",
+        ),
+        (
+            Transitioning { peer, epoch: 1 },
+            "取消切换",
+            "Cancel switch",
+        ),
+    ] {
+        assert_eq!(return_label(mode, false, true), Some(zh));
+        assert_eq!(return_label(mode, false, false), Some(en));
+        assert_eq!(return_label(mode, true, true), Some("取消切换"));
+    }
+    assert_eq!(return_label(Local, false, true), None);
+    assert_eq!(return_label(Local, true, true), Some("取消切换"));
+    assert_eq!(return_label(Local, true, false), Some("Cancel switch"));
 }

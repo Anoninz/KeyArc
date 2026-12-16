@@ -71,7 +71,9 @@ final class EventTap {
     var isRunning: Bool { running.load(ordering: .acquiring) }
 
     var healthy: Bool {
-        isRunning && DispatchTime.now().uptimeNanoseconds &- state.pulse.load(ordering: .acquiring) < 120_000_000
+        // Sample the pulse first so a concurrent tick cannot look like unsigned underflow.
+        let pulse = state.pulse.load(ordering: .acquiring)
+        return isRunning && pulse != 0 && DispatchTime.now().uptimeNanoseconds &- pulse < 120_000_000
     }
 
     func perform(_ work: @escaping () -> Void) {

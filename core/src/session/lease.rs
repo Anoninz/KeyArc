@@ -101,6 +101,12 @@ pub(super) struct EpochRequest {
     intent: SwitchRequest,
 }
 
+impl EpochRequest {
+    pub(super) fn target(&self) -> Uuid {
+        self.intent.target
+    }
+}
+
 struct SwitchRequest {
     id: u64,
     target: Uuid,
@@ -1009,6 +1015,13 @@ impl Engine {
         if lease.outbound.push(now, input).is_err() {
             self.fail_input(now);
         }
+    }
+
+    pub(crate) fn capture_deadline(&self, ticket: Ticket) -> Option<Instant> {
+        self.lease
+            .as_ref()
+            .filter(|lease| lease.phase == Phase::Capturing(ticket))
+            .map(|lease| lease.deadline)
     }
 
     pub(crate) fn capture_generation(&self) -> u64 {
