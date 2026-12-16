@@ -53,8 +53,12 @@ private struct KeyArcTests {
         do {
             try testRecognizer()
             print("PASS MouseGestureRecognizer")
+            try testGestureRouting()
+            print("PASS mouse gesture routing")
             try testScreenSharingSource()
             print("PASS screen sharing mouse event source")
+            try testMouseClickReplay()
+            print("PASS mouse click replay")
             try testRemapper()
             print("PASS KeyboardRemapper")
             try testInputRouter()
@@ -427,8 +431,46 @@ private struct KeyArcTests {
                    "Excluded apps bypass mouse gesture recognition case-insensitively")
         try expect(!MouseGestureRecognizer.shouldBypass(flags: [], frontmostBundleID: "com.apple.Safari", excludedBundleIDs: excluded),
                    "Non-excluded apps allow gesture recognition")
-        try expect(MouseGestureRecognizer.shouldBypass(flags: .maskAlternate, frontmostBundleID: "com.apple.Safari", excludedBundleIDs: excluded),
-                   "Held modifier keys bypass mouse gesture recognition")
+        for modifier: CGEventFlags in [.maskCommand, .maskAlternate, .maskControl, .maskShift] {
+            try expect(MouseGestureRecognizer.shouldBypass(flags: modifier, frontmostBundleID: "com.apple.Safari", excludedBundleIDs: excluded),
+                       "Each escape modifier bypasses mouse gesture recognition")
+        }
+        try expect(!MouseGestureRecognizer.shouldBypass(flags: [.maskAlphaShift, .maskSecondaryFn], frontmostBundleID: "com.apple.Safari",
+                                                        excludedBundleIDs: excluded),
+                   "Caps Lock and Fn still allow ordinary gestures")
+    }
+
+    private static func testGestureRouting() throws {
+        let controller = MouseGestureController()
+        controller.showOverlay = false
+
+        func mouse(_ type: CGEventType, x: CGFloat = 0, flags: CGEventFlags = []) -> CGEvent {
+            let event = CGEvent(mouseEventSource: nil, mouseType: type,
+                                mouseCursorPosition: CGPoint(x: x, y: 0), mouseButton: .right)!
+            event.flags = flags
+            return event
+        }
+
+        let up = mouse(.rightMouseUp)
+        for modifier: CGEventFlags in [.maskCommand, .maskAlternate, .maskControl, .maskShift] {
+            let down = mouse(.rightMouseDown, flags: modifier)
+            try expect(controller.route(down, type: down.type) === down
+                       && controller.route(up, type: up.type) === up && !controller.intercepting,
+                       "Modified right-clicks pass through the controller without tracking")
+        }
+
+        let down = mouse(.rightMouseDown)
+        controller.bypassFrontmost = true
+        try expect(controller.route(down, type: down.type) === down && controller.route(up, type: up.type) === up,
+                   "Right-clicks pass through when the frontmost app is excluded")
+        controller.bypassFrontmost = false
+        let drag = mouse(.rightMouseDragged, x: 40)
+        let gestureUp = mouse(.rightMouseUp, x: 40)
+        try expect(controller.route(down, type: down.type) == nil && controller.intercepting
+                   && controller.route(drag, type: drag.type) == nil
+                   && controller.route(gestureUp, type: gestureUp.type) == nil && !controller.intercepting,
+                   "An ordinary gesture is captured through completion")
+        controller.discardDeferred()
     }
 
     private static func testScreenSharingSource() throws {
@@ -441,16 +483,114 @@ private struct KeyArcTests {
         }
         for invalidPID in [0, -Int64(pid), Int64(Int32.max) + 1] {
             try expect(!MouseGestureRecognizer.isScreenSharingSource(invalidPID, executablePath: matchingPath),
-                       "Invalid source PIDs must not bypass gesture recognition")
+                       "Invalid source PIDs are not identified as Screen Sharing")
         }
         try expect(resolvedPIDs.isEmpty, "Invalid source PIDs must not trigger process lookup")
         try expect(MouseGestureRecognizer.isScreenSharingSource(Int64(pid), executablePath: matchingPath),
-                   "The exact screen sharing agent path bypasses gesture recognition")
+                   "The exact agent path identifies the Screen Sharing source")
         try expect(resolvedPIDs == [pid], "Process lookup receives the event source PID")
         for otherPath in [nil, "/tmp/ScreensharingAgent", agentPath + ".other"] {
             try expect(!MouseGestureRecognizer.isScreenSharingSource(Int64(pid), executablePath: { _ in otherPath }),
-                       "A failed lookup or different executable path allows gesture recognition")
+                       "A failed lookup or different path does not identify Screen Sharing")
         }
+    }
+
+    private static func testMouseClickReplay() throws {
+        let clickState = CGEventField.mouseEventClickState
+        let eventNumber = CGEventField.mouseEventNumber
+        let userData = CGEventField.eventSourceUserData
+        let originalData: Int64 = 123_456
+        let agentPath = "/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent"
+        let unknownSource: (Int32) -> String? = { _ in nil }
+
+        func mouse(_ type: CGEventType, at point: CGPoint, flags: CGEventFlags, clicks: Int64, number: Int64) -> CGEvent {
+            let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .right)!
+            event.flags = flags
+            event.setIntegerValueField(clickState, value: clicks)
+            event.setIntegerValueField(eventNumber, value: number)
+            return event
+        }
+
+        func mousePair() -> (down: CGEvent, up: CGEvent) {
+            let down = mouse(.rightMouseDown, at: CGPoint(x: 10, y: 20), flags: .maskAlphaShift, clicks: 2, number: 7123)
+            let up = mouse(.rightMouseUp, at: CGPoint(x: 13, y: 24), flags: .maskSecondaryFn, clicks: 3, number: 8123)
+            return (down, up)
+        }
+
+        let remote = mousePair()
+        remote.down.setIntegerValueField(userData, value: originalData)
+        remote.up.setIntegerValueField(userData, value: originalData)
+        var posted: [CGEvent] = []
+        var dataBeforeMark: [Int64] = []
+        var rebuiltNumbersBeforeMark: [Int64] = []
+        var marked = 0
+        var markedWhenPosting: [Int] = []
+
+        MouseGestureRecognizer.replayClick(down: remote.down, up: remote.up, executablePath: { _ in agentPath }, mark: {
+            dataBeforeMark.append($0.getIntegerValueField(userData))
+            rebuiltNumbersBeforeMark.append($0.getIntegerValueField(eventNumber))
+            SyntheticEvent.mark($0)
+            marked += 1
+        }, post: {
+            markedWhenPosting.append(marked)
+            posted.append($0)
+        })
+        try expect(posted.count == 2 && posted[0] !== remote.down && posted[1] !== remote.up,
+                   "Screen Sharing clicks replay with two fresh events")
+        try expect(dataBeforeMark.count == 2 && dataBeforeMark.allSatisfy { $0 != originalData }
+                   && remote.down.getIntegerValueField(userData) == originalData
+                   && remote.up.getIntegerValueField(userData) == originalData,
+                   "Rebuilding leaves original user data behind")
+        try expect(markedWhenPosting == [2, 2], "Both events are marked before either is posted")
+        for (event, original) in zip(posted, [remote.down, remote.up]) {
+            try expect(event.type == original.type && event.location == original.location && event.flags == original.flags
+                       && event.getIntegerValueField(clickState) == original.getIntegerValueField(clickState)
+                       && event.getIntegerValueField(.mouseEventButtonNumber) == Int64(CGMouseButton.right.rawValue)
+                       && event.getIntegerValueField(userData) == SyntheticEvent.tag,
+                       "Each rebuilt event keeps its own type, position, flags and click state")
+        }
+        try expect(posted.map { $0.getIntegerValueField(eventNumber) } == rebuiltNumbersBeforeMark,
+                   "Rebuilt events retain their event numbers through marking and posting")
+
+        posted.removeAll()
+        let local = mousePair()
+        let originalNumbers = [local.down, local.up].map { $0.getIntegerValueField(eventNumber) }
+        MouseGestureRecognizer.replayClick(down: local.down, up: local.up, executablePath: unknownSource) {
+            posted.append($0)
+        }
+        try expect(posted.count == 2 && posted[0] === local.down && posted[1] === local.up
+                   && posted.map { $0.getIntegerValueField(eventNumber) } == originalNumbers,
+                   "Taggable clicks keep the original events and event numbers when source lookup fails")
+        try expect(posted.allSatisfy { $0.getIntegerValueField(userData) == SyntheticEvent.tag },
+                   "Both original events carry the replay tag")
+
+        posted.removeAll()
+        let partial = mousePair()
+        marked = 0
+        markedWhenPosting.removeAll()
+        MouseGestureRecognizer.replayClick(down: partial.down, up: partial.up, executablePath: unknownSource, mark: {
+            marked += 1
+            if $0 !== partial.up { SyntheticEvent.mark($0) }
+        }, post: {
+            markedWhenPosting.append(marked)
+            posted.append($0)
+        })
+        try expect(markedWhenPosting == [4, 4] && posted.count == 2 && posted[0] !== partial.down && posted[1] !== partial.up,
+                   "One original readback failure rebuilds the entire pair once before posting")
+
+        posted.removeAll()
+        marked = 0
+        let invalidTag = mousePair()
+        MouseGestureRecognizer.replayClick(down: invalidTag.down, up: invalidTag.up, executablePath: unknownSource, mark: {
+            marked += 1
+            if $0.type == .rightMouseDown {
+                SyntheticEvent.mark($0)
+            } else {
+                // In round-newt this is also a valid synthetic KVM tag, but it is not the replay tag.
+                $0.setIntegerValueField(userData, value: 0x4B41_4B56)
+            }
+        }, post: { posted.append($0) })
+        try expect(marked == 4 && posted.isEmpty, "An incorrect tag after rebuilding drops the pair without retrying")
     }
 
     private static func testRemapper() throws {

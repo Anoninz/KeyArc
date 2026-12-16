@@ -99,6 +99,45 @@ struct MouseGestureRecognizer {
         steps = GestureSteps()
     }
 
+    static func replayClick(
+        down: CGEvent,
+        up: CGEvent,
+        executablePath: (pid_t) -> String? = processExecutablePath,
+        mark: (CGEvent) -> Void = SyntheticEvent.mark,
+        post: (CGEvent) -> Void
+    ) {
+        func postIfMarked(_ down: CGEvent, _ up: CGEvent) -> Bool {
+            mark(down)
+            mark(up)
+            let downTag = down.getIntegerValueField(.eventSourceUserData)
+            let upTag = up.getIntegerValueField(.eventSourceUserData)
+            guard downTag == SyntheticEvent.tag, upTag == SyntheticEvent.tag else { return false }
+            post(down)
+            post(up)
+            return true
+        }
+
+        func rebuild(_ original: CGEvent, as type: CGEventType) -> CGEvent? {
+            guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
+                                      mouseCursorPosition: original.location, mouseButton: .right) else { return nil }
+            event.flags = original.flags
+            event.setIntegerValueField(.mouseEventClickState,
+                                       value: original.getIntegerValueField(.mouseEventClickState))
+            return event
+        }
+
+        let downPID = down.getIntegerValueField(.eventSourceUnixProcessID)
+        let upPID = up.getIntegerValueField(.eventSourceUnixProcessID)
+        let isScreenSharing = isScreenSharingSource(downPID, executablePath: executablePath)
+            || (upPID != downPID && isScreenSharingSource(upPID, executablePath: executablePath))
+        if !isScreenSharing, postIfMarked(down, up) { return }
+
+        // Screen Sharing events can reject the tag. Rebuild both halves with a fresh source.
+        guard let newDown = rebuild(down, as: .rightMouseDown),
+              let newUp = rebuild(up, as: .rightMouseUp) else { return }
+        _ = postIfMarked(newDown, newUp)
+    }
+
     static func isScreenSharingSource(_ sourcePID: Int64, executablePath: (pid_t) -> String? = processExecutablePath) -> Bool {
         guard sourcePID > 0, let pid = pid_t(exactly: sourcePID) else { return false }
         return executablePath(pid) == "/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent"

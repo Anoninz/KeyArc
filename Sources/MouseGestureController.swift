@@ -40,9 +40,6 @@ final class MouseGestureController {
         case .rightMouseDown:
             cancel()
             interaction = .idle
-            if MouseGestureRecognizer.isScreenSharingSource(event.getIntegerValueField(.eventSourceUnixProcessID)) {
-                return event
-            }
             let escape: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
             guard !bypassFrontmost, event.flags.intersection(escape).isEmpty else { return event }
             interaction = .tracking(event)
@@ -119,10 +116,7 @@ final class MouseGestureController {
             case .hide(let animated):
                 DispatchQueue.main.async { [overlay] in overlay.hide(animated: animated) }
             case .click(let down, let up):
-                for event in [down, up] {
-                    SyntheticEvent.mark(event)
-                    event.post(tap: .cgSessionEventTap)
-                }
+                MouseGestureRecognizer.replayClick(down: down, up: up) { $0.post(tap: .cgSessionEventTap) }
             case .gesture(let steps):
                 if let action = actions[steps.directions.map(\.rawValue).joined()] {
                     DispatchQueue.main.async { Self.dispatch(action.target) }
