@@ -56,6 +56,11 @@ jobs:
           if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" or (
               release_version > version_tuple(previous_tag.removeprefix("v"))
           ):
+              if previous_tag:
+                  notes = Path(f"release-notes/v{release}.md").read_text(encoding="utf-8")
+                  for heading in ("## 简体中文", "## English"):
+                      if heading not in notes.splitlines():
+                          raise SystemExit(f"Missing release notes section {heading}")
               with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                   print(f"release={release}", file=output)
                   print(f"previous_tag={previous_tag}", file=output)
@@ -236,8 +241,11 @@ jobs:
                   "dist/windows/$prefix-windows-x64.zip.json"
                   "dist/windows/$prefix-windows-x64.zip.sig")
           for asset in "${assets[@]}"; do test -s "$asset"; done
+          cp "release-notes/$tag.md" dist/notes.md
+          printf '\n---\n\n[完整变更记录 · Full changelog](https://github.com/%s/compare/%s...%s)\n' \
+            "$GITHUB_REPOSITORY" "$PREVIOUS_TAG" "$tag" >> dist/notes.md
           gh release create "$tag" "${assets[@]}" --draft --target "$GITHUB_SHA" \
-            --title "键芒 KeyArc $RELEASE_VERSION" --generate-notes
+            --title "键芒 KeyArc $RELEASE_VERSION" --notes-file dist/notes.md
           test "$(gh release view "$tag" --json targetCommitish --jq '.targetCommitish')" = "$GITHUB_SHA"
           gh release download "$tag" --dir dist/recheck
           for asset in "${assets[@]}"; do cmp "$asset" "dist/recheck/${asset##*/}"; done

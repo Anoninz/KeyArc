@@ -29,26 +29,11 @@
 
 macOS 正式版每天检查新版并下载匹配的 DMG。可从更新提示、菜单栏或「设置 → 关于」打开安装包，把新版拖到 Applications，点「替换」后重新打开。「关于」也提供手动检查更新和发布页入口。
 
-## 设备共享
+## Windows 便携版
 
-macOS 将设备证书和私钥保存在 `~/Library/Application Support/KeyArc/KVM/identity.json`，仅当前用户可读写（`0600`）。从使用钥匙串的版本升级时，键芒会跳过旧身份读取，生成新身份。请重新配对一次，之后替换应用会沿用该文件。
+解压 Windows x64 的 ZIP 文件，运行 **KeyArc.exe**，双击系统托盘图标打开设置。设置窗口需要 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
 
-在 Mac 的「设置 → 设备共享」启用共享。在 Windows 解压便携版 ZIP，运行 **KeyArc.exe**，从系统托盘打开设置。Mac 可从附近设备列表或输入游戏机 IP 和端口发起配对，对照双方短指纹后允许。默认端口为 47823。首版用于控制 Windows 桌面和启动器，进游戏后可切回 Windows 本地外设。
-
-可以从配置的屏幕边缘、设备快捷键或脚本切换。新安装时，Mac 默认用 **⌃⌥⌘⎋**（Control + Option + Command + Escape）拉回本机，Windows 默认用 **Ctrl + Alt + Shift + Esc**。升级时保留原快捷键。Windows 设置使用系统 [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)，缺少运行时时仍可用托盘和原生配对提示。可按需启用普通用户权限的登录自启。
-
-```sh
-/Applications/KeyArc.app/Contents/MacOS/KeyArc kvm switch windows-pc --json
-/Applications/KeyArc.app/Contents/MacOS/KeyArc kvm return --json
-```
-
-```powershell
-.\KeyArc.exe --cli kvm status --json
-```
-
-双端 CLI 支持 status、devices、pair、enable、disable、return、switch 和 doctor。可把键鼠、显示器输入源和音频设备的切换写进同一个脚本。如果先切换显示器输入源，用 status 确认 topologyReady 为 true 后再执行 switch。屏幕重配期间，switch 返回退出码 7，脚本可等屏幕就绪后重试。
-
-## 设计与权限
+## macOS 设计与权限
 
 键芒由单个 App 进程运行，按需使用 macOS 的输入授权，无需「输入监控」权限、常驻助手或驱动。要把 Caps Lock 改成 Control，请在「系统设置 → 键盘 → 键盘快捷键 → 修饰键」里为对应键盘设置。由于 App 接管 Caps Lock 可能需要额外监控或更底层的输入机制，让系统直接处理更符合最小权限原则。
 
@@ -63,6 +48,10 @@ bash package-dmg.sh --signing-identity 'KeyArc Local'
 ```
 
 将 `KeyArc Local` 替换为实际签名身份的名称或 SHA-1 指纹。本地构建产物为 `build/KeyArc.app` 和 `build/KeyArc-<版本>-dev-<分支>-<短提交号>-macOS27-<架构>.dmg`。本地开发也可直接运行 `./build.sh` 以临时签名构建。更换签名身份后可能需要重新授权。
+
+默认构建仅启用本机功能。需要测试设备共享时，在构建 macOS 或 Windows 应用前设置环境变量 `KEYARC_DEVICE_SHARING=1`，然后重新构建。
+
+发版前在 `release-notes/v<版本号>.md` 中写好简体中文和英文说明，格式参考 [v0.3.2](release-notes/v0.3.2.md)。发布流程会使用这份正文并附上与上个正式版的完整对比链接。
 
 日常开发保持 `VERSION` 不变。本地构建默认为 `dev`，GitHub Actions 测试构建使用 `ci`。两者在工作区有未提交改动时都会在短提交号后加上 `-dirty`。在「设置 → 关于」点「复制版本信息」，即可取得渠道、分支、完整提交号、UTC 构建时间、工作区改动状态和可用的 CI 运行编号。这两个渠道均关闭自动更新。手动检查经确认后只查询最新正式版，安装正式版可能会失去开发中的功能。
 
