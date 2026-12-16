@@ -19,12 +19,18 @@ on:
       - scripts/macos-target.sh
       - .github/workflows/kvm-core.yml
   workflow_dispatch:
+    inputs:
+      device_sharing:
+        description: Enable Device Sharing in non-release CI packages
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 env:
   KEYARC_CHANNEL: ci
+  KEYARC_DEVICE_SHARING: ${{ github.event_name == 'workflow_dispatch' && inputs.device_sharing == true && '1' || '' }}
 
 jobs:
   core:
@@ -69,6 +75,8 @@ jobs:
         id: windows
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          EXPECT_DEVICE_SHARING: ${{ github.event_name == 'workflow_dispatch' && inputs.device_sharing == true && 'true' || 'false' }}
         run: |
           $env:RUSTFLAGS = "-C target-feature=+crt-static"
           $env:KEYARC_RUST_NOTICES = (Resolve-Path target/Rust-THIRD-PARTY-NOTICES.txt).Path
@@ -78,36 +86,70 @@ jobs:
           Write-Output "KeyArc.exe: $($exe.Length) bytes"
           if ($exe.Length -ge 20000000) { throw 'KeyArc.exe exceeded the 20 MB budget' }
           $version = ((Get-Content VERSION -Raw).Trim() -split '\s+')[0]
-          python scripts/windows-release.py package $exe.FullName $version target/windows-verified
+          python scripts/windows-release.py package $exe.FullName $version target/windows-verified --expect-device-sharing $env:EXPECT_DEVICE_SHARING
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $archive = Get-Item 'target/windows-verified/KeyArc-*-windows-x64.zip' -ErrorAction Stop
           "name=$($archive.BaseName)" >> $env:GITHUB_OUTPUT
+          "archive=target/windows-verified/$($archive.Name)" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !(github.event_name == 'workflow_dispatch' && inputs.device_sharing == true)
         with:
           name: ${{ steps.windows.outputs.name }}
           path: target/${{ matrix.target }}/release/KeyArc.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.device_sharing == true
+        with:
+          name: ${{ steps.windows.outputs.name }}
+          path: |
+            ${{ steps.windows.outputs.archive }}
+            ${{ steps.windows.outputs.archive }}.json
           if-no-files-found: error
       - name: Validate macOS rule tests and Swift ABI
         if: runner.os == 'macOS'
         run: bash tests/run-tests.sh
       - name: Package the macOS app disk image (ad-hoc signing)
+        id: macos
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          EXPECT_DEVICE_SHARING: ${{ github.event_name == 'workflow_dispatch' && inputs.device_sharing == true && 'true' || 'false' }}
         run: |
           set -euo pipefail
           dmg="$(bash package-dmg.sh)"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import plistlib
+          import subprocess
+
+          info = plistlib.loads(Path("build/KeyArc.app/Contents/Info.plist").read_bytes())["KeyArcBuild"]
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if info["commit"] != commit or commit != os.environ["GITHUB_SHA"]:
+              raise SystemExit("Build commit, checkout HEAD and GITHUB_SHA must match")
+          expected = os.environ["EXPECT_DEVICE_SHARING"] == "true"
+          if info["channel"] != "ci" or info.get("deviceSharing") is not expected:
+              raise SystemExit(f"Expected a ci build with deviceSharing={expected}")
+          print(f"Verified macOS build metadata for {commit}, deviceSharing={expected}")
+          PY
+          if [[ "$EXPECT_DEVICE_SHARING" == true ]]; then
+            sharing_dmg="${dmg%-macOS27-arm64.dmg}-S-macOS27-arm64.dmg"
+            mv "$dmg" "$sharing_dmg"
+            dmg="$sharing_dmg"
+          fi
           hdiutil verify "$dmg"
           printf 'Packaged %s (%s bytes)\n' "$dmg" "$(stat -f%z "$dmg")"
+          shasum -a 256 "$dmg"
+          printf 'dmg=%s\n' "$dmg" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: runner.os == 'macOS'
         with:
-          name: keyarc-macos-arm64
-          path: build/KeyArc-*-macOS27-arm64.dmg
+          name: keyarc-macos-arm64${{ github.event_name == 'workflow_dispatch' && inputs.device_sharing == true && '-S' || '' }}
+          path: ${{ steps.macos.outputs.dmg }}
           if-no-files-found: error
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: keyarc-core-${{ matrix.target }}
+          name: keyarc-core-${{ matrix.target }}${{ github.event_name == 'workflow_dispatch' && inputs.device_sharing == true && '-S' || '' }}
           path: |
             target/${{ matrix.target }}/release/${{ matrix.library }}
             target/Rust-THIRD-PARTY-NOTICES.txt
