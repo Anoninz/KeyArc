@@ -4,6 +4,14 @@ use serde_json::{Map, Value, json};
 pub const PAGE: &str = "https://keyarc.invalid/";
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
+pub fn pages(sharing: bool) -> &'static [&'static str] {
+    if sharing {
+        &["rules", "mouse", "sharing", "settings", "about"]
+    } else {
+        &["rules", "mouse", "settings", "about"]
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -13,6 +21,17 @@ pub struct Request {
 }
 
 impl Request {
+    pub fn supported(&self, sharing: bool) -> bool {
+        if self.action == "navigate" {
+            return self
+                .args
+                .get("page")
+                .and_then(Value::as_str)
+                .is_some_and(|page| pages(sharing).contains(&page));
+        }
+        sharing || !self.action.starts_with("kvm.")
+    }
+
     pub fn parse(source: &str, bytes: &[u8]) -> Option<Self> {
         if source != PAGE || bytes.len() > MAX_MESSAGE {
             return None;
@@ -32,9 +51,7 @@ impl Request {
                 &["confirmed"]
             }
             "state" | "kvm.state" | "kvm.enable" | "kvm.disable" | "kvm.return" | "kvm.doctor"
-            | "checkForUpdates" | "openUpdatePackage" | "openLatestRelease" | "openRepository" => {
-                &[]
-            }
+            | "checkForUpdates" | "openUpdatePackage" | "openReleases" | "openRepository" => &[],
             "enable" | "pause" | "reload" | "chooseFolder" | "listRunningApps" => &[],
             "showConfiguration" | "resetConfiguration" => &["file", "path"],
             "setMouseGestures"
@@ -153,6 +170,36 @@ pub fn login_command(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_actions_and_navigation_follow_build_capabilities() {
+        assert_eq!(pages(false), &["rules", "mouse", "settings", "about"]);
+        for page in pages(true) {
+            let request = Request {
+                id: "1".into(),
+                action: "navigate".into(),
+                args: Map::from_iter([("page".into(), json!(page))]),
+            };
+            assert!(request.supported(true));
+            assert_eq!(request.supported(false), *page != "sharing");
+        }
+        for action in [
+            "kvm.enable",
+            "kvm.state",
+            "kvm.pair",
+            "kvm.saveSettings",
+            "state",
+            "save",
+        ] {
+            let request = Request {
+                id: "1".into(),
+                action: action.into(),
+                args: Map::new(),
+            };
+            assert!(request.supported(true));
+            assert_eq!(request.supported(false), matches!(action, "state" | "save"));
+        }
+    }
 
     #[test]
     fn bridge_checks_source_schema_and_static_routes() {

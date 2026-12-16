@@ -262,6 +262,33 @@ enum KVMIPC {
         func cancel() { cancelled.store(true, ordering: .releasing) }
     }
 
+    // Both builds must exclude each other, even when there is no IPC endpoint.
+    final class InstanceLock {
+        private let fd: Int32
+
+        init(directory: URL = KVMIPC.directory()) throws {
+            guard privateDirectory(directory.path, create: true) else { throw Failure.startup("unsafe or unavailable control directory") }
+            let lock = open(directory.appendingPathComponent("control.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+            guard lock >= 0 else { throw Failure.startup("could not open control lock (errno \(errno))") }
+            var acquired = false
+            defer { if !acquired { close(lock) } }
+            var info = stat()
+            guard fstat(lock, &info) == 0, privateLock(info) else {
+                throw Failure.startup("unsafe control lock")
+            }
+            while flock(lock, LOCK_EX | LOCK_NB) != 0 {
+                let error = errno
+                if error == EINTR { continue }
+                if error == EWOULDBLOCK { throw Failure.duplicate }
+                throw Failure.startup("could not acquire control lock (errno \(error))")
+            }
+            fd = lock
+            acquired = true
+        }
+
+        deinit { close(fd) }
+    }
+
     final class Server {
         typealias Handler = (Request, Connection, @escaping ([String: Any]) -> Void) -> Void
         private let queue = DispatchQueue(label: "local.keyarc.kvm.ipc")
@@ -273,21 +300,7 @@ enum KVMIPC {
         init(directory: URL = KVMIPC.directory(), handler: @escaping Handler) throws {
             self.handler = handler
             let path = directory.appendingPathComponent("control.sock").path
-            guard privateDirectory(directory.path, create: true) else { throw Failure.startup("unsafe or unavailable control directory") }
-            let lock = open(directory.appendingPathComponent("control.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
-            guard lock >= 0 else { throw Failure.startup("could not open control lock (errno \(errno))") }
-            var ownLock = false
-            defer { if !ownLock { close(lock) } }
-            var info = stat()
-            guard fstat(lock, &info) == 0, privateLock(info) else {
-                throw Failure.startup("unsafe control lock")
-            }
-            while flock(lock, LOCK_EX | LOCK_NB) != 0 {
-                let error = errno
-                if error == EINTR { continue }
-                if error == EWOULDBLOCK { throw Failure.duplicate }
-                throw Failure.startup("could not acquire control lock (errno \(error))")
-            }
+            let lock = try InstanceLock(directory: directory)
             if let stale = metadata(path) {
                 guard KVMIPC.ownSocket(stale), unlink(path) == 0 else {
                     throw Failure.startup("unsafe or unavailable control socket")
@@ -309,13 +322,12 @@ enum KVMIPC {
             guard chmod(path, 0o600) == 0, listen(fd, 8) == 0 else { throw Failure.startup("could not secure or listen on control socket (errno \(errno))") }
             source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
             ownSocket = true
-            ownLock = true
             source.setEventHandler { [weak self] in self?.acceptConnections(fd) }
             let endpoint = path
             source.setCancelHandler {
                 close(fd)
                 if privateSocket(endpoint) { unlink(endpoint) }
-                close(lock)
+                withExtendedLifetime(lock) {}
             }
             source.resume()
         }

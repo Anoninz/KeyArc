@@ -109,16 +109,14 @@ assert.match(page, /id="sharing-badge" class="nav-badge" hidden/);
 assert.match(page, /function drawKVMGuide\(/);
 assert.match(page, /function kvmGuideStep\(/);
 assert.match(page, /drawKVMGuide\(kvm, cfg\);/);
-const winHost = readFileSync(resolve(root, "windows/src/platform.rs"), "utf8");
 const allowlist = readFileSync(resolve(root, "windows/src/ui.rs"), "utf8");
 for (const name of ["rules","mouse","sharing","settings","about"]) {
   assert.ok(page.includes('id="' + name + '-page"'));
-  assert.ok(winHost.match(/"pages":\s*\[([^\]]+)\]/)[1].includes('"' + name + '"'));
 }
 for (const action of ["save", "moveRule", "saveGesture", "setMouseGestures", "setGestureOverlay", "setReverseMouseScroll", "setShortcutRecording", "addExcludedApp", "listRunningApps", "chooseFolder", "setMenuBarVisible", "importRules", "importGestures"]) {
   assert.ok(page.includes('"' + action + '"') && allowlist.includes('"' + action + '"'), action);
 }
-console.log("PASS Windows five-page settings and action whitelist");
+console.log("PASS settings page markup and Windows action whitelist");
 const english = JSON.parse(readFileSync(resolve(root, "Resources/en.json"), "utf8"));
 
 (async () => {
@@ -185,9 +183,90 @@ for (const source of ["设备共享尚未开启，开启后将自动搜索同一
 }
 console.log("PASS setup guide markup, scenario copy, and complete English translations");
 
-assert.equal(page.match(/class="status-chip" disabled/g).length, 4);
-assert.match(page, /button: \$\("#sharing-status"\), page: "sharing", target: "#sharing-title"/);
-const sharingStatus = runInNewContext("(" + page.match(/function sharingStatus\(kvm\) \{[\s\S]*?\n  \}/)[0] + ")");
+// Exercise the actual editor with a minimal DOM and a native bridge that records requests.
+function loadEditor() {
+  const elements = new Map();
+  const element = () => ({
+    dataset: {}, children: [], textContent: "", hidden: false, ownerDocument: {},
+    addEventListener() {}, append() {}, replaceChildren() {}, focus() {}, scrollIntoView() {},
+    getAttribute(name) { return this[name]; }, setAttribute(name, value) { this[name] = value; },
+    removeAttribute(name) { delete this[name]; }, querySelector: element, insertRow: element, insertCell: element,
+  });
+  const get = selector => {
+    if (!elements.has(selector)) elements.set(selector, { ...element(), id: selector.slice(1) });
+    return elements.get(selector);
+  };
+  const nav = [];
+  for (const [tag] of page.matchAll(/<(?:button|section)\b[^>]*>/g)) {
+    const id = tag.match(/\bid="([^"]+)"/)?.[1];
+    const name = tag.match(/data-page="([^"]+)"/)?.[1];
+    if (!id && !name) continue;
+    const node = get(id ? "#" + id : "nav-" + name);
+    node.hidden = /\shidden\b/.test(tag);
+    if (name) { node.dataset.page = name; nav.push(node); }
+  }
+  const document = {
+    createTreeWalker: () => ({ nextNode: () => false }), createElement: element,
+    querySelector: get, querySelectorAll: selector => selector === ".nav-button" ? nav : [],
+    addEventListener() {},
+  };
+  const requests = [];
+  const window = {
+    addEventListener() {}, keyArcSharing: require("../Resources/sharing.js"),
+    keyArcLayout: { create: () => ({ update() {} }) },
+    webkit: { messageHandlers: { keyboardRules: { postMessage: body => { requests.push(body); } } } },
+  };
+  const context = { document, window, NodeFilter: { SHOW_TEXT: 4 }, Option: class {}, ResizeObserver: class { observe() {} } };
+  runInNewContext(bridge, context);
+  for (const [, source] of page.matchAll(/<script>([\s\S]*?)<\/script>/g)) runInNewContext(source, context);
+  return { get, window, requests, sharingStatus: context.sharingStatus };
+}
+
+const { sharingStatus } = loadEditor();
+
+(async () => {
+  const local = ["rules", "mouse", "settings", "about"];
+  for (const pages of [undefined, local, [...local, "sharing"]]) {
+    const { get, window, requests } = loadEditor();
+    const visible = pages?.includes("sharing") ?? false;
+    const nav = get("nav-sharing"), status = get("#sharing-status"), summary = get("#status-summary");
+    for (const node of [nav, status, get("#sharing-page")]) assert.equal(node.hidden, true, "Hidden before state arrives");
+    await new Promise(setImmediate);
+    assert.deepEqual(requests.map(r => r.action), ["state"]);
+    status.textContent = "设备共享";
+    const state = {
+      serial: 1, page: "sharing", capabilities: { pages },
+      kvm: { platform: "windows", config: { enabled: true, schemaVersion: 2 }, pendingPair: { incoming: true } },
+      settings: { mouseScrollState: "paused", mouseGestureState: "paused" }, remapping: { state: "active" },
+      rules: { rules: [] }, gestures: { entries: [] }, updates: {}, permission: {},
+    };
+    window.showAppState(state);
+    assert.equal(nav.hidden, !visible);
+    assert.equal(status.hidden, !visible);
+    assert.equal(get("#sharing-page").hidden, !visible);
+    assert.equal(get("#settings-page").hidden, visible);
+    assert.equal(get("#permission").hidden, true, "Windows platform survives disabled sharing");
+    assert.equal(summary.dataset.state, visible ? "listener" : "active");
+    assert.equal(summary.title.includes("设备共享"), visible);
+    assert.equal(summary["aria-label"].includes("设备共享"), visible);
+    assert.equal(Boolean(get("#kvm-allow").onclick), visible, "Pairing actions require sharing");
+    window.showAppState({ ...state, serial: 2, page: "mouse", kvm: { ...state.kvm, platform: "macos" } });
+    assert.equal(get("#screen-sharing-exclusion-hint").hidden, false);
+    assert.equal(get("#mouse-page").hidden, false);
+    if (!visible) {
+      nav.onclick();
+      await status.onclick();
+    }
+    await get("#kvm-doctor").onclick();
+    await new Promise(setImmediate);
+    assert.deepEqual(requests.map(r => r.action), visible ? ["state", "kvm.doctor"] : ["state"]);
+    await summary.onclick();
+    assert.equal(requests.at(-1).action, "navigate");
+    assert.equal(requests.at(-1).page, visible ? "sharing" : "rules");
+  }
+  console.log("PASS sharing capabilities, initial visibility, restored page, status summary and native requests");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+
 const enabled = { config: { enabled: true } };
 for (const [kvm, state, label] of [
   [{}, "paused", "未开启"], [enabled, "standby", "待命"],

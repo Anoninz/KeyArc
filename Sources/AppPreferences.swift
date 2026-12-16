@@ -1,5 +1,22 @@
 import Foundation
 
+enum EditorPage: String, CaseIterable { case rules, mouse, sharing, settings, about }
+
+struct AppBuild {
+    static let current = AppBuild(info: Bundle.main.object(forInfoDictionaryKey: "KeyArcBuild") as? [String: Any] ?? [:])
+
+    let info: [String: Any]
+    var deviceSharing: Bool { info["deviceSharing"] as? Bool ?? false }
+
+    var editorPages: [EditorPage] {
+        EditorPage.allCases.filter { $0 != .sharing || deviceSharing }
+    }
+
+    func resolve(_ page: EditorPage) -> EditorPage {
+        editorPages.contains(page) ? page : .settings
+    }
+}
+
 enum AppPreferences {
     private static let legacyDomain = "local.keyremap.KeyRemap"
     private static let migrationKey = "didMigrateKeyArcPreferences"

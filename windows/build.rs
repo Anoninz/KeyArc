@@ -3,6 +3,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../VERSION");
     println!("cargo:rerun-if-env-changed=KEYARC_WINDOWS_UPDATE_PUBKEY");
     println!("cargo:rerun-if-env-changed=KEYARC_RUST_NOTICES");
+    println!("cargo:rerun-if-env-changed=KEYARC_DEVICE_SHARING");
     let version = include_str!("../VERSION");
     let mut values = version.split_whitespace();
     println!(

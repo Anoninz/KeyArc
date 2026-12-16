@@ -23,6 +23,9 @@ mod update_win;
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--cli") {
+        if !platform::device_sharing() {
+            std::process::exit(2);
+        }
         let subcommands = if args.get(1).is_some_and(|arg| arg == "kvm") {
             &args[2..]
         } else {

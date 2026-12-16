@@ -859,7 +859,7 @@ impl Window {
             let window = CreateWindowExW(
                 0,
                 class,
-                windows_sys::w!("KeyArc · KVM Receiver"),
+                windows_sys::w!("KeyArc"),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -1451,6 +1451,12 @@ fn desktop_loop(
     stop.store(true, Ordering::Release);
 }
 
+pub fn device_sharing() -> bool {
+    SettingsUi::build_info()["deviceSharing"]
+        .as_bool()
+        .unwrap_or(false)
+}
+
 struct SettingsUi {
     local: keyarc_windows::local::Store,
     folder: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
@@ -1493,17 +1499,8 @@ impl SettingsUi {
     }
 
     fn snapshot(&self, engine: &Engine) -> Value {
-        let core = engine.snapshot();
-        let status = receiver_status(engine);
-        let config = engine.configuration();
+        let sharing = device_sharing();
         let build = env!("KEYARC_BUILD");
-        let displays = local_displays();
-        let receive_display = displays
-            .iter()
-            .find(|display| {
-                display["id"].as_str() == config.preferred_receive_display_id.as_deref()
-            })
-            .or_else(|| displays.iter().find(|display| display["primary"] == true));
         let notices = concat!(
             include_str!("../../THIRD-PARTY-NOTICES.txt"),
             "\n",
@@ -1513,12 +1510,25 @@ impl SettingsUi {
             "page": self.page,
             "language": if self.language == "system" { system_language() } else { &self.language },
             "languageSelection": self.language,
-            "capabilities": {"pages": ["rules","mouse","sharing", "settings", "about"]},
+            "capabilities": {"pages": keyarc_windows::ui::pages(sharing)},
             "settings": {"launchAtLogin": login::status().1},
             "updates": self.updates.status(),
             "about": {"version": env!("KEYARC_VERSION"), "build": build, "buildInfo": Self::build_info(),
                 "notices": if self.page == "about" { notices } else { "" }},
-            "kvm": {
+            "kvm": {"platform": "windows"}
+        });
+        if sharing {
+            let core = engine.snapshot();
+            let status = receiver_status(engine);
+            let config = engine.configuration();
+            let displays = local_displays();
+            let receive_display = displays
+                .iter()
+                .find(|display| {
+                    display["id"].as_str() == config.preferred_receive_display_id.as_deref()
+                })
+                .or_else(|| displays.iter().find(|display| display["primary"] == true));
+            state["kvm"] = json!({
                 "configRevision": config.revision, "config": config, "localDevice": config.device_name,
                 "role": config.role, "capabilities": ["pair", "receive", "return", "capture"],
                 "platform": "windows", "permissionGranted": true, "needsPermission": false,
@@ -1532,8 +1542,8 @@ impl SettingsUi {
                 "receiveDisplayId": receive_display.map(|display| &display["id"]),
                 "topology": {"ready": status["topologyReady"], "generation": core.screen_generation},
                 "diagnostics": diagnostic_checks(engine),
-            }
-        });
+            });
+        }
         self.local.snapshot(&mut state);
         state["choosingFolder"] = json!(self.folder.is_some());
         state
@@ -1569,6 +1579,9 @@ impl SettingsUi {
         window: HWND,
         now: Instant,
     ) -> Result<bool, &'static str> {
+        if !request.supported(device_sharing()) {
+            return Err("当前版本不支持此操作");
+        }
         let target = |key: &str| {
             request
                 .args
@@ -1623,18 +1636,14 @@ impl SettingsUi {
                 self.recording_until = enabled.then_some(now + Duration::from_secs(35));
             }
             "navigate" => {
-                self.page = match target("page")? {
-                    value @ ("rules" | "mouse" | "sharing" | "settings" | "about") => value,
-                    _ => return Err("当前版本不支持此操作"),
-                }
-                .into();
+                self.page = target("page")?.into();
             }
             "setLanguage" => {
                 let selected = match target("language")? {
                     value @ ("en" | "zh-Hans" | "system") => value,
                     _ => return Err("请求参数无效"),
                 };
-                login::write_language(selected).map_err(|_| "无法保存设备共享设置")?;
+                login::write_language(selected).map_err(|_| "无法保存设置。")?;
                 self.language = selected.into();
             }
             "setLoginEnabled" => {
@@ -1712,11 +1721,11 @@ impl SettingsUi {
                 engine.command(id, Command::SaveSettings { revision, patch }, now);
                 return Ok(true);
             }
-            "openRepository" | "openLatestRelease" => {
+            "openRepository" | "openReleases" => {
                 let suffix = if request.action == "openRepository" {
                     ""
                 } else {
-                    "/releases/latest"
+                    "/releases"
                 };
                 self.port.send(DisplayJob::Browse(
                     format!("https://github.com/Anoninz/KeyArc{suffix}").into(),
@@ -1855,7 +1864,7 @@ fn system_language() -> &'static str {
 fn show_runtime_help(_: HWND) {
     // The native help prompt must not block the connection and release loop.
     let _ = thread::Builder::new().name("KeyArc WebView2 help".into()).spawn(|| {
-        let body = wide("Install the Microsoft Edge WebView2 Evergreen Runtime to open Settings. Sharing and pairing are still available.\r\n安装 Microsoft Edge WebView2 Evergreen Runtime 后即可打开设置。设备共享和配对仍可使用。");
+        let body = wide("Install the Microsoft Edge WebView2 Evergreen Runtime to open Settings.\r\n安装 Microsoft Edge WebView2 Evergreen Runtime 后即可打开设置。");
         if unsafe { MessageBoxW(ptr::null_mut(), body.as_ptr(), windows_sys::w!("KeyArc · WebView2"),
                                MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2) } == IDOK {
             tray::open(ptr::null_mut(), std::ffi::OsStr::new("https://developer.microsoft.com/microsoft-edge/webview2/"));
@@ -2371,15 +2380,14 @@ pub fn run(updated: Option<&Path>) -> io::Result<()> {
         .map_err(|_| io::Error::other("Session failed"))?
 }
 
-fn run_session(
-    directory: std::path::PathBuf,
-    updated: Option<&Path>,
-    logon: String,
-    port: ViewPort,
-) -> io::Result<()> {
-    let control = Server::start(Principal::current()?)?;
-    let config_path = directory.join("kvm.json");
+fn session_engine(directory: &Path, sharing: bool) -> io::Result<Engine> {
     let trust = TrustStore::new(directory.join("trust.json"));
+    if !sharing {
+        // Local hooks use the same event loop. Never restore an enabled
+        // configuration or create a persistent device identity in local builds.
+        return Engine::new(Config::default(), Identity::generate()?, trust, None, None);
+    }
+    let config_path = directory.join("kvm.json");
     let hostname = computer_name();
     let legacy_peer = trust.only_outbound_peer();
     let config = match Config::load_for_host(&config_path, legacy_peer, Some(&hostname)) {
@@ -2396,11 +2404,26 @@ fn run_session(
         }
         Err(e) => return Err(e),
     };
-    let identity = load_identity(&directory)?;
-    let mut receive_settings = ReceiveSettings::from_config(&config);
+    let identity = load_identity(directory)?;
+    Engine::new(config, identity, trust, Some(config_path), None)
+}
+
+fn run_session(
+    directory: std::path::PathBuf,
+    updated: Option<&Path>,
+    logon: String,
+    port: ViewPort,
+) -> io::Result<()> {
+    let sharing = device_sharing();
+    let control = if sharing {
+        Some(Server::start(Principal::current()?)?)
+    } else {
+        None
+    };
+    let mut engine = session_engine(&directory, sharing)?;
+    let mut receive_settings = ReceiveSettings::from_config(engine.configuration());
     let shared_receive = Arc::new(Mutex::new(receive_settings.clone()));
     let injector_settings = shared_receive.clone();
-    let mut engine = Engine::new(config.clone(), identity, trust, Some(config_path), None)?;
     SESSION_AVAILABLE.store(session_active(), Ordering::Release);
     publish_interactive();
     if !INTERACTIVE.load(Ordering::Acquire) {
@@ -2470,13 +2493,13 @@ fn run_session(
                 tray::SETTINGS => {
                     ui.port.send(DisplayJob::Open);
                 }
-                tray::TOGGLE => {
+                tray::TOGGLE if sharing => {
                     engine.command(0, Command::SetEnabled(!engine.snapshot().enabled), now);
                 }
-                tray::RETURN => {
+                tray::RETURN if sharing => {
                     engine.emergency_return(now);
                 }
-                tray::COPY => {
+                tray::COPY if sharing => {
                     ui.port
                         .send(DisplayJob::Copy(diagnostic_checks(engine).to_string()));
                 }
@@ -2524,16 +2547,16 @@ fn run_session(
         if last_tray != Some(tray_state) || TRAY_REFRESH.swap(false, Ordering::AcqRel) {
             let b = &ui.local.bindings;
             let flag = |v| if v { "On" } else { "Off" };
-            if ui.port.send(DisplayJob::Tray(
-                tray_state.0,
-                format!(
-                    "KeyArc · Keyboard {} · Wheel {} · Gestures {} · KVM {}",
-                    flag(!b.rules.is_empty()),
-                    flag(b.reverse),
-                    flag(!b.gestures.is_empty()),
-                    flag(tray_state.2)
-                ),
-            )) {
+            let mut tooltip = format!(
+                "KeyArc · Keyboard {} · Wheel {} · Gestures {}",
+                flag(!b.rules.is_empty()),
+                flag(b.reverse),
+                flag(!b.gestures.is_empty()),
+            );
+            if sharing {
+                tooltip.push_str(&format!(" · KVM {}", flag(tray_state.2)));
+            }
+            if ui.port.send(DisplayJob::Tray(tray_state.0, tooltip)) {
                 last_tray = Some(tray_state);
             }
         }
@@ -2665,7 +2688,9 @@ fn run_session(
                 let _ = job.reply.try_send(job.request.response(6, json!({})));
             }
         }
-        if shutdown.is_none() {
+        if shutdown.is_none()
+            && let Some(control) = &control
+        {
             for job in control.requests.try_iter().take(16) {
                 if now >= job.deadline || !job.live.load(Ordering::Acquire) {
                     continue;
@@ -2717,7 +2742,7 @@ fn run_session(
                     }
                 }
                 Event::PairPrompt(prompt)
-                    if prompt.incoming && dialog.is_none() && shutdown.is_none() =>
+                    if sharing && prompt.incoming && dialog.is_none() && shutdown.is_none() =>
                 {
                     dialog = Some(prompt.id);
                     if ui.port.navigation.is_none() {
@@ -2804,4 +2829,28 @@ fn run_session(
         .join()
         .map_err(|_| io::Error::other("Input worker failed"))??;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_build_ignores_saved_receiver_and_preserves_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("kvm.json");
+        Config {
+            enabled: true,
+            role: Role::Receiver,
+            ..Config::default()
+        }
+        .save(&path)
+        .unwrap();
+        let original = fs::read(&path).unwrap();
+        let engine = session_engine(directory.path(), false).unwrap();
+        assert!(!engine.configuration().enabled);
+        assert!(engine.listening().is_none());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!directory.path().join("identity.dpapi").exists());
+    }
 }

@@ -15,7 +15,7 @@ struct UpdatePackage {
     let digest: String
 
     static let repository = URL(string: "https://github.com/Anoninz/KeyArc")!
-    static let releases = repository.appendingPathComponent("releases/latest")
+    static let releases = repository.appendingPathComponent("releases")
 
     private static func assetName(for version: String) -> String {
         #if arch(arm64)

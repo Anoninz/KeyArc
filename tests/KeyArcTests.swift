@@ -73,6 +73,8 @@ private struct KeyArcTests {
             print("PASS language resolution and default rules location")
             try testRenamingMigration()
             print("PASS legacy preferences and KeyArc update identity")
+            try testBuildPages()
+            print("PASS build-time device sharing and restored editor pages")
             try testMenuBarStatus(resources: resources)
             print("PASS menu bar lighting and localized running-feature labels")
             try testRuleMetadata()
@@ -85,6 +87,19 @@ private struct KeyArcTests {
             FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8))
             exit(1)
         }
+    }
+
+    private static func testBuildPages() throws {
+        for info: [String: Any] in [[:], ["deviceSharing": false], ["deviceSharing": "1"]] {
+            let build = AppBuild(info: info)
+            try expect(!build.deviceSharing && build.editorPages == [.rules, .mouse, .settings, .about],
+                       "Only an explicit sharing build exposes the sharing page")
+            try expect(build.resolve(.sharing) == .settings && build.resolve(.mouse) == .mouse,
+                       "A stale sharing page falls back without affecting local pages")
+        }
+        let enabled = AppBuild(info: ["deviceSharing": true])
+        try expect(enabled.deviceSharing && enabled.editorPages == [.rules, .mouse, .sharing, .settings, .about]
+                   && enabled.resolve(.sharing) == .sharing, "Sharing builds restore and advertise the sharing page")
     }
 
     private static func testMenuBarStatus(resources: URL) throws {
@@ -200,8 +215,8 @@ private struct KeyArcTests {
         let architecture = "x86_64"
         #endif
         try expect(package.url.lastPathComponent == "KeyArc-0.3.1-macOS27-\(architecture).dmg", "The updater matches the KeyArc DMG name")
-        try expect(UpdatePackage.releases.absoluteString == "https://github.com/Anoninz/KeyArc/releases/latest",
-                   "The updater and the About page use the renamed repository")
+        try expect(UpdatePackage.releases.absoluteString == "https://github.com/Anoninz/KeyArc/releases",
+                   "About opens the full GitHub Releases list")
     }
 
     private static func testRuleMetadata() throws {

@@ -574,7 +574,7 @@
     <button type="button" class="nav-button" data-page="mouse">
       <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M6 10h12M12 3v7"/></svg>鼠标设置
     </button>
-    <button type="button" class="nav-button" data-page="sharing">
+    <button type="button" class="nav-button" data-page="sharing" hidden>
       <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 20h8m-4-3v3M7 11h10m-3-3 3 3-3 3"/></svg>设备共享<span id="sharing-badge" class="nav-badge" hidden></span>
     </button>
     <button type="button" class="nav-button" data-page="about">
@@ -586,7 +586,7 @@
       <button type="button" id="keyboard-status" class="status-chip" disabled>键盘改键</button>
       <button type="button" id="scroll-status" class="status-chip" disabled>滚轮反转</button>
       <button type="button" id="gestures-status" class="status-chip" disabled>鼠标手势</button>
-      <button type="button" id="sharing-status" class="status-chip" disabled>设备共享</button>
+      <button type="button" id="sharing-status" class="status-chip" disabled hidden>设备共享</button>
     </div>
     <button type="button" id="status-summary" class="status-chip" aria-label="功能状态" disabled></button>
     <button type="button" id="app-version" class="edit" title="打开关于" disabled></button>
@@ -957,7 +957,7 @@
           <div class="controls">
             <button id="check-for-updates" type="button">检查更新</button>
             <button id="open-update-package" type="button" hidden>打开安装包…</button>
-            <button id="open-latest-release" class="edit" type="button">发布页</button>
+            <button id="open-releases" class="edit" type="button">发布页</button>
           </div>
         </div>
       </div>
@@ -1173,6 +1173,8 @@
   const naturalKeyOrder = new Intl.Collator(undefined, { numeric: true });
   let model;
   let appState;
+  const pagesFor = state => Array.isArray(state?.capabilities?.pages)
+    ? state.capabilities.pages : ["rules", "mouse", "settings", "about"];
   const onWindows = () => appState?.kvm?.platform === "windows";
   let index;
   let allowExtraTouched = false;
@@ -2146,10 +2148,10 @@
   };
 
   const sidebarStatuses = [
-    { button: $("#keyboard-status"), page: "rules", target: "#rules-title" },
-    { button: $("#scroll-status"), page: "mouse", target: "#scroll-title" },
-    { button: $("#gestures-status"), page: "mouse", target: "#gesture-settings-title" },
-    { button: $("#sharing-status"), page: "sharing", target: "#sharing-title" },
+    { button: $("#keyboard-status"), page: "rules", target: "#rules-title", read: s => [s.remapping.state] },
+    { button: $("#scroll-status"), page: "mouse", target: "#scroll-title", read: s => [s.settings.mouseScrollState] },
+    { button: $("#gestures-status"), page: "mouse", target: "#gesture-settings-title", read: s => [s.settings.mouseGestureState] },
+    { button: $("#sharing-status"), page: "sharing", target: "#sharing-title", read: s => sharingStatus(s.kvm) },
   ];
   const compactStatus = $("#status-summary");
   const versionButton = $("#app-version");
@@ -2274,17 +2276,17 @@
   };
 
   function renderSidebarStatus(state, busy) {
-    const [sharingState, sharingLabel] = sharingStatus(state.kvm);
-    const states = [state.remapping.state, state.settings.mouseScrollState, state.settings.mouseGestureState, sharingState];
-    const descriptions = sidebarStatuses.map(({ button }, index) => {
-      const status = states[index];
-      const description = t("{0}，{1}", button.textContent, t(button.id === "sharing-status" ? sharingLabel : statusText[status] ?? statusText.paused));
+    const visible = sidebarStatuses.filter(({ button }) => !button.hidden);
+    const descriptions = visible.map(({ button, read }) => {
+      const [status, label] = read(state);
+      const description = t("{0}，{1}", button.textContent, t(label ?? statusText[status] ?? statusText.paused));
       button.dataset.state = status;
       button.disabled = busy;
       button.title = description;
       button.setAttribute("aria-label", description);
       return description;
     });
+    const states = visible.map(({ button }) => button.dataset.state);
     const attention = states.findIndex(needsAttention);
     const active = states.indexOf("active");
     const index = Math.max(0, attention >= 0 ? attention : active);
@@ -2292,7 +2294,7 @@
     compactStatus.disabled = busy;
     compactStatus.title = descriptions.join("\n");
     compactStatus.setAttribute("aria-label", `${t("功能状态")} · ${descriptions.join(" · ")}`);
-    compactStatus.onclick = () => openStatusSettings(sidebarStatuses[index]);
+    compactStatus.onclick = () => openStatusSettings(visible[index]);
     const badge = buildBadge(state.about?.buildInfo);
     versionButton.textContent = state.remapping.version
       ? [t("版本 {0}", state.remapping.version), badge].filter(Boolean).join(" · ") : "";
@@ -2317,13 +2319,14 @@
     return saveSharing({ hotkeys: { ...hotkeys, switch: bindings } });
   }
 
-  const recorder = sharing.createRecorder({ t, current: () => appState.kvm, request, save: saveBinding, feedback: showFeedback });
-  $("#record-emergency").onclick = (event) => recorder.start(event.currentTarget, "return");
+  let recorder;
+  $("#record-emergency").onclick = (event) => recorder?.start(event.currentTarget, "return");
   $("#sharing-page").addEventListener("input", ({ target }) => {
     if (target.matches("input:not([type]), input[type=number]")) target.dataset.dirty = "true";
   });
 
   async function runKVM(action, fields = {}) {
+    if (!pagesFor(appState).includes("sharing")) return;
     try {
       window.showAppState(await request({ action, ...fields }));
     } catch (error) {
@@ -2485,8 +2488,7 @@
       screen.physicalWidth, screen.physicalHeight, screen.displayCount);
   }
 
-  const screenLayout = window.keyArcLayout.create($("#kvm-layout"), t, (fields) => request(fields),
-    (state) => window.showAppState(state));
+  let screenLayout;
   let receiveDisplayKey = "";
   function drawReceivePicker(kvm, cfg) {
     const picker = $("#kvm-preferred-display");
@@ -2670,6 +2672,8 @@
   }
 
   function renderKVM(kvm, refresh) {
+    recorder ??= sharing.createRecorder({ t, current: () => appState.kvm, request, save: saveBinding, feedback: showFeedback });
+    screenLayout ??= window.keyArcLayout.create($("#kvm-layout"), t, request, state => window.showAppState(state));
     kvm ??= {};
     const cfg = kvm.config ?? {};
     drawKVMGuide(kvm, cfg);
@@ -2823,13 +2827,15 @@
     if (!window.keyArcNative.acceptsState(state, appState)) return;
     const previous = model;
     const previousGestures = gestureModel;
+    const pages = pagesFor(state);
+    if (!pages.includes(state.page)) state = { ...state, page: "settings" };
     const pageChanged = state.page !== appState?.page;
     const languageChanged = setEditorLanguage(state.language ?? "zh-Hans");
     appState = state;
-    const pages = state.capabilities?.pages ?? ["rules", "mouse", "settings", "about", "sharing"];
+    $("#sharing-status").hidden = !pages.includes("sharing");
     for (const button of document.querySelectorAll(".nav-button")) button.hidden = !pages.includes(button.dataset.page);
     if (pageChanged) {
-      recorder.end();
+      recorder?.end();
       for (const page of ["rules", "settings", "mouse", "about", "sharing"]) $(`#${page}-page`).hidden = state.page !== page;
       for (const button of document.querySelectorAll(".nav-button")) {
         if (button.dataset.page === state.page) button.setAttribute("aria-current", "page");
@@ -2837,7 +2843,7 @@
       }
       $("main").scrollTop = 0;
     }
-    renderKVM(state.kvm, pageChanged || languageChanged);
+    if (pages.includes("sharing")) renderKVM(state.kvm, pageChanged || languageChanged);
     if (!pages.includes("rules")) {
       renderReceiverSettings(state);
       return;
@@ -2968,6 +2974,7 @@
 
   async function runAction(action, fields = {}, successMessage = "") {
     if (!action || runningAction) return;
+    if (action === "navigate" && !pagesFor(appState).includes(fields.page)) return;
     runningAction = true;
     window.showAppState(appState);
     try {
@@ -3021,7 +3028,7 @@
     "settings-choose-folder": "chooseFolder", "open-login-settings": "openLoginSettings",
     "open-keyboard-settings": "openKeyboardSettings",
     "open-update-package": "openUpdatePackage",
-    "open-latest-release": "openLatestRelease", "open-repository": "openRepository",
+    "open-releases": "openReleases", "open-repository": "openRepository",
   };
   for (const [id, action] of Object.entries(actions)) $(`#${id}`).onclick = () => runAction(action);
   for (const button of document.querySelectorAll(".nav-button")) {

@@ -559,6 +559,15 @@ enum KVMTests {
     }
 
     static func ipcStartup(_ scratch: URL) throws {
+        let local = scratch.appendingPathComponent("local-only")
+        let lock = try KVMIPC.InstanceLock(directory: local)
+        try withExtendedLifetime(lock) {
+            let other = KVMController(router: InputRouter(testing: true)) { _ in }
+            try check(other.claimInstance(directory: local) == .duplicate,
+                      "A local-only instance also excludes a sharing build")
+            try check(KVMIPC.metadata(local.appendingPathComponent("control.sock").path) == nil,
+                      "Claiming the local instance must not create a control endpoint")
+        }
         let stale = scratch.appendingPathComponent("stale")
         try check(mkdir(stale.path, 0o700) == 0, "Create a private test directory")
         let endpoint = stale.appendingPathComponent("control.sock").path

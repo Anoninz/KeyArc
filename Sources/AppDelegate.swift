@@ -6,7 +6,6 @@ import ServiceManagement
 import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private enum EditorPage: String { case rules, mouse, settings, about, sharing }
     private enum ConfigurationKind: String { case rules, gestures }
 
     private enum RemappingState: String {
@@ -25,17 +24,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let preferences = UserDefaults.standard
     private let inputRouter = InputRouter()
-    private lazy var kvm = KVMController(router: inputRouter) { [weak self] enabled in
+    private let build = AppBuild.current
+    private var localInstanceLock: KVMIPC.InstanceLock?
+    private lazy var kvm: KVMController? = build.deviceSharing ? KVMController(router: inputRouter) { [weak self] enabled in
         guard let self else { return }
         self.sharingEnabled = enabled
         self.updateSharingMenu()
         self.refreshListeners(retry: true)
-    }
+    } : nil
     private var sharingEnabled = false
     private var sharingState: [String: Any] = [:]
     private lazy var sharingMenuItem = item("", action: #selector(runSharingMenuAction(_:)))
     private var sharingActions: [NSMenuItem] = []
-    private var toggleItems: [NSMenuItem] { [reverseScrollItem, mouseGesturesItem, keyboardItem, sharingMenuItem, loginItem] }
+    private var toggleItems: [NSMenuItem] {
+        [reverseScrollItem, mouseGesturesItem, keyboardItem] + (build.deviceSharing ? [sharingMenuItem] : []) + [loginItem]
+    }
     private var inputObservers: [(NotificationCenter, NSObjectProtocol)] = []
     private enum MouseFeature: String {
         case scroll = "reverseMouseScroll"
@@ -82,9 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var stateSerial = 0
     private static let updateInterval: TimeInterval = 24 * 60 * 60
     private var updateTimer: Timer?
-    private let buildInfo = Bundle.main.object(forInfoDictionaryKey: "KeyArcBuild") as? [String: Any] ?? [:]
     private var isDevelopmentBuild: Bool {
-        let channel = buildInfo["channel"] as? String
+        let channel = build.info["channel"] as? String
         return channel == "dev" || channel == "ci"
     }
     private lazy var updateStatus = isDevelopmentBuild ? "已关闭自动更新，仅手动检查正式版。" : "每天自动检查新版。"
@@ -102,7 +104,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hasRequestedListener: Bool { (rules.hasRules && wantsRemapping) || wantsMouseScrollReversal || wantsMouseGestures }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if kvm.claimInstance() == .duplicate { NSApp.terminate(nil); return }
+        if let kvm {
+            if kvm.claimInstance() == .duplicate { NSApp.terminate(nil); return }
+        } else {
+            do {
+                localInstanceLock = try KVMIPC.InstanceLock()
+            } catch KVMIPC.Failure.duplicate {
+                NSApp.terminate(nil)
+                return
+            } catch {
+                NSLog("KeyArc: could not acquire instance lock (%@).", String(describing: error))
+            }
+        }
         AppPreferences.migrateLegacyDefaults(into: preferences)
         let launchEvent = NSAppleEventManager.shared().currentAppleEvent
         let launchedAtLogin = launchEvent?.eventID == kAEOpenApplication
@@ -154,7 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let center = workspace.notificationCenter
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 guard let self else { return }
-                self.kvm.setSessionActive(active, source: source)
+                self.kvm?.setSessionActive(active, source: source)
                 if active { self.refreshListeners(retry: true) }
             }
             inputObservers.append((center, token))
@@ -167,7 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             inputObservers.append((center, token))
         }
-        kvm.onViewState = { [weak self] state in
+        kvm?.onViewState = { [weak self] state in
             guard let self else { return }
             let previousPair = (self.sharingState["pendingPair"] as? [String: Any])?["id"] as? String
             self.sharingState = state
@@ -179,8 +192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.updateSharingMenu()
             if self.editor?.window?.isVisible == true { self.editor?.updateState(self.editorState()) }
         }
-        kvm.showPairInEditor = { [weak self] in self?.editor?.window?.isVisible == true }
-        kvm.start()
+        kvm?.showPairInEditor = { [weak self] in self?.editor?.window?.isVisible == true }
+        kvm?.start()
         for toggle in toggleItems { toggle.view = MenuToggleRow(toggle) }
 
         let menu = NSMenu()
@@ -188,10 +201,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         reverseScrollItem.representedObject = MouseFeature.scroll.rawValue
         mouseGesturesItem.representedObject = MouseFeature.gestures.rawValue
-        for item in [reverseScrollItem, mouseGesturesItem, .separator(),
-                     keyboardItem, .separator(), sharingMenuItem, .separator(), loginItem, settingsItem, updateItem, quitItem] {
-            menu.addItem(item)
-        }
+        var items = [reverseScrollItem, mouseGesturesItem, .separator(), keyboardItem, .separator()]
+        if build.deviceSharing { items += [sharingMenuItem, .separator()] }
+        items += [loginItem, settingsItem, updateItem, quitItem]
+        items.forEach(menu.addItem)
 
         // The app menu supplies the same shortcuts while the settings window has focus.
         let mainMenu = NSMenu()
@@ -289,7 +302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard !kvm.capturePanelOpen else { return false }
+        guard kvm?.capturePanelOpen != true else { return false }
         showDefaultEditor()
         return false
     }
@@ -297,7 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // The router schedules media releases on the main queue. Let those
         // releases finish before AppKit terminates the event loop.
-        kvm.emergencyReturn()
+        kvm?.emergencyReturn()
         inputRouter.stop(canPost: permissionGranted)
         DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
@@ -306,7 +319,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         statusTimer?.invalidate()
         updateTimer?.invalidate()
-        kvm.stop()
+        kvm?.stop()
         inputRouter.stop(canPost: permissionGranted)
         for (center, observer) in inputObservers { center.removeObserver(observer) }
         inputObservers.removeAll()
@@ -327,7 +340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
-        kvm.screenParametersChanged()
+        kvm?.screenParametersChanged()
     }
 
     @objc private func layoutChanged(_ notification: Notification) {
@@ -352,8 +365,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func setEditorPage(_ page: EditorPage) {
-        editorPage = page
-        preferences.set(page.rawValue, forKey: "editorPage")
+        editorPage = build.resolve(page)
+        preferences.set(editorPage.rawValue, forKey: "editorPage")
     }
 
     private func showEditor(on page: EditorPage) {
@@ -431,6 +444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateSharingMenu() {
+        guard build.deviceSharing else { return }
         sharingMenuItem.title = L("启用设备共享")
         sharingMenuItem.state = sharingEnabled ? .on : .off
         sharingMenuItem.representedObject = ["action": sharingEnabled ? "kvm.disable" : "kvm.enable"]
@@ -461,7 +475,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func runSharingMenuAction(_ sender: NSMenuItem) {
-        guard let request = sender.representedObject as? [String: Any] else { return }
+        guard let kvm, let request = sender.representedObject as? [String: Any] else { return }
         kvm.editorRequest(request) { [weak self] error in
             if let error { self?.showAlert(error) }
         }
@@ -469,6 +483,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleEditorRequest(_ body: [String: Any], reply: @escaping EditorWindow.Reply) {
         let action = body["action"] as? String ?? ""
+        if action.hasPrefix("kvm."), kvm == nil {
+            reply(nil, L("无法识别此操作。"))
+            return
+        }
         if action == "kvm.openDisplays" {
             if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension"), NSWorkspace.shared.open(url) {
                 reply(editorState(), nil)
@@ -482,6 +500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 refreshListeners(retry: true)
                 publishState()
             }
+            guard let kvm else { reply(editorState(), nil); return }
             kvm.editorRequest(recheck ? ["action": "kvm.recheck"] : body) { [weak self] error in
                 if let error { reply(nil, L(error)) }
                 else { reply(self?.editorState(), nil) }
@@ -659,7 +678,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 reply(nil, L("无法打开 GitHub 项目。"))
                 return
             }
-        case "openLatestRelease":
+        case "openReleases":
             guard NSWorkspace.shared.open(UpdatePackage.releases) else {
                 reply(nil, L("无法打开 GitHub 发布页。"))
                 return
@@ -888,7 +907,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         refreshListeners(retry: true)
         publishState()
-        if action == "check" { kvm.editorRequest(["action": "kvm.recheck"]) { _ in } }
+        if action == "check" { kvm?.editorRequest(["action": "kvm.recheck"]) { _ in } }
     }
 
     private func requestInputPermission() {
@@ -932,9 +951,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.showOverlay = showsGestureOverlay
         settings.excludedFrontmostApp = excluded
         settings.recordingShortcut = recordingShortcut && NSApp.isActive && editor?.window?.isKeyWindow == true
-        kvm.setShortcutRecording(settings.recordingShortcut)
+        kvm?.setShortcutRecording(settings.recordingShortcut)
         settings.naturalScroll = systemNaturalScroll
-        kvm.updateScrollSettings(natural: systemNaturalScroll == true, reverse: wantsMouseScrollReversal)
+        kvm?.updateScrollSettings(natural: systemNaturalScroll == true, reverse: wantsMouseScrollReversal)
         let running = inputRouter.configure(settings, listen: wantsTap,
                                             canPost: permissionGranted || oldPermission,
                                             retry: retry || !listenerFailed || wasSharing)
@@ -1063,10 +1082,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         gestureData["excludedAppItems"] = excluded.map(excludedApp)
         let language = AppText.selection
         return ["serial": stateSerial, "page": editorPage.rawValue, "language": language.resolved().rawValue,
-                "capabilities": ["pages": ["rules", "mouse", "sharing", "settings", "about"]], "kvm": sharingState,
+                "capabilities": ["pages": build.editorPages.map(\.rawValue)], "kvm": sharingState,
                 "languageSelection": language.rawValue,
                 "about": ["icon": appIcon, "version": appVersion, "notices": notices,
-                          "buildInfo": buildInfo,
+                          "buildInfo": build.info,
                           "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""],
                 "settings": ["showInMenuBar": statusItem.isVisible,
                              "launchAtLogin": loginStatus == .enabled || loginStatus == .requiresApproval,

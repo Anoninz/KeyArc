@@ -155,6 +155,9 @@ fn menu(window: HWND, enabled: bool, receiving: bool) -> u32 {
             (COPY, "Copy diagnostics", true),
             (EXIT, "Quit", true),
         ] {
+            if matches!(id, TOGGLE | RETURN | COPY) && !crate::platform::device_sharing() {
+                continue;
+            }
             AppendMenuW(
                 menu,
                 MF_STRING | if available { MF_ENABLED } else { MF_GRAYED },

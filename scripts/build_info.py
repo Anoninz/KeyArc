@@ -33,6 +33,7 @@ def build_info():
         # A PR checkout can be a synthetic merge. Keep the actual checkout SHA.
         branch = os.getenv("GITHUB_HEAD_REF") or os.getenv("GITHUB_REF_NAME") or branch
     return dict(channel=channel, branch=branch, commit=commit, dirty=dirty,
+                deviceSharing=os.getenv("KEYARC_DEVICE_SHARING") == "1",
                 builtAt=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 runID=os.getenv("GITHUB_RUN_ID", "") if actions else "")
 
