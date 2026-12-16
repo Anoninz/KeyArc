@@ -237,7 +237,7 @@ private struct KeyArcTests {
         let restored = try disabled.applying(.setEnabled(index: 0, true), keyMap: map)
         let unexcluded = try restored.removingExcludedApp("COM.EXAMPLE.GAME", keyMap: map)
         try expect(unexcluded.compiled["L"] != nil && unexcluded.entries[0].enabled == nil
-                   && unexcluded.excludedApps.isEmpty, "Gesture and bundled-app exclusions toggle independently")
+                   && unexcluded.excludedApps == ["com.apple.ScreenSharing"], "Gesture and bundled-app exclusions toggle independently")
     }
 
     private static func testNaturalScroll() throws {
@@ -757,22 +757,37 @@ private struct KeyArcTests {
         let examples = try GestureDocument(text: gestureText, keyMap: keyMap)
         try expect(examples.entries.map(\.gesture) == ["L", "R", "LR", "RL", "DU", "UD", "UL", "UR"], "The example contains eight gestures")
         try expect(examples.compiled.count == 8, "All examples compile")
+        let screenSharing = "com.apple.ScreenSharing"
         let missing = try GestureDocument(text: nil, keyMap: keyMap)
-        try expect(missing.text == nil && missing.entries.isEmpty && missing.excludedApps.isEmpty && missing.compiled.isEmpty, "Missing gestures document is empty")
+        try expect(missing.text == nil && missing.entries.isEmpty && missing.compiled.isEmpty,
+                   "Missing gestures document has no saved text or gesture rules")
         let muted = try GestureDocument(text: #"[{"gesture":"R","media":"MUTE","enabled":false}]"#, keyMap: keyMap)
         try expect(muted.entries.count == 1 && muted.compiled.isEmpty, "A disabled gesture is editable and never dispatched")
+        for text in [nil, muted.text, #"{"gestures":[]}"#, GestureDocument.emptyText] {
+            let document = try GestureDocument(text: text, keyMap: keyMap)
+            try expect(document.text == text && document.excludedApps == [screenSharing]
+                       && document.excludedBundleIDs == [screenSharing.lowercased()],
+                       "Missing, legacy and empty gesture documents expose the same default to the editor and recognizer")
+        }
         let imported = try muted.importing(examples, keyMap: keyMap)
         try expect(imported.entries.count == 8 && imported.compiled.count == 7 && imported.entries.first?.media == "MUTE",
                    "Import fills missing directions and preserves custom actions and disabled rules")
         let payload = try JSONSerialization.jsonObject(with: Data(imported.text!.utf8)) as? [String: Any]
-        try expect(payload?["excludedApps"] as? [String] == [] && (payload?["gestures"] as? [Any])?.count == 8,
-                   "An ordinary gesture write uses the object format even with no exclusions")
+        try expect(payload?["excludedApps"] as? [String] == [] && payload?["allowScreenSharingGestures"] == nil
+                   && (payload?["gestures"] as? [Any])?.count == 8,
+                   "Import keeps the implicit default out of the saved exclusion list")
         let savedLegacy = try muted.applying(.save(index: 0, muted.entries[0]), keyMap: keyMap)
-        try expect(savedLegacy.text?.hasPrefix("{") == true,
-                   "Saving an unchanged legacy entry migrates its document to the object format")
+        let savedLegacyPayload = try JSONSerialization.jsonObject(with: Data(savedLegacy.text!.utf8)) as? [String: Any]
+        try expect(savedLegacyPayload?["excludedApps"] as? [String] == [] && savedLegacy.excludedApps == [screenSharing],
+                   "Saving a legacy gesture migrates the format and keeps the default implicit")
+        let oldCustomExclusions = try GestureDocument(
+            text: #"{"gestures":[],"excludedApps":["com.example.game"]}"#, keyMap: keyMap)
+        try expect(oldCustomExclusions.excludedApps == ["com.example.game", screenSharing],
+                   "An older object keeps its saved exclusions alongside the default")
         let withExcluded = try imported.addingExcludedApp(" com.valvesoftware.steam ", keyMap: keyMap)
-        try expect(withExcluded.excludedApps == ["com.valvesoftware.steam"] && withExcluded.excludedBundleIDs == ["com.valvesoftware.steam"],
-                   "Adding an excluded app persists trimmed bundle IDs in object payload")
+        try expect(withExcluded.excludedApps == ["com.valvesoftware.steam", screenSharing]
+                   && withExcluded.excludedBundleIDs == ["com.valvesoftware.steam", screenSharing.lowercased()],
+                   "Adding an excluded app keeps the default alongside the trimmed bundle ID")
         try expectError("Duplicate excluded app must fail case-insensitively") {
             _ = try withExcluded.addingExcludedApp("COM.VALVESOFTWARE.STEAM", keyMap: keyMap)
         }
@@ -782,7 +797,38 @@ private struct KeyArcTests {
         let withoutExcluded = try withExcluded.removingExcludedApp("COM.VALVESOFTWARE.STEAM", keyMap: keyMap)
         let withoutExcludedPayload = try JSONSerialization.jsonObject(with: Data(withoutExcluded.text!.utf8)) as? [String: Any]
         try expect(withoutExcludedPayload?["excludedApps"] as? [String] == [],
-                   "Removing the last excluded app keeps the object format and writes an empty exclusion array")
+                   "Removing the last saved exclusion writes an empty exclusion array")
+        let oldObject = try GestureDocument(
+            text: #"{"gestures":[],"excludedApps":["com.example.game","COM.APPLE.SCREENSHARING","com.apple.ScreenSharing","COM.EXAMPLE.GAME"]}"#,
+            keyMap: keyMap)
+        let savedApps = ["com.example.game", "COM.APPLE.SCREENSHARING"]
+        try expect(oldObject.excludedApps == savedApps && oldObject.excludedBundleIDs == ["com.example.game", screenSharing.lowercased()],
+                   "Existing exclusions keep their first spelling and order when deduplicated case-insensitively")
+        let editedOldObject = try oldObject.importing(examples, keyMap: keyMap)
+        let editedOldPayload = try JSONSerialization.jsonObject(with: Data(editedOldObject.text!.utf8)) as? [String: Any]
+        try expect(editedOldPayload?["excludedApps"] as? [String] == savedApps,
+                   "Editing gestures preserves an explicit Screen Sharing entry")
+        for document in [withExcluded, editedOldObject] {
+            try expectError("Screen Sharing is already excluded case-insensitively") {
+                _ = try document.addingExcludedApp("COM.APPLE.SCREENSHARING", keyMap: keyMap)
+            }
+            let otherApps = document.excludedApps.filter { $0.lowercased() != screenSharing.lowercased() }
+            let removed = try document.removingExcludedApp(" COM.APPLE.SCREENSHARING ", keyMap: keyMap)
+            let reloaded = try GestureDocument(text: removed.text, keyMap: keyMap)
+            try expect(reloaded.excludedApps == otherApps && !reloaded.excludedBundleIDs.contains(screenSharing.lowercased()),
+                       "Removing either form of the Screen Sharing exclusion survives reload")
+            let enableFirstGesture = reloaded.entries[0].enabled == false
+            let edited = try reloaded.applying(.setEnabled(index: 0, enableFirstGesture), keyMap: keyMap)
+            let editedPayload = try JSONSerialization.jsonObject(with: Data(edited.text!.utf8)) as? [String: Any]
+            try expect(edited.text != reloaded.text && editedPayload?["allowScreenSharingGestures"] as? Bool == true
+                       && edited.excludedApps == otherApps,
+                       "A later gesture edit preserves the Screen Sharing opt-out")
+            let addedBack = try edited.addingExcludedApp(screenSharing, keyMap: keyMap)
+            let restored = try GestureDocument(text: addedBack.text, keyMap: keyMap)
+            let restoredPayload = try JSONSerialization.jsonObject(with: Data(addedBack.text!.utf8)) as? [String: Any]
+            try expect(restored.excludedApps == otherApps + [screenSharing] && restoredPayload?["allowScreenSharingGestures"] == nil,
+                       "Adding Screen Sharing back clears the opt-out and restores the exclusion on reload")
+        }
         for invalid in ["{", "{}", #"[{"gesture":"UU","to":"cmd+a"}]"#,
                         #"[{"gesture":"UDLRL","to":"cmd+a"}]"#, #"[{"gesture":"X","to":"cmd+a"}]"#,
                         #"[{"gesture":"l","to":"cmd+a"}]"#, #"[{"gesture":"","to":"cmd+a"}]"#,
@@ -814,7 +860,8 @@ private struct KeyArcTests {
         try waitFor("The shared folder must load empty keyboard and gesture documents") {
             rules?.document?.entries.isEmpty == true && gestures?.document?.entries.isEmpty == true
         }
-        try expect(gestures?.problem == nil && !FileManager.default.fileExists(atPath: gesturesURL.path), "Loading must not write gestures.json")
+        try expect(gestures?.problem == nil && gestures?.document?.excludedApps == ["com.apple.ScreenSharing"]
+                   && !FileManager.default.fileExists(atPath: gesturesURL.path), "First load applies the default without creating gestures.json")
         let missing = DocumentRevision(path: gesturesURL.path, text: "")
         let examples = resources.appendingPathComponent("example-gestures.json")
         try runStoreOperation { store.gestures.importExamples(from: examples, at: missing, completion: $0) }
@@ -822,11 +869,12 @@ private struct KeyArcTests {
         try expect(gestures?.document?.entries.count == 8, "First import atomically creates the file")
         let afterImport = DocumentRevision(path: gesturesURL.path, text: firstGestureText)
         try runStoreOperation { store.gestures.addExcludedApp("com.valvesoftware.steam", at: afterImport, completion: $0) }
-        try expect(gestures?.document?.excludedApps == ["com.valvesoftware.steam"] && gestures?.document?.entries.count == 8,
+        try expect(gestures?.document?.excludedApps == ["com.valvesoftware.steam", "com.apple.ScreenSharing"]
+                   && gestures?.document?.entries.count == 8,
                    "Adding an excluded app keeps existing gesture entries intact")
         let afterExcluded = DocumentRevision(path: gesturesURL.path, text: gestures?.document?.text ?? "")
         try runStoreOperation { store.gestures.removeExcludedApp("com.valvesoftware.steam", at: afterExcluded, completion: $0) }
-        try expect(gestures?.document?.excludedApps.isEmpty == true, "Removing an excluded app updates the store")
+        try expect(gestures?.document?.excludedApps == ["com.apple.ScreenSharing"], "Removing an excluded app leaves the default in the store")
         try expect(try String(contentsOf: rulesURL, encoding: .utf8) == keyboardText, "Gesture import cannot change the keyboard document")
         try expectConflict("A draft from before first creation must be rejected") {
             try runStoreOperation { store.gestures.update(.delete(index: 0), at: missing, completion: $0) }
@@ -856,6 +904,9 @@ private struct KeyArcTests {
         let replacement = #"[{"gesture":"D","media":"MUTE","name":"Mute"}]"# + "\n"
         try Data(replacement.utf8).write(to: gesturesURL, options: .atomic)
         try waitFor("Shared folder watcher must reload an external gesture edit") { gestures?.document?.text == replacement }
+        try expect(gestures?.document?.excludedApps == ["com.apple.ScreenSharing"]
+                   && (try String(contentsOf: gesturesURL, encoding: .utf8)) == replacement,
+                   "Loading a legacy array applies the default without rewriting the file")
         let stale = DocumentRevision(path: gesturesURL.path, text: firstGestureText)
         try expectConflict("A stale gesture revision must be rejected") {
             try runStoreOperation { store.gestures.update(.delete(index: 0), at: stale, completion: $0) }
@@ -875,8 +926,8 @@ private struct KeyArcTests {
         try runStoreOperation { store.gestures.reset(path: gesturesURL.path, completion: $0) }
         try expect(try String(contentsOf: gesturesURL, encoding: .utf8) == GestureDocument.emptyText,
                    "Gesture reset writes the canonical empty object")
-        try expect(gestures?.document?.compiled.isEmpty == true && gestures?.document?.excludedApps.isEmpty == true
-                   && gestures?.problem == nil, "Reset publishes editable empty gestures and exclusions")
+        try expect(gestures?.document?.compiled.isEmpty == true && gestures?.document?.excludedApps == ["com.apple.ScreenSharing"]
+                   && gestures?.problem == nil, "Reset publishes editable empty gestures with the default exclusion")
 
         let placeholder = folder.appendingPathComponent(".gestures.json.icloud")
         try Data().write(to: placeholder)

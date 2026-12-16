@@ -128,6 +128,7 @@
   "在「{0}」允许「键芒」处理键盘和鼠标输入。": "Allow KeyArc to process keyboard and mouse input in {0}.",
   "在「系统设置 → 隐私与安全性 → {0}」选中旧版 App，点 − 移除。": "In System Settings → Privacy & Security → {0}, select the previous app entry and click −.",
   "在以下应用处于前台时自动跳过右键手势，适合游戏、3D 软件或远程桌面。": "Skip right-button gestures while these apps are in front, such as games, 3D tools, and remote desktops.",
+  "默认排除「屏幕共享」，让右键操作传到远端 Mac。若要在远端使用手势，请在那台 Mac 上启用 KeyArc 的鼠标手势。": "Screen Sharing is excluded by default so right-clicks reach the remote Mac. To use gestures there, enable KeyArc mouse gestures on that Mac.",
   "在这个文件夹创建规则": "Create Rules in This Folder",
   "在通用设置里选好规则文件夹，即可添加和同步手势。": "Choose a rules folder in General to add and sync mouse gestures.",
   "好": "OK",

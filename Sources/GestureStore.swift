@@ -37,10 +37,12 @@ struct GestureAction {
 
 struct GestureDocument {
     static let emptyText = "{\n  \"excludedApps\" : [],\n  \"gestures\" : []\n}\n"
+    private static let screenSharingBundleID = "com.apple.ScreenSharing"
 
     private struct FilePayload: Codable {
         let gestures: [GestureDraft]
         let excludedApps: [String]?
+        let allowScreenSharingGestures: Bool?
     }
 
     let text: String?
@@ -48,6 +50,8 @@ struct GestureDocument {
     let excludedApps: [String]
     let excludedBundleIDs: Set<String>
     let compiled: [String: GestureAction]
+    private let savedExcludedApps: [String]
+    private let allowScreenSharingGestures: Bool
     private let hasCanonicalFormat: Bool
 
     init(text: String?, keyMap: KeyMap) throws {
@@ -58,10 +62,12 @@ struct GestureDocument {
             if let list = try? JSONDecoder().decode([GestureDraft].self, from: data) {
                 entries = list
                 rawExcluded = []
+                allowScreenSharingGestures = false
                 hasCanonicalFormat = false
             } else if let payload = try? JSONDecoder().decode(FilePayload.self, from: data) {
                 entries = payload.gestures
                 rawExcluded = payload.excludedApps ?? []
+                allowScreenSharingGestures = payload.allowScreenSharingGestures == true
                 hasCanonicalFormat = payload.excludedApps != nil
             } else {
                 throw RuleError("gestures.json 必须是 JSON 列表或包含 gestures 的配置对象，字段类型须正确。")
@@ -69,6 +75,7 @@ struct GestureDocument {
         } else {
             entries = []
             rawExcluded = []
+            allowScreenSharingGestures = false
             hasCanonicalFormat = false
         }
         var normalizedExcluded: [String] = []
@@ -78,6 +85,11 @@ struct GestureDocument {
             if excludedSet.insert(bundleID.lowercased()).inserted {
                 normalizedExcluded.append(bundleID)
             }
+        }
+        // Only explicit exclusions belong in the shared configuration file.
+        savedExcludedApps = normalizedExcluded
+        if !allowScreenSharingGestures, excludedSet.insert(Self.screenSharingBundleID.lowercased()).inserted {
+            normalizedExcluded.append(Self.screenSharingBundleID)
         }
         excludedApps = normalizedExcluded
         excludedBundleIDs = excludedSet
@@ -121,13 +133,15 @@ struct GestureDocument {
             guard entries.indices.contains(index) else { throw ConfigurationFileIssue.changed }
             updated[index].enabled = enabled ? nil : false
         }
-        return try replacing(entries: updated, excludedApps: excludedApps, keyMap: keyMap)
+        return try replacing(entries: updated, excludedApps: savedExcludedApps,
+                             allowScreenSharingGestures: allowScreenSharingGestures, keyMap: keyMap)
     }
 
     func importing(_ examples: GestureDocument, keyMap: KeyMap) throws -> GestureDocument {
         let existing = Set(entries.map(\.gesture))
         return try replacing(entries: entries + examples.entries.filter { !existing.contains($0.gesture) },
-                             excludedApps: excludedApps, keyMap: keyMap)
+                             excludedApps: savedExcludedApps,
+                             allowScreenSharingGestures: allowScreenSharingGestures, keyMap: keyMap)
     }
 
     func addingExcludedApp(_ rawBundleID: String, keyMap: KeyMap) throws -> GestureDocument {
@@ -135,22 +149,29 @@ struct GestureDocument {
         if excludedBundleIDs.contains(bundleID.lowercased()) {
             throw RuleError("这个应用已在排除列表中。")
         }
-        return try replacing(entries: entries, excludedApps: excludedApps + [bundleID], keyMap: keyMap)
+        let allowsScreenSharing = allowScreenSharingGestures && bundleID.lowercased() != Self.screenSharingBundleID.lowercased()
+        return try replacing(entries: entries, excludedApps: savedExcludedApps + [bundleID],
+                             allowScreenSharingGestures: allowsScreenSharing, keyMap: keyMap)
     }
 
     func removingExcludedApp(_ rawBundleID: String, keyMap: KeyMap) throws -> GestureDocument {
         let target = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let updated = excludedApps.filter { $0.lowercased() != target }
-        guard updated.count != excludedApps.count else { throw ConfigurationFileIssue.changed }
-        return try replacing(entries: entries, excludedApps: updated, keyMap: keyMap)
+        guard excludedBundleIDs.contains(target) else { throw ConfigurationFileIssue.changed }
+        let updated = savedExcludedApps.filter { $0.lowercased() != target }
+        let allowsScreenSharing = allowScreenSharingGestures || target == Self.screenSharingBundleID.lowercased()
+        return try replacing(entries: entries, excludedApps: updated,
+                             allowScreenSharingGestures: allowsScreenSharing, keyMap: keyMap)
     }
 
     private func replacing(entries updatedEntries: [GestureDraft], excludedApps updatedExcluded: [String],
+                           allowScreenSharingGestures allowsScreenSharing: Bool,
                            keyMap: KeyMap) throws -> GestureDocument {
-        guard !hasCanonicalFormat || updatedEntries != entries || updatedExcluded != excludedApps else { return self }
+        guard !hasCanonicalFormat || updatedEntries != entries || updatedExcluded != savedExcludedApps
+                || allowsScreenSharing != allowScreenSharingGestures else { return self }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let data = try encoder.encode(FilePayload(gestures: updatedEntries, excludedApps: updatedExcluded))
+        let data = try encoder.encode(FilePayload(gestures: updatedEntries, excludedApps: updatedExcluded,
+                                                  allowScreenSharingGestures: allowsScreenSharing ? true : nil))
         let text = String(decoding: data, as: UTF8.self) + "\n"
         return try GestureDocument(text: text, keyMap: keyMap)
     }

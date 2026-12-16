@@ -731,6 +731,7 @@
         </form>
         <div id="excluded-app-list"></div>
       </div>
+      <p id="screen-sharing-exclusion-hint" class="hint excluded-hint" hidden>默认排除「屏幕共享」，让右键操作传到远端 Mac。若要在远端使用手势，请在那台 Mac 上启用 KeyArc 的鼠标手势。</p>
     </section>
   </section>
 
@@ -1837,6 +1838,7 @@
     $("#gesture-list-header").hidden = !gestures.ready;
     $("#gesture-table").hidden = !gestures.ready;
     $("#gesture-exclusions").hidden = !gestures.ready;
+    $("#screen-sharing-exclusion-hint").hidden = onWindows();
     const canEdit = canEditGestureSettings(busy);
     $("#add-gesture").disabled = !canEdit;
     $("#import-gestures").disabled = !canEdit;
