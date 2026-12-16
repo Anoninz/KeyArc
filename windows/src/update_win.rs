@@ -38,7 +38,8 @@ const UPDATER: &str = "KeyArc-updater.exe";
 
 #[derive(Default)]
 pub struct Updates {
-    fetching: Option<Receiver<io::Result<Option<Downloaded>>>>,
+    fetching: Option<Receiver<io::Result<CheckResult>>>,
+    available: Option<String>,
     package: Option<Downloaded>,
     message: &'static str,
 }
@@ -48,26 +49,38 @@ struct Downloaded {
     manifest: Manifest,
 }
 
+enum CheckResult {
+    Current,
+    Available(String),
+    Downloaded(Downloaded),
+}
+
 impl Updates {
-    pub fn check(&mut self, base: &Path) {
+    pub fn check(&mut self, base: &Path, preview: bool) {
         if self.fetching.is_some() {
             return;
         }
-        let Some(key) = update::release_key(RELEASE_KEY) else {
+        let key = update::release_key(RELEASE_KEY);
+        if !preview && key.is_none() {
             self.message = "此版本未配置更新公钥";
             return;
-        };
+        }
+        self.available = None;
         self.package = None;
         let (sender, receiver) = mpsc::sync_channel(1);
         let base = base.to_owned();
         match thread::Builder::new()
             .name("KeyArc update check".into())
             .spawn(move || {
-                let _ = sender.send(download(&base, &key));
+                let _ = sender.send(check_release(&base, if preview { None } else { key }));
             }) {
             Ok(_) => {
                 self.fetching = Some(receiver);
-                self.message = "正在检查和下载更新…";
+                self.message = if preview {
+                    "正在检查正式版…"
+                } else {
+                    "正在检查和下载更新…"
+                };
             }
             Err(_) => self.message = "暂时无法完成更新检查。请稍后再试。",
         }
@@ -80,12 +93,17 @@ impl Updates {
         match receiver.try_recv() {
             Ok(Ok(result)) => {
                 self.fetching = None;
-                self.message = if result.is_some() {
-                    "已下载并验证更新"
-                } else {
-                    "当前已是最新版本。"
+                self.message = match result {
+                    CheckResult::Current => "当前已是最新版本。",
+                    CheckResult::Available(version) => {
+                        self.available = Some(version);
+                        "有新正式版 {0}，可前往发布页下载。"
+                    }
+                    CheckResult::Downloaded(package) => {
+                        self.package = Some(package);
+                        "已下载并验证更新"
+                    }
                 };
-                self.package = result;
             }
             Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
                 self.fetching = None;
@@ -97,7 +115,8 @@ impl Updates {
 
     pub fn status(&self) -> Value {
         json!({"status": self.message, "ready": self.package.is_some(), "checking": self.fetching.is_some(),
-            "version": self.package.as_ref().map(|package| &package.manifest.version)})
+            "version": self.package.as_ref().map(|package| &package.manifest.version),
+            "available": self.available})
     }
 
     pub fn install(&mut self, window: HWND) -> io::Result<()> {
@@ -149,7 +168,7 @@ struct GitHubAsset {
     name: String,
 }
 
-fn download(base: &Path, key: &[u8]) -> io::Result<Option<Downloaded>> {
+fn check_release(base: &Path, key: Option<[u8; 32]>) -> io::Result<CheckResult> {
     let latest = read_https(RELEASES, 256 * 1024)?;
     let latest: GitHubRelease = serde_json::from_slice(&latest)?;
     let version = latest
@@ -160,8 +179,11 @@ fn download(base: &Path, key: &[u8]) -> io::Result<Option<Downloaded>> {
         update::version(version).ok_or_else(|| io::Error::other("Invalid release version"))?;
     if latest.draft || latest.prerelease || release <= update::version(VERSION).unwrap_or_default()
     {
-        return Ok(None);
+        return Ok(CheckResult::Current);
     }
+    let Some(key) = key else {
+        return Ok(CheckResult::Available(version.to_owned()));
+    };
     let zip = update::archive_name(version);
     let manifest_name = format!("{zip}.json");
     let signature_name = format!("{zip}.sig");
@@ -179,7 +201,7 @@ fn download(base: &Path, key: &[u8]) -> io::Result<Option<Downloaded>> {
     let base_url = format!("{ASSETS}/v{version}");
     let manifest_bytes = read_https(&format!("{base_url}/{manifest_name}"), MAX_MANIFEST)?;
     let detached = read_https(&format!("{base_url}/{signature_name}"), 64)?;
-    let manifest = update::verified_manifest(&manifest_bytes, &detached, key, VERSION)?;
+    let manifest = update::verified_manifest(&manifest_bytes, &detached, &key, VERSION)?;
     if manifest.version != version {
         return Err(io::Error::other("Manifest does not match release tag"));
     }
@@ -192,7 +214,7 @@ fn download(base: &Path, key: &[u8]) -> io::Result<Option<Downloaded>> {
     durable(&directory.path().join(MANIFEST), &manifest_bytes)?;
     durable(&directory.path().join(SIGNATURE), &detached)?;
     durable(&directory.path().join(ENTRY), &exe)?;
-    Ok(Some(Downloaded {
+    Ok(CheckResult::Downloaded(Downloaded {
         directory,
         manifest,
     }))

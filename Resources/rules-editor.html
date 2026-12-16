@@ -423,6 +423,12 @@
   .about-app { display: flex; align-items: center; gap: 14px; }
   #about-icon { width: 56px; height: 56px; object-fit: contain; flex: none; }
   #about-name { margin: 0 0 2px; font-size: 18px; }
+  #about-page .setting-row { flex-wrap: wrap; gap: 6px 14px; }
+  #about-page .setting-copy { flex: 1 1 210px; overflow-wrap: anywhere; }
+  #build-details { font-size: 12px; margin-top: 3px; }
+  #build-details summary { cursor: pointer; }
+  #build-details[data-dirty="true"] summary { color: var(--attention); }
+  #build-metadata { white-space: pre-line; unicode-bidi: plaintext; }
   #about-notices { font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 230px; overflow: auto; }
   #running-apps-list {
     list-style: none;
@@ -933,11 +939,18 @@
     </section>
 
     <section class="settings-group" aria-labelledby="update-settings-title">
-      <h2 id="update-settings-title">软件更新</h2>
+      <div class="page-header">
+        <h2 id="update-settings-title">软件更新</h2>
+        <button id="copy-version" type="button" class="edit">复制版本信息</button>
+      </div>
       <div class="settings-card">
         <div class="setting-row">
           <div class="setting-copy">
             <div id="update-version" class="field-title"></div>
+            <details id="build-details" hidden>
+              <summary></summary>
+              <p id="build-metadata" class="hint"></p>
+            </details>
             <p id="update-status" class="hint" role="status"></p>
           </div>
           <div class="controls">
@@ -961,6 +974,17 @@
 
   </section>
 </main>
+
+<dialog id="update-confirmation" aria-labelledby="update-question" aria-describedby="update-warning">
+  <form method="dialog">
+    <h2 id="update-question">检查正式版更新？</h2>
+    <p id="update-warning">安装正式版会替换当前版本，可能会失去开发中的功能。</p>
+    <div class="actions">
+      <button type="button" id="cancel-update" autofocus>取消</button>
+      <button type="submit" class="primary">继续检查</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="rule-dialog" aria-labelledby="edit-title">
   <form id="rule-form">
@@ -2159,6 +2183,94 @@
     return online ? ["active", "已连接在线"] : ["standby", "待命"];
   }
 
+  function buildBadge(info) {
+    return info?.channel === "dev" ? "DEV" : info?.channel === "ci" ? "CI" : "";
+  }
+
+  function versionLabel(about) {
+    return about.build ? t("版本 {0}（构建 {1}）", about.version, about.build) : t("版本 {0}", about.version);
+  }
+
+  function renderBuild(about) {
+    $("#update-version").textContent = versionLabel(about);
+    const info = about.buildInfo;
+    const details = $("#build-details");
+    details.hidden = !info?.channel;
+    if (details.hidden) return;
+    const badge = buildBadge(info);
+    if (details.dataset.channel !== info.channel) {
+      details.dataset.channel = info.channel;
+      details.open = Boolean(badge || info.dirty);
+    }
+    details.dataset.dirty = String(info.dirty);
+    const summary = [badge || t("正式版"), info.commit?.slice(0, 8), info.dirty && t("有未提交改动")];
+    details.querySelector("summary").textContent = summary.filter(Boolean).join(" · ");
+    const metadata = [
+      info.branch && t("分支 {0}", info.branch),
+      info.builtAt && t("构建时间 {0}", info.builtAt),
+      info.runID && `CI Run ID ${info.runID}`,
+    ].filter(Boolean).join("\n");
+    if ($("#build-metadata").textContent !== metadata) $("#build-metadata").textContent = metadata;
+  }
+
+  function versionText(about) {
+    const lines = [`KeyArc ${versionLabel(about)}`];
+    const info = about.buildInfo;
+    for (const key of ["channel", "branch", "commit", "builtAt", "dirty", "runID"]) {
+      if (info?.[key] != null && info[key] !== "") lines.push(`${key}: ${info[key]}`);
+    }
+    return lines.join("\n");
+  }
+
+  function copyWithSelection(text) {
+    const focused = document.activeElement;
+    const selection = window.getSelection();
+    const ranges = Array.from({ length: selection.rangeCount }, (_, i) => selection.getRangeAt(i).cloneRange());
+    const field = focused?.selectionStart != null
+      ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
+    const temporary = document.createElement("textarea");
+    temporary.value = text;
+    temporary.readOnly = true;
+    temporary.style.cssText = "position:fixed;top:0;left:0;opacity:0;pointer-events:none";
+    document.body.append(temporary);
+    try {
+      temporary.focus({ preventScroll: true });
+      temporary.select();
+      return document.execCommand("copy");
+    } finally {
+      temporary.remove();
+      focused?.focus({ preventScroll: true });
+      selection.removeAllRanges();
+      for (const range of ranges) selection.addRange(range);
+      if (field) focused.setSelectionRange(...field);
+    }
+  }
+
+  $("#copy-version").onclick = async () => {
+    if (!appState) return;
+    const text = versionText(appState.about ?? { version: appState.remapping.version });
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      try { copied = copyWithSelection(text); } catch { /* Clipboard access denied. */ }
+    }
+    showFeedback(copied ? t("已复制版本信息") : t("复制失败，请检查剪贴板权限。"), !copied);
+  };
+
+  const updateConfirmation = $("#update-confirmation");
+  $("#check-for-updates").onclick = () => {
+    if (buildBadge(appState?.about?.buildInfo)) updateConfirmation.showModal();
+    else runAction("checkForUpdates");
+  };
+  $("#cancel-update").onclick = () => updateConfirmation.close();
+  updateConfirmation.querySelector("form").onsubmit = (event) => {
+    event.preventDefault();
+    updateConfirmation.close();
+    if (!$("#check-for-updates").disabled) runAction("checkForUpdates", { confirmed: true });
+  };
+
   function renderSidebarStatus(state, busy) {
     const [sharingState, sharingLabel] = sharingStatus(state.kvm);
     const states = [state.remapping.state, state.settings.mouseScrollState, state.settings.mouseGestureState, sharingState];
@@ -2179,7 +2291,9 @@
     compactStatus.title = descriptions.join("\n");
     compactStatus.setAttribute("aria-label", `${t("功能状态")} · ${descriptions.join(" · ")}`);
     compactStatus.onclick = () => openStatusSettings(sidebarStatuses[index]);
-    versionButton.textContent = state.remapping.version ? t("版本 {0}", state.remapping.version) : "";
+    const badge = buildBadge(state.about?.buildInfo);
+    versionButton.textContent = state.remapping.version
+      ? [t("版本 {0}", state.remapping.version), badge].filter(Boolean).join(" · ") : "";
     versionButton.hidden = !state.remapping.version;
     versionButton.disabled = busy;
   }
@@ -2646,6 +2760,11 @@
     }
   }
 
+  function updateMessage(state) {
+    const message = state.updates?.status || (buildBadge(state.about?.buildInfo) ? "已关闭自动更新，仅手动检查正式版。" : "");
+    return t(message, state.updates?.available ?? "");
+  }
+
   function renderReceiverSettings(state) {
     $(".sidebar-status-list").hidden = true;
     $("#status-summary").hidden = true;
@@ -2655,15 +2774,15 @@
     $("#login-hint").textContent = t("登录这台 Windows 电脑时在后台打开「键芒」。");
     $("#app-language").value = state.languageSelection ?? "system";
     $("#launch-at-login").checked = Boolean(state.settings?.launchAtLogin);
-    $("#update-version").textContent = t("版本 {0}", state.about?.version ?? "");
+    renderBuild(state.about ?? { version: "" });
     $("#about-license").hidden = !state.about?.notices;
     if (state.about?.notices && !$("#about-notices").textContent) $("#about-notices").textContent = state.about.notices;
-    $("#update-status").textContent = [t(state.updates?.status ?? ""), state.updates?.version]
+    $("#update-status").textContent = [updateMessage(state), state.updates?.version]
       .filter(Boolean).join(" · ");
     $("#open-update-package").textContent = t("安装更新并重启");
     $("#check-for-updates").disabled = Boolean(state.updates?.checking);
     $("#open-update-package").hidden = !state.updates?.ready;
-    $("#app-version").textContent = state.about?.version ?? "";
+    $("#app-version").textContent = [state.about?.version, buildBadge(state.about?.buildInfo)].filter(Boolean).join(" · ");
     $("#app-version").disabled = false;
   }
 
@@ -2765,7 +2884,7 @@
     keyboardAction.onclick = () => runAction(remapping.state === "permission" ? "authorize" : "check");
     $("#login-approval").hidden = !state.settings.loginNeedsApproval;
     const about = state.about ?? { version: remapping.version };
-    $("#update-version").textContent = about.build ? t("版本 {0}（构建 {1}）", about.version, about.build) : t("版本 {0}", about.version);
+    renderBuild(about);
     const aboutIcon = $("#about-icon");
     if (about.icon?.startsWith("data:image/png;base64,") && aboutIcon.getAttribute("src") !== about.icon) {
       aboutIcon.src = about.icon;
@@ -2773,9 +2892,8 @@
     }
     $("#about-license").hidden = !about.notices;
     if (about.notices && $("#about-notices").textContent !== about.notices) $("#about-notices").textContent = about.notices;
-    if ($("#update-status").textContent !== state.updates.status) {
-      $("#update-status").textContent = t(state.updates.status ?? "");
-    }
+    const message = updateMessage(state);
+    if ($("#update-status").textContent !== message) $("#update-status").textContent = message;
     $("#check-for-updates").disabled = busy || state.updates.checking;
     $("#open-update-package").hidden = !state.updates.ready;
     $("#open-update-package").disabled = busy || state.updates.checking;
@@ -2900,7 +3018,7 @@
     "permission-action": "authorize", "check-permission": "check", "open-settings": "openSettings",
     "settings-choose-folder": "chooseFolder", "open-login-settings": "openLoginSettings",
     "open-keyboard-settings": "openKeyboardSettings",
-    "check-for-updates": "checkForUpdates", "open-update-package": "openUpdatePackage",
+    "open-update-package": "openUpdatePackage",
     "open-latest-release": "openLatestRelease", "open-repository": "openRepository",
   };
   for (const [id, action] of Object.entries(actions)) $(`#${id}`).onclick = () => runAction(action);

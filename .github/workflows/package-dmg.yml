@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  KEYARC_CHANNEL: ${{ github.event_name == 'push' && 'release' || 'ci' }}
+
 concurrency:
   group: keyarc-release-${{ github.event_name }}
   cancel-in-progress: false
@@ -171,10 +174,10 @@ jobs:
           if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:KEYARC_WINDOWS_UPDATE_PUBKEY -notmatch '^[a-fA-F0-9]{64}$') {
             throw "Configure the production Windows update public key"
           }
-          New-Item -Force -ItemType Directory out | Out-Null
-          python core/license_notices.py > out/rust-notices.txt
+          New-Item -Force -ItemType Directory target | Out-Null
+          python core/license_notices.py > target/rust-notices.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:KEYARC_RUST_NOTICES = (Resolve-Path out/rust-notices.txt).Path
+          $env:KEYARC_RUST_NOTICES = (Resolve-Path target/rust-notices.txt).Path
           $env:RUSTFLAGS = "-C target-feature=+crt-static"
           cargo build --locked --release -p keyarc_windows --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

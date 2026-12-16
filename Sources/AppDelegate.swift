@@ -82,7 +82,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var stateSerial = 0
     private static let updateInterval: TimeInterval = 24 * 60 * 60
     private var updateTimer: Timer?
-    private var updateStatus = "每天自动检查新版。"
+    private let buildInfo = Bundle.main.object(forInfoDictionaryKey: "KeyArcBuild") as? [String: Any] ?? [:]
+    private var isDevelopmentBuild: Bool {
+        let channel = buildInfo["channel"] as? String
+        return channel == "dev" || channel == "ci"
+    }
+    private lazy var updateStatus = isDevelopmentBuild ? "已关闭自动更新，仅手动检查正式版。" : "每天自动检查新版。"
     private var checkingForUpdate = false
     private var updatePackage: UpdatePackage?
     private var presentingUpdateOffer = false
@@ -646,7 +651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "openLoginSettings":
             SMAppService.openSystemSettingsLoginItems()
         case "checkForUpdates":
-            checkForUpdates()
+            checkForUpdates(confirmed: body["confirmed"] as? Bool == true)
         case "openUpdatePackage":
             showUpdateOffer()
         case "openRepository":
@@ -756,6 +761,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startUpdateChecks() {
+        guard !isDevelopmentBuild else { return }
         if let saved = preferences.dictionary(forKey: "downloadedUpdate"),
            let version = saved["version"] as? String, let digest = saved["digest"] as? String {
             let package = UpdatePackage(version: version, digest: digest)
@@ -774,12 +780,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func checkForUpdates() {
+    private func checkForUpdates(confirmed: Bool = false) {
+        guard !isDevelopmentBuild || confirmed else { return }
         guard !checkingForUpdate, !presentingUpdateOffer else { return }
         checkingForUpdate = true
-        updateStatus = "正在检查和下载更新…"
+        updateStatus = isDevelopmentBuild ? "正在检查正式版…" : "正在检查和下载更新…"
         publishState()
         Task { @MainActor in
+            if isDevelopmentBuild {
+                do {
+                    if let version = try await UpdatePackage.newerVersion(than: appVersion) {
+                        updateStatus = "有新正式版 \(version)，可前往发布页下载。"
+                    } else {
+                        updateStatus = "没有更新的正式版。"
+                    }
+                } catch {
+                    updateStatus = "暂时无法完成更新检查。请稍后再试。"
+                }
+                checkingForUpdate = false
+                publishState()
+                return
+            }
             do {
                 let previous = updatePackage
                 updatePackage = try await UpdatePackage.downloadNewer(than: appVersion)
@@ -1045,6 +1066,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "capabilities": ["pages": ["rules", "mouse", "sharing", "settings", "about"]], "kvm": sharingState,
                 "languageSelection": language.rawValue,
                 "about": ["icon": appIcon, "version": appVersion, "notices": notices,
+                          "buildInfo": buildInfo,
                           "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""],
                 "settings": ["showInMenuBar": statusItem.isVisible,
                              "launchAtLogin": loginStatus == .enabled || loginStatus == .requiresApproval,

@@ -27,7 +27,7 @@ See the [example keyboard rules](Resources/example-rules.json) and [eight exampl
 
 For the first upgrade to KeyArc 0.3.0, quit the previous app and install the new DMG manually. KeyArc copies your saved rules path and app preferences once, and can reuse the previous default rules folder in place. The new bundle identifier may require macOS authorization and **Launch at Login** approval again on each Mac.
 
-After that, KeyArc checks for newer releases daily and downloads the matching DMG. Open the downloaded installer from the update prompt, the menu bar, or **Settings → About**. Drag the newer KeyArc to Applications, choose **Replace**, and reopen it. **About** also has a manual update check and a releases link.
+The macOS release build checks for newer releases daily and downloads the matching DMG. Open the downloaded installer from the update prompt, the menu bar, or **Settings → About**. Drag the newer KeyArc to Applications, choose **Replace**, and reopen it. **About** also has a manual update check and a releases link.
 
 ## Device sharing
 
@@ -54,7 +54,7 @@ KeyArc runs in one app process. It uses macOS input authorization for the enable
 
 ## Build and release
 
-Use a Mac with the macOS 27 SDK. For repeated local builds, you can use the same trusted code signing identity to keep the app signature stable across builds.
+Use a Mac with the macOS 27 SDK and Python 3. For repeated local builds, you can use the same trusted code signing identity to keep the app signature stable across builds.
 
 ```sh
 bash tests/run-tests.sh
@@ -62,7 +62,11 @@ bash tests/run-tests.sh
 bash package-dmg.sh --signing-identity 'KeyArc Local'
 ```
 
-Replace `KeyArc Local` with the name or SHA-1 fingerprint of your existing identity. The outputs are `build/KeyArc.app` and `build/KeyArc-<version>-macOS27-<arch>.dmg`. For development, `./build.sh` also supports an ad hoc build. A rebuild with a different signing identity may require permission again.
+Replace `KeyArc Local` with the name or SHA-1 fingerprint of your existing identity. Local builds produce `build/KeyArc.app` and `build/KeyArc-<version>-dev-<branch>-<sha>-macOS27-<arch>.dmg`. For development, `./build.sh` also supports an ad hoc build. A rebuild with a different signing identity may require permission again.
+
+Keep `VERSION` unchanged during development. Local builds default to `dev`. GitHub Actions test builds use `ci`. Both append `-dirty` after the short commit ID when the working tree has changes. In **Settings → About**, copy the channel, branch, full commit ID, UTC build time, working tree status and CI run ID (when available). These builds skip automatic updates. A manual check asks for confirmation and only looks up the latest release. Installing it can replace features under development.
+
+Release packaging sets `KEYARC_CHANNEL=release` and keeps the filename `KeyArc-<version>-macOS27-<arch>.dmg`.
 
 The [release workflow](.github/workflows/package-dmg.yml) reads the release version and build number from [VERSION](VERSION). A newer release version pushed to `main` triggers packaging, signature verification, and publication. A build-number-only change skips publishing. A manual run on `main` builds and verifies the artifact without publishing.
 
@@ -70,4 +74,4 @@ The GitHub Actions `release-signing` environment keeps the existing configuratio
 
 KeyArc is MIT-licensed. See the [license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.txt) for the Hammerspoon 2 acknowledgment.
 
-Windows release builds use x64 MSVC with the static WebView2 SDK loader. The release workflow packages both platforms before publishing. Configure the repository variable `KEYARC_WINDOWS_UPDATE_PUBKEY` with the raw 32-byte Ed25519 public key in hex and the `release-update-signing` environment secret `KEYARC_WINDOWS_UPDATE_SIGNING_KEY` with the matching private PEM encoded in Base64. Keep private signing material outside the repository. Local builds without a key cannot verify release updates.
+Windows release builds use x64 MSVC with the static WebView2 SDK loader. The release workflow packages both platforms before publishing. Configure the repository variable `KEYARC_WINDOWS_UPDATE_PUBKEY` with the raw 32-byte Ed25519 public key in hex and the `release-update-signing` environment secret `KEYARC_WINDOWS_UPDATE_SIGNING_KEY` with the matching private PEM encoded in Base64. Keep private signing material outside the repository. Windows builds also require Python 3. The ZIP name uses the channel and source information embedded in the executable. Release ZIPs keep the name `KeyArc-<version>-windows-x64.zip`.

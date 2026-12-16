@@ -28,6 +28,9 @@ impl Request {
             return None;
         }
         let fields: &[&str] = match request.action.as_str() {
+            "checkForUpdates" if request.args.get("confirmed") == Some(&Value::Bool(true)) => {
+                &["confirmed"]
+            }
             "state" | "kvm.state" | "kvm.enable" | "kvm.disable" | "kvm.return" | "kvm.doctor"
             | "checkForUpdates" | "openUpdatePackage" | "openLatestRelease" | "openRepository" => {
                 &[]

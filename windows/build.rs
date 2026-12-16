@@ -32,6 +32,23 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    // Refresh even on branch changes and dirty builds with the same VERSION.
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!(
+        "cargo:rerun-if-changed={}",
+        out.join("always-rebuild").display()
+    );
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let info = std::process::Command::new(python)
+        .arg("../scripts/build_info.py")
+        .output()
+        .expect("Python 3 is required to generate KeyArc build information");
+    assert!(
+        info.status.success(),
+        "{}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    fs::write(out.join("build-info.json"), &info.stdout).expect("Embed build information");
     println!("cargo:rerun-if-changed=KeyArc.ico");
     let mut res = Vec::new();
     // Win32 .res records with ordinal type/name, neutral language and DWORD alignment.
@@ -70,6 +87,8 @@ fn main() {
         group.extend(id.to_le_bytes());
     }
     record(&mut res, 14, 1, &group);
+    // RT_RCDATA lets the packager read the same identity as the settings UI.
+    record(&mut res, 10, 1, &info.stdout);
     record(&mut res, 24, 1, include_bytes!("KeyArc.manifest"));
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("KeyArc.res");
     fs::write(&path, res).unwrap();

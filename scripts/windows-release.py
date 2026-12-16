@@ -68,13 +68,13 @@ def validate_pe(data):
     def entry(relative, wanted):
         matches = [target for name, target in children(relative) if name == wanted]
         if len(matches) != 1 or matches[0] & 0x80000000 == 0:
-            raise ValueError("Expected a unique embedded application manifest")
+            raise ValueError("Expected a unique embedded resource")
         return matches[0] & 0x7fffffff
 
     def payload(kind, ident):
         languages = children(entry(entry(0, kind), ident))
         if not languages:
-            raise ValueError("Missing icon resource")
+            raise ValueError("Missing resource language")
         rva, size = struct.unpack_from("<II", data, resource + languages[0][1])
         return data[offset(rva):offset(rva) + size]
 
@@ -102,6 +102,7 @@ def validate_pe(data):
                 or level.get("uiAccess") != "false" or dpi is None
                 or "PerMonitorV2" not in (dpi.text or "")):
             raise ValueError("Missing asInvoker or PerMonitorV2 manifest declaration")
+    return json.loads(payload(10, 1))
 
 
 def package(exe, version, output):
@@ -110,9 +111,10 @@ def package(exe, version, output):
     executable = exe.read_bytes()
     if not 0 < len(executable) < MAX_EXE:
         raise ValueError("KeyArc.exe is outside the size budget")
-    validate_pe(executable)
+    info = validate_pe(executable)
     output.mkdir(parents=True, exist_ok=True)
-    name = f"KeyArc-{version}-windows-x64.zip"
+    from build_info import package_suffix
+    name = f"KeyArc-{version}{package_suffix(info)}-windows-x64.zip"
     archive = output / name
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as package_file:
         package_file.write(exe, "KeyArc.exe")
@@ -141,7 +143,8 @@ def sign(output, version):
         exe = package_file.read("KeyArc.exe")
     if len(exe) != manifest["exeBytes"] or sha(exe) != manifest["exeSha256"]:
         raise ValueError("Executable does not match its release manifest")
-    validate_pe(exe)
+    if validate_pe(exe)["channel"] != "release":
+        raise ValueError("Only release builds can be signed for updates")
     pinned = (output / "update-public-key.txt").read_text(encoding="ascii")
     if not re.fullmatch("[0-9a-fA-F]{64}", pinned):
         raise ValueError("No update public key was embedded in the build")

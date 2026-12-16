@@ -12,12 +12,19 @@ on:
       - 'Sources/**'
       - 'tests/**'
       - build.sh
+      - VERSION
+      - package-dmg.sh
+      - scripts/build_info.py
+      - scripts/windows-release.py
       - scripts/macos-target.sh
       - .github/workflows/kvm-core.yml
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  KEYARC_CHANNEL: ci
 
 jobs:
   core:
@@ -59,6 +66,7 @@ jobs:
             python3 core/license_notices.py > target/Rust-THIRD-PARTY-NOTICES.txt
           fi
       - name: Build and measure the Windows client
+        id: windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -72,10 +80,12 @@ jobs:
           $version = ((Get-Content VERSION -Raw).Trim() -split '\s+')[0]
           python scripts/windows-release.py package $exe.FullName $version target/windows-verified
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = Get-Item 'target/windows-verified/KeyArc-*-windows-x64.zip' -ErrorAction Stop
+          "name=$($archive.BaseName)" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: runner.os == 'Windows'
         with:
-          name: keyarc-windows-x64
+          name: ${{ steps.windows.outputs.name }}
           path: target/${{ matrix.target }}/release/KeyArc.exe
           if-no-files-found: error
       - name: Validate macOS rule tests and Swift ABI

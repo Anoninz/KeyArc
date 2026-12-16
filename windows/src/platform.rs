@@ -1484,6 +1484,14 @@ impl SettingsUi {
         }
     }
 
+    fn build_info() -> &'static Value {
+        static BUILD_INFO: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/build-info.json")))
+                .expect("Invalid embedded build information")
+        });
+        &BUILD_INFO
+    }
+
     fn snapshot(&self, engine: &Engine) -> Value {
         let core = engine.snapshot();
         let status = receiver_status(engine);
@@ -1508,7 +1516,8 @@ impl SettingsUi {
             "capabilities": {"pages": ["rules","mouse","sharing", "settings", "about"]},
             "settings": {"launchAtLogin": login::status().1},
             "updates": self.updates.status(),
-            "about": {"version": env!("KEYARC_VERSION"), "build": build, "notices": if self.page == "about" { notices } else { "" }},
+            "about": {"version": env!("KEYARC_VERSION"), "build": build, "buildInfo": Self::build_info(),
+                "notices": if self.page == "about" { notices } else { "" }},
             "kvm": {
                 "configRevision": config.revision, "config": config, "localDevice": config.device_name,
                 "role": config.role, "capabilities": ["pair", "receive", "return", "capture"],
@@ -1713,7 +1722,13 @@ impl SettingsUi {
                     format!("https://github.com/Anoninz/KeyArc{suffix}").into(),
                 ));
             }
-            "checkForUpdates" => self.updates.check(directory),
+            "checkForUpdates" => {
+                let preview = Self::build_info()["channel"] != "release";
+                if preview && request.args.get("confirmed").and_then(Value::as_bool) != Some(true) {
+                    return Err("检查正式版更新？");
+                }
+                self.updates.check(directory, preview);
+            }
             "openUpdatePackage" => self.updates.install(window).map_err(|_| "无法准备更新")?,
             _ => return Err("当前版本不支持此操作"),
         }

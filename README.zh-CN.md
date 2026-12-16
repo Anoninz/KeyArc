@@ -27,7 +27,7 @@
 
 首次升级到键芒 0.3.0 时，先退出旧版，再手动安装新 DMG。键芒会一次性沿用已保存的规则路径和应用偏好，也会识别旧默认规则目录并在原地读取。由于 App 的 Bundle ID 已变更，每台 Mac 可能需要重新完成系统授权，并再次开启「登录时启动」。
 
-之后，键芒每天检查新版并下载匹配的 DMG。可从更新提示、菜单栏或「设置 → 关于」打开安装包，把新版拖到 Applications，点「替换」后重新打开。「关于」也提供手动检查更新和发布页入口。
+macOS 正式版每天检查新版并下载匹配的 DMG。可从更新提示、菜单栏或「设置 → 关于」打开安装包，把新版拖到 Applications，点「替换」后重新打开。「关于」也提供手动检查更新和发布页入口。
 
 ## 设备共享
 
@@ -54,7 +54,7 @@ macOS 将设备证书和私钥保存在 `~/Library/Application Support/KeyArc/KV
 
 ## 本机构建与发版
 
-使用带 macOS 27 SDK 的 Mac。连续本地构建时，可复用同一受信任的代码签名身份，以保持应用签名稳定。
+使用装有 macOS 27 SDK 和 Python 3 的 Mac。连续本地构建时，可复用同一受信任的代码签名身份，以保持应用签名稳定。
 
 ```sh
 bash tests/run-tests.sh
@@ -62,7 +62,11 @@ bash tests/run-tests.sh
 bash package-dmg.sh --signing-identity 'KeyArc Local'
 ```
 
-将 `KeyArc Local` 替换为实际签名身份的名称或 SHA-1 指纹。构建产物为 `build/KeyArc.app` 和 `build/KeyArc-<version>-macOS27-<arch>.dmg`。本地开发也可直接运行 `./build.sh` 以临时签名构建。更换签名身份后可能需要重新授权。
+将 `KeyArc Local` 替换为实际签名身份的名称或 SHA-1 指纹。本地构建产物为 `build/KeyArc.app` 和 `build/KeyArc-<版本>-dev-<分支>-<短提交号>-macOS27-<架构>.dmg`。本地开发也可直接运行 `./build.sh` 以临时签名构建。更换签名身份后可能需要重新授权。
+
+日常开发保持 `VERSION` 不变。本地构建默认为 `dev`，GitHub Actions 测试构建使用 `ci`。两者在工作区有未提交改动时都会在短提交号后加上 `-dirty`。在「设置 → 关于」点「复制版本信息」，即可取得渠道、分支、完整提交号、UTC 构建时间、工作区改动状态和可用的 CI 运行编号。这两个渠道均关闭自动更新。手动检查经确认后只查询最新正式版，安装正式版可能会失去开发中的功能。
+
+正式发版时，工作流设置 `KEYARC_CHANNEL=release`，保留文件名 `KeyArc-<版本>-macOS27-<架构>.dmg`。
 
 [发版工作流](.github/workflows/package-dmg.yml)从 [VERSION](VERSION) 读取版本号和构建号。推送更高版本到 `main` 时，GitHub Actions 会打包、验证签名并发布 Release。只改构建号会跳过发布。在 `main` 手动运行工作流只构建和验证产物。
 
@@ -70,4 +74,4 @@ GitHub Actions 的 `release-signing` 环境继续复用既有配置名 `KEYREMAP
 
 键芒按 MIT 许可发布。[项目许可](LICENSE)与[第三方许可](THIRD-PARTY-NOTICES.txt)中包含 Hammerspoon 2 致谢。
 
-Windows 正式版使用 x64 MSVC 和静态 WebView2 SDK Loader。发布流水线先打包并验证两平台，再统一发布。GitHub 仓库变量 `KEYARC_WINDOWS_UPDATE_PUBKEY` 保存 32 字节 Ed25519 公钥的十六进制文本，`release-update-signing` 环境密钥 `KEYARC_WINDOWS_UPDATE_SIGNING_KEY` 保存匹配私钥 PEM 的 Base64。私钥不入库。未配置公钥的开发构建无法验证正式更新。
+Windows 正式版使用 x64 MSVC 和静态 WebView2 SDK Loader。发布流水线先打包并验证两平台，再统一发布。GitHub 仓库变量 `KEYARC_WINDOWS_UPDATE_PUBKEY` 保存 32 字节 Ed25519 公钥的十六进制文本，`release-update-signing` 环境密钥 `KEYARC_WINDOWS_UPDATE_SIGNING_KEY` 保存匹配私钥 PEM 的 Base64。私钥不入库。Windows 构建也需要 Python 3。打包脚本根据程序内嵌的渠道和源码信息命名 ZIP，正式版保留文件名 `KeyArc-<版本>-windows-x64.zip`。

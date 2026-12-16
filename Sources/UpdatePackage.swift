@@ -45,12 +45,12 @@ struct UpdatePackage {
         return digest == "sha256:" + hash
     }
 
-    static func downloadNewer(than current: String) async throws -> UpdatePackage? {
+    private static func newerRelease(than current: String, session: URLSession) async throws -> (Release, String)? {
         let endpoint = URL(string: "https://api.github.com/repos/Anoninz/KeyArc/releases/latest")!
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("KeyArc/\(current)", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
 
         let decoder = JSONDecoder()
@@ -58,6 +58,18 @@ struct UpdatePackage {
         let release = try decoder.decode(Release.self, from: data)
         let version = release.tagName.hasPrefix("v") ? String(release.tagName.dropFirst()) : release.tagName
         guard isNewer(version, than: current) else { return nil }
+        return (release, version)
+    }
+
+    // Preview builds only query the tag and leave the installed release cache alone.
+    static func newerVersion(than current: String) async throws -> String? {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        return try await newerRelease(than: current, session: session)?.1
+    }
+
+    static func downloadNewer(than current: String) async throws -> UpdatePackage? {
+        guard let (release, version) = try await newerRelease(than: current, session: .shared) else { return nil }
         let name = assetName(for: version)
         guard let digest = release.assets.first(where: { $0.name == name })?.digest else {
             throw URLError(.resourceUnavailable)
