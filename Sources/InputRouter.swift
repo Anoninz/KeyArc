@@ -1201,8 +1201,9 @@ private extension InputRouter {
     func emit(_ hold: Hold, down: Bool) -> CGEvent? {
         switch hold.destination {
         case .key(let code):
-            let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: down)
-            event?.flags = hold.flags
+            let key = CGKeyCode(code)
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down)
+            event?.flags = Modifiers.outputFlags(hold.flags, for: key)
             if let event { SyntheticEvent.mark(event) }
             return event
         case .media(let code):

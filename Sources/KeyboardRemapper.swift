@@ -22,6 +22,12 @@ enum Modifiers {
 
     static let fnBit: UInt32 = 1 << 12
 
+    // macOS tags all four physical arrow keys with both flags. Add them
+    // after matching so they never count as extra source modifiers.
+    static func outputFlags(_ flags: CGEventFlags, for key: CGKeyCode) -> CGEventFlags {
+        (123...126).contains(key) ? flags.union([.maskSecondaryFn, .maskNumericPad]) : flags
+    }
+
     static func bits(for names: Set<String>) -> UInt32 {
         var result: UInt32 = 0
         for (index, group) in groups.enumerated() {
@@ -207,7 +213,8 @@ final class KeyboardRemapper {
         switch rule.to {
         case .key(let target):
             event.setIntegerValueField(.keyboardEventKeycode, value: Int64(target.key))
-            event.flags = Modifiers.replacing(event.flags, with: rule.from.extraBits(in: held) | target.modifierBits)
+            let flags = Modifiers.replacing(event.flags, with: rule.from.extraBits(in: held) | target.modifierBits)
+            event.flags = Modifiers.outputFlags(flags, for: target.key)
             return .keyboard(event)
         case .media(let code):
             let flags = Modifiers.replacing([], with: rule.from.extraBits(in: held))

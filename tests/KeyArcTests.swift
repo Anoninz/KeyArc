@@ -63,6 +63,8 @@ private struct KeyArcTests {
             print("PASS KeyboardRemapper")
             try testInputRouter()
             try mouseRouting()
+            try mappedArrowOutputs()
+            print("PASS mapped arrow flags, repeat, ownership, cleanup and ordinary shortcuts")
             try wheelGrouping()
             print("PASS InputRouter capture, isolation, bypass and rollback")
             try testFunctionKeyModifiers()
@@ -1140,6 +1142,81 @@ private struct KeyArcTests {
 }
 
 private extension KeyArcTests {
+    static func mappedArrowOutputs() throws {
+        let map = KeyMap()
+        var releases: [Int] = []
+        let router = InputRouter(testing: true, testRelease: { releases.append($0) })
+        var settings = InputRouter.Settings()
+        settings.keyboard = true
+        // Use the same compiled targets for both sources. UI Button 4/5 are Quartz 3/4.
+        let targets = ["ctrl+left", "ctrl+right", "rightCtrl+down", "up", "cmd+[", "cmd+]", "cmd+w", "w"]
+        let keys = ["a", "d", "s", "e", "f", "g", "h", "j"]
+        let mouse = targets.enumerated().map { index, target in
+            #"{"buttonNumber":\#(index + 3),"modifiers":[],"to":"\#(target)","allowExtraModifiers":true,"enabled":true}"#
+        }
+        settings.mouseRules = try MouseRuleDocument(
+            text: #"{"schemaVersion":1,"rules":[\#(mouse.joined(separator: ","))]}"#, keyMap: map)
+        let keyboard = zip(keys, targets).map { #"{"from":"\#($0)","to":"\#($1)"}"# }
+            + [#"{"from":"ctrl+left","to":"w"}"#]
+        settings.rules = try RuleDocument(text: "[" + keyboard.joined(separator: ",") + "]", keyMap: map).compiled
+        router.configure(settings, listen: true, canPost: true)
+
+        func route(_ index: Int, mouse: Bool, down: Bool, repeatKey: Bool = false) -> CGEvent? {
+            let event: CGEvent
+            if mouse {
+                event = CGEvent(mouseEventSource: nil, mouseType: down ? .otherMouseDown : .otherMouseUp,
+                                mouseCursorPosition: .zero, mouseButton: .center)!
+                event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(index + 3))
+            } else {
+                event = CGEvent(keyboardEventSource: nil, virtualKey: map.code(for: keys[index])!, keyDown: down)!
+                event.setIntegerValueField(.keyboardEventAutorepeat, value: repeatKey ? 1 : 0)
+            }
+            // Extra left Shift on the right Ctrl target. Mouse up uses its frozen down flags.
+            event.flags = index == 2 && (down || !mouse) ? CGEventFlags(rawValue: 0x20002) : []
+            event.setIntegerValueField(.eventSourceUserData, value: 0x1234)
+            return router.route(event, type: event.type)
+        }
+
+        let flags: [UInt64] = [0xA40000, 0xA40000, 0xA62002, 0xA00000, 0x100000, 0x100000, 0x100000, 0]
+        for index in targets.indices {
+            let target = try Shortcut(targets[index], keyMap: map)
+            for mouse in [true, false] {
+                for down in [true, false] {
+                    guard let output = route(index, mouse: mouse, down: down) else {
+                        throw TestFailure(message: "Missing mapped edge for \(targets[index])")
+                    }
+                    try expect(output.type == (down ? .keyDown : .keyUp) && keyCode(output) == target.key &&
+                               output.flags.rawValue == flags[index] &&
+                               output.getIntegerValueField(.eventSourceUserData) == (mouse ? SyntheticEvent.tag : 0x1234),
+                               "Both routes preserve output fields for \(targets[index])")
+                    if mouse {
+                        try expect(router.route(output, type: output.type) === output && keyCode(output) == target.key,
+                                   "A tagged Ctrl+Left cannot re-enter the Ctrl+Left to W rule")
+                    } else if down {
+                        let repeated = route(index, mouse: false, down: true, repeatKey: true)
+                        try expect(repeated?.getIntegerValueField(.keyboardEventAutorepeat) == 1 &&
+                                   repeated?.flags == output.flags && repeated.map(keyCode) == target.key,
+                                   "Keyboard repeat retains the mapped destination and flags")
+                    }
+                }
+            }
+        }
+        for mouseFirst in [true, false] {
+            try expect(route(0, mouse: mouseFirst, down: true)?.type == .keyDown &&
+                       route(0, mouse: !mouseFirst, down: true) == nil &&
+                       route(0, mouse: mouseFirst, down: false) == nil,
+                       "Two sources share one arrow press")
+            let last = route(0, mouse: !mouseFirst, down: false)
+            try expect(last?.type == .keyUp && last?.flags.rawValue == flags[0] && last.map(keyCode) == 123,
+                       "The final owner releases Ctrl+Left exactly once")
+        }
+        _ = route(1, mouse: true, down: true)
+        _ = route(1, mouse: false, down: true)
+        router.stop(canPost: true)
+        try expect(releases == [124] && route(1, mouse: true, down: false) == nil &&
+                   route(1, mouse: false, down: false) == nil, "Cancellation releases once and absorbs late ups")
+    }
+
     static func mouseRouting() throws {
         let map = KeyMap()
         var releases: [Int] = []

@@ -6,11 +6,13 @@ struct RuleTrace: Equatable {
     let index: Int
     let name: String
     let output: String
+    let isMedia: Bool
 
     init(index: Int, name: String?, output: RuleOutput) {
         self.index = index
         self.name = name ?? ""
         self.output = output.keyText ?? output.mediaName ?? ""
+        isMedia = output.mediaName != nil
     }
 }
 
@@ -96,21 +98,6 @@ struct InputSample {
     }
 
     var keyboard: Bool { type == .keyDown || type == .keyUp || type == .flagsChanged }
-
-    func description(_ english: Bool) -> String {
-        let direction: String
-        switch type {
-        case .keyUp, .leftMouseUp, .rightMouseUp, .otherMouseUp: direction = "↑"
-        case .flagsChanged: direction = "⇅"
-        default: direction = "↓"
-        }
-        let name: String
-        if keyboard { name = "\(KeyMap.position(code)) \(direction)  keyCode \(code)" }
-        else if type == .scrollWheel { name = (english ? "Wheel" : "滚轮") + " ×\(count)" }
-        else { name = (english ? "Button " : "按钮 ") + "\(code &+ 1) \(direction)  buttonNumber \(code)" }
-        return name + (keyboard && count > 1 ? " ×\(count)" : "") + "  " + Modifiers.held(in: flags).sorted().joined(separator: "+")
-            + "  flags 0x" + String(flags.rawValue, radix: 16)
-    }
 }
 
 enum InputOrigin {
@@ -306,33 +293,482 @@ final class InspectorSession {
     }
 }
 
+// All coordinates are in points, measured from the top left. The scroll
+// document uses the same row geometry whether scroll bars are shown or not.
+enum InspectorHUDLayout {
+    static let frame = NSRect(x: 0, y: 0, width: 372, height: 440)
+    static let title = NSRect(x: 14, y: 11, width: 141, height: 19)
+    static let pin = NSRect(x: 157, y: 11, width: 109, height: 19)
+    static let controls = [272, 302, 332].map { NSRect(x: $0, y: 7, width: 26, height: 26) }
+    static let card = NSRect(x: 12, y: 40, width: 348, height: 156)
+    static let app = NSRect(x: 22, y: 49, width: 196, height: 20)
+    static let status = NSRect(x: 224, y: 49, width: 126, height: 20)
+    static let icon = NSRect(x: 23, y: 77, width: 24, height: 24)
+    static let headline = NSRect(x: 54, y: 74, width: 229, height: 30)
+    static let edge = NSRect(x: 286, y: 81, width: 63, height: 18)
+    static let raw = NSRect(x: 22, y: 106, width: 328, height: 16)
+    static let modifiers = NSRect(x: 22, y: 122, width: 328, height: 16)
+    static let source = NSRect(x: 22, y: 139, width: 328, height: 16)
+    static let outcome = NSRect(x: 21, y: 161, width: 330, height: 26)
+    static let recent = NSRect(x: 14, y: 202, width: 101, height: 17)
+    static let wheel = NSRect(x: 119, y: 202, width: 239, height: 17)
+    static let rowHeight: CGFloat = 38
+    static let scroll = NSRect(x: 12, y: 222, width: 348, height: 5 * rowHeight)
+    static let hint = NSRect(x: 14, y: 418, width: 344, height: 16)
+    static let rowKey = NSRect(x: 3, y: 2, width: 149, height: 17)
+    static let rowBadge = NSRect(x: 155, y: 2, width: 175, height: 17)
+    static let rowSource = NSRect(x: 3, y: 19, width: 207, height: 15)
+    static let rowApp = NSRect(x: 215, y: 19, width: 115, height: 15)
+
+    static func documentSize(_ count: Int) -> NSSize {
+        NSSize(width: 331, height: max(scroll.height, CGFloat(count) * rowHeight))
+    }
+
+    static func clamped(_ rect: NSRect, to screen: NSRect) -> NSRect {
+        var result = rect
+        result.origin.x = max(screen.minX, min(rect.minX, screen.maxX - rect.width))
+        result.origin.y = min(screen.maxY - rect.height, max(rect.minY, screen.minY))
+        return result
+    }
+}
+
+// Derive labels only from the numeric sample and the router's actual decision.
+// No keyboard layout translation, text input, event posting or device lookups.
+struct InspectorHUDEntry {
+    enum Tone { case neutral, green, amber, blue, red }
+    let app: String
+    let keyboard: Bool
+    let headline: String
+    let edge: String
+    let raw: String
+    let modifiers: String
+    let source: String
+    let badge: String
+    let outcome: String
+    let tone: Tone
+    let rowKey: String
+    let rowBadge: String
+    let rowSource: String
+    let category: String
+    var wheelLabel: String { "\(headline) · \(category) · \(app) · \(badge)" }
+
+    private static let symbols = [
+        "ctrl": "⌃", "control": "⌃", "alt": "⌥", "option": "⌥", "shift": "⇧", "cmd": "⌘", "command": "⌘",
+        "fn": "fn", "capslock": "⇪", "left": "←", "right": "→", "up": "↑", "down": "↓",
+        "return": "↩", "tab": "⇥", "escape": "⎋", "delete": "⌫", "forwarddelete": "⌦",
+        "pageup": "⇞", "pagedown": "⇟", "home": "↖", "end": "↘", "space": "Space",
+    ]
+
+    private static func symbol(_ token: String, english: Bool, sides: Bool = true) -> String {
+        let key = token.lowercased()
+        if let value = symbols[key] { return value }
+        for prefix in ["left", "right"] where key.hasPrefix(prefix) {
+            if let base = symbols[String(key.dropFirst(prefix.count))] {
+                let side = prefix == "left" ? (english ? "L" : "左") : (english ? "R" : "右")
+                return sides ? side + base : base
+            }
+        }
+        return key.count == 1 || key.first == "f" ? key.uppercased() : token
+    }
+
+    static func oneLine(_ value: String) -> String {
+        value.components(separatedBy: .newlines).joined(separator: " ").replacingOccurrences(of: "\t", with: " ")
+    }
+
+    init(_ sample: InputSample, detail: InputOrigin.Detail?, english: Bool) {
+        app = Self.oneLine(sample.app)
+        keyboard = sample.keyboard
+        let origin = detail?.origin ?? .unknown
+        let product = detail?.product.map { " · " + Self.oneLine($0) } ?? ""
+        source = origin.label(english) + product
+        switch origin {
+        case .keyboard: category = english ? "Keyboard ≈" : "键盘 ≈"
+        case .sharing: category = english ? "Screen Sharing · PID" : "屏幕共享 · PID"
+        case .local: category = "KeyArc"
+        case .injected: category = english ? "KVM injection" : "KVM 注入"
+        default: category = origin.label(english)
+        }
+        rowSource = category + product
+        let held = Modifiers.held(in: sample.flags)
+        let names = ["ctrl", "alt", "shift", "cmd", "fn", "capslock"].flatMap { name in
+            held.filter { Modifiers.matches($0, name) }.sorted()
+        }
+        let mods = names.map { Self.symbol($0, english: english) }.joined(separator: " ")
+        modifiers = "mods=" + (mods.isEmpty ? (english ? "none" : "无") : mods)
+        let code = sample.code
+        let key = keyboard ? KeyMap.position(code) : ""
+        let direction: String
+        switch sample.type {
+        case .keyUp, .leftMouseUp, .rightMouseUp, .otherMouseUp: direction = "↑"
+        case .flagsChanged:
+            // A group flag alone cannot distinguish two simultaneously held sides.
+            let name = key.lowercased()
+            let group = name.hasPrefix("left") ? String(name.dropFirst(4))
+                : name.hasPrefix("right") ? String(name.dropFirst(5)) : name
+            if !["ctrl", "shift", "cmd", "alt", "fn"].contains(group) || (name != group && held.contains(group)) {
+                direction = "⇅"
+            } else {
+                direction = held.contains { $0.lowercased() == name } ? "↓" : "↑"
+            }
+        case .scrollWheel: direction = ""
+        default: direction = "↓"
+        }
+        switch direction {
+        case "↓": edge = english ? "↓ Down" : "↓ 按下"
+        case "↑": edge = english ? "↑ Up" : "↑ 抬起"
+        case "⇅": edge = english ? "⇅ Flags" : "⇅ 变化"
+        default: edge = ""
+        }
+        // macOS sets Fn on arrow events even without a physical Fn press.
+        // Keep the original flag in mods and flags, not in the shortcut title.
+        let arrow = keyboard && (123...126).contains(code)
+        let chord = sample.type == .flagsChanged ? [] : names.filter { !arrow || $0 != "fn" }
+            .map { Self.symbol($0, english: english, sides: false) }
+        let repeats = sample.count > 1 ? " ×\(sample.count)" : ""
+        let base: String
+        var metadata: String
+        if keyboard {
+            base = Self.symbol(key, english: english)
+            metadata = "keyCode=\(code)"
+        } else if sample.type == .scrollWheel {
+            base = english ? "Wheel" : "滚轮"
+            metadata = "scrollWheel"
+        } else {
+            base = "Mouse Button \(code &+ 1)"
+            metadata = "buttonNumber=\(code)"
+            if (0...2).contains(code) {
+                metadata += " · " + (english ? ["Left", "Right", "Middle"] : ["左键", "右键", "中键"])[code]
+            }
+        }
+        raw = metadata + " · flags=0x" + String(sample.flags.rawValue, radix: 16)
+        headline = (chord + [base]).joined(separator: " ") + repeats
+        rowKey = direction + "  " + headline
+        let status: (String, Tone)
+        var action = sample.decision.label(english)
+        var rowNumber = ""
+        var shortAction = ""
+        switch sample.decision {
+        case .rule(let trace, let shared):
+            let output = trace.isMedia ? (english ? trace.output : MediaKey.label(for: trace.output))
+                : trace.output.components(separatedBy: "+").map { Self.symbol($0, english: english) }.joined(separator: " ")
+            let name = trace.name.isEmpty ? "" : " " + trace.name
+            action = "#\(trace.index + 1)\(name) → \(output)"
+            status = shared ? (english ? "Already held" : "目标已按住", .amber) : (english ? "Remapped" : "已改键", .green)
+            rowNumber = "#\(trace.index + 1)  "
+            shortAction = " → \(output)"
+        case .gesture(let path, let target):
+            status = target.isEmpty ? (english ? "No match" : "未命中", .neutral) : (english ? "Gesture" : "手势命中", .green)
+            shortAction = " · " + path
+        case .sharedGesture(let path, _):
+            status = (english ? "Already held" : "目标已按住", .amber)
+            shortAction = " · " + path
+        case .pass:
+            status = (english ? "Passed" : "已放行", .neutral)
+            action = english ? "Original input passed through" : "原始输入已直接放行"
+        case .excluded:
+            status = (english ? "Excluded" : "已排除", .amber)
+            action = english ? "App excluded · passed through" : "前台应用已排除 · 原样放行"
+        case .submitted:
+            status = (english ? "Remote" : "已远控", .blue)
+        case .failed: status = (english ? "Rejected" : "提交失败", .red)
+        case .unsupported: status = (english ? "Unsupported" : "不支持", .red)
+        case .isolated: status = (english ? "Blocked" : "已拦截", .amber)
+        case .cancelled: status = (english ? "Cancelled" : "已取消", .amber)
+        case .shared: status = (english ? "Shared" : "共享目标", .amber)
+        case .marked: status = (english ? "Skipped" : "已跳过", .neutral)
+        case .recording: status = (english ? "Recorder" : "录制中", .blue)
+        case .pending: status = (english ? "Pending" : "待切换", .blue)
+        case .tracking: status = (english ? "Tracking" : "识别中", .blue)
+        case .hotkey: status = (english ? "Shortcut" : "快捷键", .blue)
+        case .scrollDeferred: status = (english ? "Queued" : "待处理", .blue)
+        case .replay: status = (english ? "Replayed" : "回放", .neutral)
+        case .reversed: status = (english ? "Reversed" : "已反转", .neutral)
+        }
+        (badge, tone) = status
+        outcome = Self.oneLine(action)
+        rowBadge = rowNumber + badge + shortAction
+    }
+}
+
+struct InspectorHUDControls {
+    let title: String
+    let pin: String
+    let pauseSymbol: String
+    let labels: [String]
+    let paused: Bool
+    let idle: String
+    let prompt: String
+
+    init(phase: InspectorSession.Phase, english: Bool) {
+        title = english ? "KeyArc Input Inspector" : "KeyArc 输入检测"
+        pin = english ? "Pinned · No focus" : "置顶不抢焦点"
+        paused = phase == .paused || phase == .interrupted
+        pauseSymbol = paused ? "play.fill" : "pause.fill"
+        labels = [paused ? (english ? "Resume" : "继续") : (english ? "Pause" : "暂停"),
+                  english ? "Clear history" : "清空历史", english ? "Close" : "关闭"]
+        idle = phase.startingUp ? (english ? "Starting…" : "正在启动…")
+            : paused ? (english ? "Paused" : "已暂停") : (english ? "Ready" : "监听中")
+        prompt = paused ? (english ? "Resume when input is available" : "输入可用后请手动继续")
+            : (english ? "Press a key or click a mouse button" : "按下键盘按键或点击鼠标按钮")
+    }
+}
+
+private extension InspectorHUDEntry.Tone {
+    var color: NSColor {
+        switch self {
+        case .neutral: return NSColor(srgbRed: 0.82, green: 0.86, blue: 0.91, alpha: 1)
+        case .green: return NSColor(srgbRed: 0.53, green: 0.94, blue: 0.67, alpha: 1)
+        case .amber: return NSColor(srgbRed: 1, green: 0.84, blue: 0.42, alpha: 1)
+        case .blue: return NSColor(srgbRed: 0.49, green: 0.83, blue: 0.99, alpha: 1)
+        case .red: return NSColor(srgbRed: 1, green: 0.61, blue: 0.61, alpha: 1)
+        }
+    }
+}
+
+// The view has no panel, tap or device dependencies. It can render a snapshot
+// of fictional rows in isolation. Only the controller owns the event buffer.
+final class InspectorHUDView: NSVisualEffectView {
+    private typealias Layout = InspectorHUDLayout
+    private typealias Tone = InspectorHUDEntry.Tone
+    private static let muted = NSColor(srgbRed: 0.70, green: 0.75, blue: 0.82, alpha: 1)
+    private static let light = NSColor.white.withAlphaComponent(0.065)
+    private final class Document: NSView { override var isFlipped: Bool { true } }
+    private final class Button: NSButton {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override var needsPanelToBecomeKey: Bool { false }
+    }
+
+    override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        // Text and decorative layers shouldn't eat drags on an inactive panel.
+        if hit === scroll || hit.isDescendant(of: scroll) { return hit }
+        for button in [pause, clear, closeButton] where hit === button || hit.isDescendant(of: button) {
+            return button
+        }
+        return self
+    }
+
+    private static func label(_ frame: NSRect, _ size: CGFloat, _ weight: NSFont.Weight = .regular,
+                              _ color: NSColor = .white, mono: Bool = false) -> NSTextField {
+        let field = NSTextField(labelWithString: "")
+        field.frame = frame
+        field.font = mono ? .monospacedSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)
+        field.textColor = color
+        field.maximumNumberOfLines = 1
+        field.lineBreakMode = .byTruncatingTail
+        return field
+    }
+
+    private static func tint(_ view: NSView, _ color: NSColor, radius: CGFloat = 0) {
+        view.wantsLayer = true
+        view.layer?.backgroundColor = color.cgColor
+        view.layer?.cornerRadius = radius
+        view.layer?.masksToBounds = true
+    }
+
+    private final class Pill: NSView {
+        let slot: NSRect
+        let text: NSTextField
+        init(_ slot: NSRect, size: CGFloat = 11) {
+            self.slot = slot
+            text = InspectorHUDView.label(.zero, size, .semibold)
+            super.init(frame: slot)
+            text.alignment = .center
+            text.lineBreakMode = .byTruncatingMiddle
+            addSubview(text)
+        }
+        required init?(coder: NSCoder) { nil }
+
+        func show(_ value: String, _ tone: Tone, right: Bool = true) {
+            isHidden = value.isEmpty
+            text.stringValue = value
+            guard !value.isEmpty else { return }
+            text.textColor = tone.color
+            let fit = text.intrinsicContentSize
+            let width = min(slot.width, ceil(fit.width) + 18)
+            frame = NSRect(x: right ? slot.maxX - width : slot.minX, y: slot.minY, width: width, height: slot.height)
+            text.frame = NSRect(x: 5, y: floor((slot.height - fit.height) / 2), width: width - 10, height: fit.height)
+            InspectorHUDView.tint(self, tone.color.withAlphaComponent(tone == .neutral ? 0.10 : 0.15), radius: slot.height / 2)
+        }
+    }
+
+    private final class Row {
+        let key = label(Layout.rowKey, 12, .semibold)
+        let badge = Pill(Layout.rowBadge, size: 10.5)
+        let origin = label(Layout.rowSource, 10.5, .regular, muted)
+        let app = label(Layout.rowApp, 10.5, .medium, muted)
+        let line = NSView(frame: NSRect(x: 3, y: Layout.rowHeight - 1, width: 327, height: 1))
+
+        init(in list: NSView, index: Int) {
+            key.lineBreakMode = .byTruncatingMiddle
+            app.alignment = .right
+            tint(line, light)
+            let container = Document(frame: NSRect(x: 0, y: CGFloat(index) * Layout.rowHeight,
+                                                    width: 331, height: Layout.rowHeight))
+            for view in [key, badge, origin, app, line] { container.addSubview(view) }
+            list.addSubview(container)
+        }
+
+        func show(_ entry: InspectorHUDEntry?) {
+            key.stringValue = entry?.rowKey ?? ""
+            badge.show(entry?.rowBadge ?? "", entry?.tone ?? .neutral)
+            origin.stringValue = entry?.rowSource ?? ""
+            app.stringValue = entry?.app ?? ""
+            line.isHidden = entry == nil
+        }
+    }
+
+    let pause: NSButton = Button()
+    let clear: NSButton = Button()
+    let closeButton: NSButton = Button()
+    private let title = label(Layout.title, 12.5, .semibold)
+    private let pin = Pill(Layout.pin, size: 10.5)
+    private let app = Pill(Layout.app)
+    private let status = Pill(Layout.status)
+    private let icon = NSImageView(frame: Layout.icon)
+    private let headline = label(Layout.headline, 22, .bold)
+    private let edge = label(Layout.edge, 12, .medium, Tone.neutral.color)
+    private let raw = label(Layout.raw, 11.5, .regular, Tone.neutral.color, mono: true)
+    private let mods = label(Layout.modifiers, 11.5, .regular, Tone.neutral.color, mono: true)
+    private let source = label(Layout.source, 11.5, .regular, muted)
+    private let outcome = label(Layout.outcome.insetBy(dx: 8, dy: 4), 12, .medium)
+    private let recent = label(Layout.recent, 11.5, .semibold, muted)
+    private let wheel = label(Layout.wheel.insetBy(dx: 5, dy: 1), 10.5, .medium)
+    private let wheelBackground = NSView(frame: Layout.wheel)
+    private let hint = label(Layout.hint, 10.5, .regular, muted)
+    private let scroll = NSScrollView(frame: Layout.scroll)
+    private let list = Document()
+    private var rows: [Row] = []
+
+    init() {
+        super.init(frame: Layout.frame)
+        appearance = NSAppearance(named: .darkAqua)
+        material = .hudWindow
+        blendingMode = .behindWindow
+        state = .active
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.masksToBounds = true
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor(srgbRed: 0.58, green: 0.64, blue: 0.72, alpha: 0.28).cgColor
+        let shade = NSView(frame: bounds)
+        Self.tint(shade, NSColor(srgbRed: 0.09, green: 0.105, blue: 0.135, alpha: 0.62))
+        let card = NSView(frame: Layout.card)
+        Self.tint(card, Self.light, radius: 9)
+        let result = NSView(frame: Layout.outcome)
+        Self.tint(result, Self.light, radius: 7)
+        Self.tint(wheelBackground, Self.light, radius: 8)
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        icon.contentTintColor = Tone.blue.color
+        edge.alignment = .right
+        headline.lineBreakMode = .byTruncatingMiddle
+        outcome.lineBreakMode = .byTruncatingMiddle
+        wheel.alignment = .center
+        wheel.lineBreakMode = .byTruncatingMiddle
+        hint.alignment = .center
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.automaticallyAdjustsContentInsets = false
+        list.frame.size = Layout.documentSize(0)
+        scroll.documentView = list
+        rows = (0..<20).map { Row(in: list, index: $0) }
+        for view in [shade, card, result, wheelBackground, title, pin, app, status, icon, headline, edge,
+                     raw, mods, source, outcome, recent, wheel, scroll, hint] { addSubview(view) }
+        for (button, rect) in zip([pause, clear, closeButton], Layout.controls) {
+            button.frame = rect
+            button.isBordered = false
+            button.setButtonType(.momentaryChange)
+            button.imagePosition = .imageOnly
+            button.refusesFirstResponder = true
+            button.contentTintColor = .white
+            Self.tint(button, Self.light, radius: 13)
+            addSubview(button)
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func configure(phase: InspectorSession.Phase, english: Bool) {
+        let controls = InspectorHUDControls(phase: phase, english: english)
+        title.font = .systemFont(ofSize: english ? 11.5 : 12.5, weight: .semibold)
+        title.stringValue = controls.title
+        pin.text.font = .systemFont(ofSize: english ? 9.75 : 10.5, weight: .semibold)
+        pin.show(controls.pin, .blue, right: false)
+        let symbols = [controls.pauseSymbol, "trash", "xmark"]
+        for (index, button) in [pause, clear, closeButton].enumerated() {
+            let symbol = symbols[index], text = controls.labels[index]
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: text)?
+                .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
+            button.toolTip = text
+            button.setAccessibilityLabel(text)
+        }
+        hint.stringValue = english ? "≈ HID inference · PID path · ANSI positions · No input text"
+            : "≈ HID 推断 · PID 路径核对 · ANSI 键位 · 不读取输入文本"
+    }
+
+    func showApp(_ value: String) {
+        if app.text.stringValue != value {
+            app.show(InspectorHUDEntry.oneLine(value), .neutral, right: false)
+        }
+    }
+
+    func show(_ entries: [InspectorHUDEntry], wheelSample: InspectorHUDEntry?,
+              phase: InspectorSession.Phase, english: Bool) {
+        // Entries are newest first. Always scrub unused labels, even when hidden.
+        let entries = phase.needsWatch ? entries : []
+        let wheelSample = phase.needsWatch ? wheelSample : nil
+        let latest = entries.first
+        let controls = InspectorHUDControls(phase: phase, english: english)
+        let paused = controls.paused
+        if !phase.needsWatch { showApp("") }
+        status.show(latest?.badge ?? controls.idle, latest?.tone ?? (paused ? .amber : .blue))
+        icon.image = NSImage(systemSymbolName: latest?.keyboard == false ? "computermouse.fill" : "keyboard",
+                             accessibilityDescription: nil)
+        icon.frame = Layout.icon.offsetBy(dx: 0, dy: latest == nil ? 22 : 0)
+        headline.frame = Layout.headline.offsetBy(dx: 0, dy: latest == nil ? 22 : 0)
+        headline.stringValue = latest?.headline ?? (paused ? (english ? "Input paused" : "检测已暂停")
+            : (english ? "Waiting for input" : "等待输入"))
+        let width = headline.frame.width
+        headline.font = .systemFont(ofSize: 22, weight: .bold)
+        if headline.intrinsicContentSize.width > width {
+            headline.font = .systemFont(ofSize: max(15, floor(22 * width / headline.intrinsicContentSize.width)), weight: .bold)
+        }
+        edge.stringValue = latest?.edge ?? ""
+        raw.stringValue = latest?.raw ?? ""
+        mods.stringValue = latest?.modifiers ?? ""
+        source.stringValue = latest?.source ?? ""
+        outcome.stringValue = latest?.outcome ?? controls.prompt
+        outcome.textColor = latest?.tone.color ?? Tone.neutral.color
+        recent.stringValue = (paused ? (english ? "Paused" : "已暂停") : (english ? "Recent" : "最近输入")) + "  \(entries.count)/20"
+        wheelBackground.isHidden = wheelSample == nil
+        wheel.stringValue = wheelSample?.wheelLabel ?? ""
+        wheel.textColor = wheelSample?.tone.color ?? .white
+        list.frame.size = Layout.documentSize(entries.count)
+        for (index, row) in rows.enumerated() { row.show(index < entries.count ? entries[index] : nil) }
+        if entries.isEmpty { list.scroll(.zero) }
+    }
+
+    func showFailure() { outcome.stringValue = L("监听未启动") }
+}
+
 final class InputInspector: NSObject, NSWindowDelegate {
     private final class Panel: NSPanel {
         override var canBecomeKey: Bool { false }
         override var canBecomeMain: Bool { false }
     }
 
-    private let panel = Panel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 458),
-                              styleMask: [.titled, .closable, .nonactivatingPanel],
+    private let panel = Panel(contentRect: InspectorHUDLayout.frame, styleMask: [.borderless, .nonactivatingPanel],
                               backing: .buffered, defer: true)
+    private let hud = InspectorHUDView()
     private let router: InputRouter
-    private let current = NSTextField(labelWithString: "")
-    private let key = NSTextField(labelWithString: "")
-    private let pointer = NSTextField(labelWithString: "")
-    private let wheel = NSTextField(labelWithString: "")
     private var wheelSample: InputSample?
-    private let hint = NSTextField(labelWithString: "")
-    private let pause = NSButton()
-    private let clear = NSButton()
-    private let scroll = NSScrollView()
-    // Flipped coordinates keep the newest five complete rows in the viewport
-    // as the document grows. Independent lines prevent long names or flags
-    // from wrapping over the actual routing decision.
-    private final class HistoryList: NSView {
-        override var isFlipped: Bool { true }
-    }
-    private let list = HistoryList()
-    private var labels: [[NSTextField]] = []
     private var history = InspectionBuffer()
     private let session: InspectorSession
     private var reading = false
@@ -366,51 +802,20 @@ final class InputInspector: NSObject, NSWindowDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.isMovableByWindowBackground = true
         panel.delegate = self
-        let content = panel.contentView!
-        for (view, y) in [(current, 432), (key, 407), (pointer, 387), (hint, 10)] {
-            view.frame = NSRect(x: 14, y: y, width: view === current ? 330 : 532, height: 21)
-            view.lineBreakMode = .byTruncatingTail
-            view.font = .systemFont(ofSize: view === hint ? 11 : 13, weight: view === current ? .semibold : .regular)
-            content.addSubview(view)
-        }
-        wheel.frame = NSRect(x: 14, y: 368, width: 532, height: 17)
-        wheel.font = .systemFont(ofSize: 11)
-        wheel.lineBreakMode = .byTruncatingTail
-        content.addSubview(wheel)
-        hint.textColor = .secondaryLabelColor
-        for (button, x) in [(pause, 346), (clear, 448)] {
-            button.frame = NSRect(x: x, y: 419, width: 99, height: 30)
-            button.bezelStyle = .rounded
-            button.target = self
-            button.action = button === clear ? #selector(clearRows) : #selector(togglePause)
-            content.addSubview(button)
-        }
-        scroll.frame = NSRect(x: 10, y: 39, width: 540, height: 326)
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.documentView = list
-        content.addSubview(scroll)
-        for index in 0..<20 {
-            let row = (0..<3).map { line -> NSTextField in
-                let label = NSTextField(labelWithString: "")
-                label.frame = NSRect(x: 7, y: index * 64 + 3 + line * 19, width: 506, height: 19)
-                label.font = .monospacedSystemFont(ofSize: 12, weight: line == 1 ? .medium : .regular)
-                label.textColor = line == 0 ? .secondaryLabelColor : .labelColor
-                label.lineBreakMode = line == 0 ? .byTruncatingTail : .byTruncatingMiddle
-                list.addSubview(label)
-                return label
-            }
-            labels.append(row)
-        }
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.contentView = hud
+        for button in [hud.pause, hud.clear, hud.closeButton] { button.target = self }
+        hud.pause.action = #selector(togglePause)
+        hud.clear.action = #selector(clearRows)
+        hud.closeButton.action = #selector(close)
         panel.center()
     }
 
     func relocate() {
         guard enabled, let frame = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
-        var rect = panel.frame
-        rect.origin.x = max(frame.minX, min(rect.minX, frame.maxX - rect.width))
-        rect.origin.y = max(frame.minY, min(rect.minY, frame.maxY - rect.height))
-        panel.setFrame(rect, display: true)
+        panel.setFrame(InspectorHUDLayout.clamped(panel.frame, to: frame), display: true)
     }
 
     private var visible: Bool {
@@ -426,8 +831,10 @@ final class InputInspector: NSObject, NSWindowDelegate {
         checkVisibility()
     }
 
-    func close() {
-        if enabled { panel.close() }
+    @objc func close() {
+        guard enabled else { return }
+        session.close()
+        panel.close()
     }
 
     func windowWillClose(_ notification: Notification) { session.close() }
@@ -439,7 +846,7 @@ final class InputInspector: NSObject, NSWindowDelegate {
     func listenerUpdated(_ running: Bool) {
         guard needsListener else { return }
         checkVisibility(listener: running)
-        if !running && session.phase == .interrupted { current.stringValue = L("监听未启动") }
+        if !running && session.phase == .interrupted { hud.showFailure() }
     }
 
     private func checkVisibility(listener: Bool? = nil) {
@@ -463,10 +870,7 @@ final class InputInspector: NSObject, NSWindowDelegate {
     func refreshLanguage() {
         english = AppText.selection.resolved() == .en
         panel.title = L("输入检测")
-        pause.title = (running || session.phase.startingUp) ? (english ? "Pause" : "暂停") : (english ? "Resume" : "继续")
-        clear.title = english ? "Clear" : "清空"
-        hint.stringValue = english ? "≈ inferred from HID · PID verified by path · ANSI key positions · no input text"
-            : "≈ 根据 HID 推断 · PID 按进程路径核对 · 仅显示 ANSI 键位，不读取输入文本"
+        hud.configure(phase: session.phase, english: english)
         render()
     }
 
@@ -490,13 +894,8 @@ final class InputInspector: NSObject, NSWindowDelegate {
     private func eraseHistory() {
         origins.removeAll()
         history.reset(active: running)
-        for row in labels { for label in row { label.stringValue = "" } }
-        list.scroll(.zero)
-        key.stringValue = ""
-        pointer.stringValue = ""
-        wheel.stringValue = ""
         wheelSample = nil
-        current.stringValue = ""
+        hud.showApp("")
         render()
     }
 
@@ -516,7 +915,7 @@ final class InputInspector: NSObject, NSWindowDelegate {
 
     private func display(_ batch: [InputSample]) {
         let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? "—"
-        if current.stringValue != app { current.stringValue = app }
+        hud.showApp(app)
         guard !batch.isEmpty else { return }
         for var sample in batch {
             if sample.type == .scrollWheel {
@@ -525,7 +924,6 @@ final class InputInspector: NSObject, NSWindowDelegate {
                 continue
             }
             history.append(sample)
-            (sample.keyboard ? key : pointer).stringValue = sample.description(english)
         }
         render()
         resolveOrigins()
@@ -557,29 +955,11 @@ final class InputInspector: NSObject, NSWindowDelegate {
     }
 
     private func render() {
-        if !enabled { return }
-        if session.phase.startingUp {
-            current.stringValue = english ? "Waiting for input…" : "正在等待输入监听…"
-        } else if !running {
-            current.stringValue = english ? "Paused · Resume when input is available" : "已暂停 · 输入可用后请手动继续"
+        func entry(_ sample: InputSample) -> InspectorHUDEntry {
+            let lookup = Lookup(source: sample.source, keyboard: sample.keyboard)
+            return InspectorHUDEntry(sample, detail: origins[lookup], english: english)
         }
-        list.frame.size = NSSize(width: 518, height: max(326, history.rows.count * 64))
-        func source(_ sample: InputSample) -> String {
-            let detail = origins[Lookup(source: sample.source, keyboard: sample.keyboard)]
-            let product = detail?.product.map { " · " + $0.prefix(18) } ?? ""
-            return (detail?.origin ?? .unknown).label(english) + product
-        }
-        if let sample = wheelSample {
-            wheel.stringValue = (english ? "Wheel ×" : "滚轮 ×") + String(sample.count)
-                + "  ·  " + source(sample) + "  ·  " + sample.app + "  ·  " + sample.decision.label(english)
-        }
-        for (index, sample) in history.rows.reversed().enumerated() {
-            let app = sample.app.prefix(20)
-            let outcome = sample.decision.label(english).components(separatedBy: .newlines).joined(separator: " ")
-            let row = labels[index]
-            row[0].stringValue = "\(app)  ·  \(source(sample))"
-            row[1].stringValue = sample.description(english)
-            row[2].stringValue = outcome
-        }
+        hud.show(history.rows.reversed().map(entry), wheelSample: wheelSample.map(entry),
+                 phase: session.phase, english: english)
     }
 }

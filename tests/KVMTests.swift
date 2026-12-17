@@ -30,6 +30,7 @@ enum KVMTests {
         try hotkeys()
         try extraButtons()
         try recoveryAndOwnership()
+        try inspectorHUD()
         try inspectorLifecycle()
         try stalledInspection()
         try recordingAcknowledgement()
@@ -1219,6 +1220,111 @@ extension KVMTests {
         try check(key(53, true, flags: .maskControl) != nil && revoked && key(53, false) != nil,
                   "Emergency route still takes precedence over cancellation")
         print("PASS untrusted recording isolation, mapped Escape cancellation and emergency priority")
+    }
+
+    static func inspectorHUD() throws {
+        // Same slots and presentation data used by the native HUD. No NSWindow,
+        // input listener, system text conversion or real sender lookup.
+        typealias Layout = InspectorHUDLayout
+        func slots(_ frames: [CGRect], in box: CGRect) throws {
+            for (index, frame) in frames.enumerated() {
+                try check(box.contains(frame) && !frame.isEmpty, "HUD slot inside its container")
+                for sibling in frames.prefix(index) {
+                    try check(frame.intersection(sibling).isEmpty, "HUD labels never overlap")
+                }
+            }
+        }
+        try check((340...380).contains(Layout.frame.width) && Layout.frame.height <= 450 &&
+                  Layout.controls.count == 3 && Layout.controls.allSatisfy { $0.width >= 24 && $0.height >= 24 },
+                  "Compact borderless HUD with three click targets")
+        try slots([Layout.title, Layout.pin, Layout.card, Layout.recent, Layout.wheel, Layout.scroll, Layout.hint]
+                  + Layout.controls, in: Layout.frame)
+        try slots([Layout.app, Layout.status, Layout.icon, Layout.headline, Layout.edge,
+                   Layout.raw, Layout.modifiers, Layout.source, Layout.outcome], in: Layout.card)
+        let row = CGRect(x: 0, y: 0, width: Layout.documentSize(20).width, height: Layout.rowHeight)
+        try slots([Layout.rowKey, Layout.rowBadge, Layout.rowSource, Layout.rowApp], in: row)
+        try check(Layout.scroll.height >= 5 * row.height && Layout.documentSize(20).height == 20 * row.height &&
+                  Layout.documentSize(5).height == Layout.scroll.height && row.width + 16 <= Layout.scroll.width,
+                  "Five whole rows above the fold, twenty scrollable, scroller outside text")
+        let screen = CGRect(x: -800, y: 40, width: 800, height: 500)
+        let distant = Layout.frame.offsetBy(dx: 1500, dy: -900)
+        try check(screen.contains(Layout.clamped(distant, to: screen)), "Panel returns to the smaller display")
+        print("PASS HUD geometry, title controls, primary card, five complete rows, scroll clearance and relocation")
+
+        for phase: InspectorSession.Phase in [.waitingForVisibility, .starting, .running, .paused, .interrupted] {
+            let zh = InspectorHUDControls(phase: phase, english: false)
+            let en = InspectorHUDControls(phase: phase, english: true)
+            let active = phase.webState["starting"] == true || phase.webState["running"] == true
+            try check(zh.labels == [active ? "暂停" : "继续", "清空历史", "关闭"] &&
+                      en.labels == [active ? "Pause" : "Resume", "Clear history", "Close"] &&
+                      en.pauseSymbol == (active ? "pause.fill" : "play.fill") && en.paused != active &&
+                      zh.title == "KeyArc 输入检测" && zh.pin == "置顶不抢焦点" && en.pin.contains("No focus"),
+                      "Bilingual first-click controls and native/web state agree")
+        }
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: 123, keyDown: true)!
+        event.flags = Modifiers.replacing([], with: Set(["leftCtrl"]))
+        var key = InputSample(event, type: .keyDown, app: "Finder")!
+        func entry(_ sample: InputSample, _ english: Bool = false) -> InspectorHUDEntry {
+            InspectorHUDEntry(sample, detail: .init(origin: sample.keyboard ? .keyboard : .mouse, product: "Demo"),
+                              english: english)
+        }
+        let left = entry(key)
+        try check(left.headline == "⌃ ←" && left.edge == "↓ 按下" && left.raw.contains("keyCode=123") &&
+                  left.raw.contains("flags=0x") && left.modifiers == "mods=左⌃" && left.source.contains("Demo") &&
+                  left.tone == .neutral && left.app == "Finder", "ANSI symbols, side, raw metadata and inferred device")
+        for code in 123...126 {
+            let arrow = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)!
+            arrow.flags = CGEventFlags(rawValue: 0xa40001)
+            let raw = entry(InputSample(arrow, type: .keyDown, app: "Finder")!, true)
+            try check(raw.headline == "⌃ " + ["←", "→", "↓", "↑"][code - 123] &&
+                      raw.raw.hasSuffix("flags=0xa40001") && raw.modifiers == "mods=L⌃ fn" && !raw.rowKey.contains("fn"),
+                      "Implicit Fn stays in raw metadata without claiming a physical Fn press")
+        }
+        key.count = 7
+        try check(entry(key, true).rowKey == "↓  ⌃ ← ×7", "Repeats stay grouped")
+        let right = CGEvent(keyboardEventSource: nil, virtualKey: 54, keyDown: false)!
+        right.flags = Modifiers.replacing([], with: Set(["leftCmd"]))
+        let flags = InputSample(right, type: .flagsChanged, app: "Test")!
+        try check(entry(flags, true).headline == "R⌘" && entry(flags, true).edge == "↑ Up" &&
+                  entry(flags, true).modifiers == "mods=L⌘", "One side can release while the other stays down")
+        print("PASS HUD English and Chinese control state, keyboard symbols, side releases and repeat count")
+
+        let mouse = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown, mouseCursorPosition: .zero, mouseButton: .center)!
+        mouse.flags = []
+        mouse.setIntegerValueField(.mouseEventButtonNumber, value: 3)
+        var button = InputSample(mouse, type: .otherMouseDown, app: "Browser")!
+        button.decision = .rule(RuleTrace(index: 2, name: "浏览器后退", output: .key("cmd+[")), shared: false)
+        let shown = entry(button)
+        try check(shown.headline == "Mouse Button 4" && shown.raw.contains("buttonNumber=3") &&
+                  shown.badge == "已改键" && shown.tone == .green && shown.outcome == "#3 浏览器后退 → ⌘ [" &&
+                  shown.rowBadge.hasPrefix("#3") && entry(button, true).rowBadge == "#3  Remapped → ⌘ [", "Plan C side-button example")
+        button.decision = .rule(RuleTrace(index: 7, name: "long\n" + String(repeating: "n", count: 180),
+                                          output: .media("PLAY")), shared: false)
+        try check(!entry(button).outcome.contains("\n") && entry(button).outcome.hasSuffix("播放 / 暂停") &&
+                  entry(button, true).rowBadge.hasSuffix("PLAY"), "Long notes cannot create extra lines or hide row actions")
+        for (kind, name): (CGEventType, String) in [(.leftMouseUp, "左键"), (.rightMouseUp, "右键")] {
+            let up = entry(InputSample(mouse, type: kind, app: "Browser")!)
+            try check(up.edge == "↑ 抬起" && up.raw.contains(name), "Left/right buttons retain true up edges")
+        }
+        for (decision, tone): (InputDecision, InspectorHUDEntry.Tone) in [
+            (.excluded, .amber), (.pass, .neutral), (.submitted, .blue), (.marked, .neutral),
+            (.failed, .red), (.unsupported, .red), (.gesture("→", ""), .neutral), (.gesture("←", "#4 Back"), .green)
+        ] {
+            button.decision = decision
+            try check(entry(button).tone == tone && !entry(button, true).outcome.isEmpty, "Actual decision drives both layouts")
+        }
+        let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 1, wheel2: 0, wheel3: 0)!
+        wheel.flags = []
+        var buffer = InspectionBuffer()
+        buffer.reset(active: true)
+        buffer.append(button)
+        for _ in 0..<8 { buffer.append(InputSample(wheel, type: .scrollWheel, app: "Browser")!) }
+        try check(buffer.rows.count == 1 && entry(buffer.rows[0]).headline == "Mouse Button 4",
+                  "Merged wheel count never replaces the key card")
+        let wheelEntry = entry(buffer.drain().last!, true)
+        try check(wheelEntry.source.contains("Demo") && wheelEntry.wheelLabel == "Wheel ×8 · Mouse ≈ · Browser · Passed",
+                  "Wheel badge preserves the app and decision without repeating the product name")
+        print("PASS HUD side buttons, raw numbers, action labels, decision colors, mouse edges and wheel isolation")
     }
 
     static func inspectorLifecycle() throws {
