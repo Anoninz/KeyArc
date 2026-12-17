@@ -54,16 +54,6 @@
 .kvm-fields { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
 .kvm-fields label { display: grid; gap: 4px; }
 .kvm-fields input[type="number"] { width: 6em; }
-  .nav-badge {
-    margin-inline-start: auto;
-    flex: none;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--attention);
-  }
-  .nav-badge[data-state="active"] { background: var(--success); }
-  .nav-badge[data-state="todo"] { background: var(--muted); }
   .kvm-guide { display: grid; gap: 12px; padding: 14px 16px; }
   .kvm-guide-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
   .kvm-conflict { display: grid; gap: 6px; padding: 12px; border-radius: 9px; background: var(--subtle); overflow-wrap: anywhere; }
@@ -577,7 +567,7 @@
       <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M6 10h12M12 3v7"/></svg>鼠标设置
     </button>
     <button type="button" class="nav-button" data-page="sharing" hidden>
-      <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 20h8m-4-3v3M7 11h10m-3-3 3 3-3 3"/></svg>设备共享<span id="sharing-badge" class="nav-badge" hidden></span>
+      <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 20h8m-4-3v3M7 11h10m-3-3 3 3-3 3"/></svg>设备共享
     </button>
     <button type="button" class="nav-button" data-page="about">
       <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5m0-8h.01"/></svg>关于
@@ -3150,15 +3140,6 @@
     if (!ready || kvmGuideExpanded) {
       steps.forEach((step, index) => card.append(
         kvmGuideStep(index + 1, step.title, step.state, step.lines, step.actions ?? [])));
-    }
-    const badge = $("#sharing-badge");
-    if (badge) {
-      const attention = enabled && (!permission || abnormal);
-      badge.hidden = !enabled;
-      badge.dataset.state = attention ? "attention" : ready ? "active" : "todo";
-      badge.title = t(attention ? "需要处理" : ready ? "初始化完成" : "待配对");
-      badge.setAttribute("role", "img");
-      badge.setAttribute("aria-label", badge.title);
     }
   }
 

@@ -105,7 +105,6 @@ console.log("PASS logical screen sizing, snapping, seams, overlap and saveLayout
 
 assert.doesNotMatch(page, /\.innerHTML\s*=/, "The editor never assigns innerHTML");
 assert.match(page, /id="kvm-guide-card" class="settings-card kvm-guide"/);
-assert.match(page, /id="sharing-badge" class="nav-badge" hidden/);
 assert.match(page, /function drawKVMGuide\(/);
 assert.match(page, /function kvmGuideStep\(/);
 assert.match(page, /drawKVMGuide\(kvm, cfg\);/);
@@ -178,7 +177,7 @@ const untranslated = copy.filter((source) => !(source in english));
 assert.deepEqual(untranslated, [], `Missing English copy: ${untranslated.join(" | ")}`);
 for (const source of ["设备共享尚未开启，开启后将自动搜索同一局域网内已开启共享的设备。",
   "正在搜索同一局域网内已开启“设备共享”的设备……若未出现，请确认对方也已开启共享且允许本地网络/专用网络防火墙，或直接用下方手动 IP 配对。",
-  "打开输入权限引导", "需要处理", "待配对", "初始化准备", "初始化完成"]) {
+  "打开输入权限引导", "需要处理", "初始化准备", "初始化完成"]) {
   assert.ok(english[source], `The setup guide translation exists: ${source}`);
 }
 console.log("PASS setup guide markup, scenario copy, and complete English translations");
