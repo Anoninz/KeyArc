@@ -569,6 +569,9 @@
     <button type="button" class="nav-button" data-page="sharing" hidden>
       <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 20h8m-4-3v3M7 11h10m-3-3 3 3-3 3"/></svg>设备共享
     </button>
+    <button type="button" class="nav-button" data-page="inspector" hidden>
+      <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M6 12h3l2-4 2 8 2-4h3"/></svg>输入检测
+    </button>
     <button type="button" class="nav-button" data-page="about">
       <svg class="nav-symbol" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5m0-8h.01"/></svg>关于
     </button>
@@ -591,7 +594,6 @@
         <h1 id="rules-title" tabindex="-1">键盘设置</h1>
         <p id="status" class="hint" role="status"></p>
       </div>
-      <button id="rules-input-inspector" class="edit" type="button" aria-pressed="false" hidden>输入检测</button>
     </header>
 
     <section class="settings-group" aria-label="键盘改键开关">
@@ -640,7 +642,6 @@
   <section class="page" id="mouse-page" aria-labelledby="mouse-title" hidden>
     <header class="page-header">
       <h1 id="mouse-title" tabindex="-1">鼠标设置</h1>
-      <button id="mouse-input-inspector" class="edit" type="button" aria-pressed="false" hidden>输入检测</button>
     </header>
     <section id="mouse-remap-group" class="settings-group" aria-labelledby="mouse-remap-title" hidden>
       <h2 id="mouse-remap-title">鼠标按键改键</h2>
@@ -857,6 +858,27 @@
       <div class="setting-row"><span id="kvm-receive-display" class="hint"></span><button id="kvm-doctor" type="button">刷新诊断</button></div>
       <pre id="kvm-diagnostics" class="kvm-diagnostics"></pre>
     </details>
+  </section>
+  <section class="page" id="inspector-page" aria-labelledby="inspector-title" hidden>
+    <header class="page-header">
+      <h1 id="inspector-title" tabindex="-1">输入检测</h1>
+    </header>
+    <div class="settings-card">
+      <div class="setting-row">
+        <div class="setting-copy">
+          <label class="field-title" for="input-inspector-enabled">显示输入检测浮窗</label>
+          <p class="hint" id="input-inspector-status" role="status"></p>
+        </div>
+        <label class="toggle">
+          <input type="checkbox" id="input-inspector-enabled" role="switch" aria-describedby="input-inspector-status" disabled>
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+      </div>
+    </div>
+    <div class="panel">
+      <p>检测窗口会在其他应用上方保持显示，方便查看键盘和鼠标按键、左右修饰键、事件来源、处理结果以及最近记录。</p>
+      <p class="hint">只显示键位和事件信息，不解析输入文本。最近记录只保存在内存中，不写入磁盘。</p>
+    </div>
   </section>
   <section class="page" id="settings-page" aria-labelledby="settings-title" hidden>
     <header class="page-header"><h1 id="settings-title" tabindex="-1">通用</h1></header>
@@ -1248,8 +1270,11 @@
   const naturalKeyOrder = new Intl.Collator(undefined, { numeric: true });
   let model;
   let appState;
-  const pagesFor = state => Array.isArray(state?.capabilities?.pages)
-    ? state.capabilities.pages : ["rules", "mouse", "settings", "about"];
+  function pagesFor(state) {
+    const pages = state?.capabilities?.pages;
+    if (!Array.isArray(pages)) return ["rules", "mouse", "settings", "about"];
+    return hasCapability("inputInspector", state) ? pages : pages.filter(page => page !== "inspector");
+  }
   const onWindows = () => appState?.kvm?.platform === "windows";
   let index;
   let allowExtraTouched = false;
@@ -1292,15 +1317,20 @@
     return [...rule.modifiers.map(mod => t(modifierLabels[mod] ?? mod)), mouseButtonLabel(rule.buttonNumber)].join(" + ");
   }
 
-  function renderMouseFeatures(state, busy, languageChanged) {
-    const showInspector = hasCapability("inputInspector", state);
-    for (const id of ["#rules-input-inspector", "#mouse-input-inspector"]) {
-      const button = $(id);
-      button.hidden = !showInspector;
-      button.disabled = busy || !showInspector;
-      button.setAttribute("aria-pressed", String(showInspector && state.inputInspector?.enabled === true));
-    }
+  function renderInputInspector(state, available, busy) {
+    const enabled = available && state.inputInspector?.enabled === true;
+    const toggle = $("#input-inspector-enabled");
+    toggle.checked = enabled;
+    toggle.disabled = !available || busy;
+    const status = $("#input-inspector-status");
+    const message = !available ? ""
+      : !enabled ? t("检测已关闭")
+      : state.inputInspector.starting === true ? t("正在准备")
+      : state.inputInspector.running === true ? t("检测中") : t("检测已暂停");
+    if (status.textContent !== message) status.textContent = message;
+  }
 
+  function renderMouseFeatures(state, busy, languageChanged) {
     const visible = hasCapability("mouseButtonRemap", state);
     $("#mouse-remap-group").hidden = !visible;
     if (!visible) {
@@ -1497,14 +1527,6 @@
     };
     return writeMouseRule("saveMouseRule", { mouseRule });
   };
-
-  for (const id of ["#rules-input-inspector", "#mouse-input-inspector"]) {
-    $(id).onclick = () => {
-      if (hasCapability("inputInspector")) {
-        return runAction("setInputInspector", { enabled: appState.inputInspector?.enabled !== true });
-      }
-    };
-  }
 
   let nextMouseSourceSession = 0;
   let mouseSourceSession;
@@ -3316,13 +3338,15 @@
       if (hadMouseRemap) stopShortcutRecording?.();
       endMouseSource();
       recorder?.end();
-      for (const page of ["rules", "settings", "mouse", "about", "sharing"]) $(`#${page}-page`).hidden = state.page !== page;
+      for (const page of ["rules", "settings", "mouse", "about", "sharing", "inspector"]) $(`#${page}-page`).hidden = state.page !== page;
       for (const button of document.querySelectorAll(".nav-button")) {
         if (button.dataset.page === state.page) button.setAttribute("aria-current", "page");
         else button.removeAttribute("aria-current");
       }
       $("main").scrollTop = 0;
     }
+    const busy = state.choosingFolder || runningAction;
+    renderInputInspector(state, pages.includes("inspector"), busy);
     if (pages.includes("sharing")) renderKVM(state.kvm, pageChanged || languageChanged);
     if (!pages.includes("rules")) {
       renderMouseFeatures(state, true, languageChanged);
@@ -3345,7 +3369,6 @@
     model = state.rules;
     gestureModel = state.gestures;
     const waitingForCreation = Boolean(state.pendingFolder);
-    const busy = state.choosingFolder || runningAction;
     const hasRules = model.hasActiveRules ?? model.rules.some((rule) => rule.enabled !== false);
     const remapping = state.remapping;
     if (!runningAction) {
@@ -3458,6 +3481,7 @@
   async function runAction(action, fields = {}, successMessage = "") {
     if (!action || runningAction) return;
     if (action === "navigate" && !pagesFor(appState).includes(fields.page)) return;
+    if (action === "setInputInspector" && (appState?.page !== "inspector" || !pagesFor(appState).includes("inspector"))) return;
     if (action === "navigate" && fields.page !== appState?.page) endMouseSource();
     if (["setMouseRuleEnabled", "setMouseButtonRemap"].includes(action) && !hasCapability("mouseButtonRemap")) return;
     runningAction = true;
@@ -3526,6 +3550,7 @@
   $("#import-rules").onclick = () => runAction("importRules", { path: model.path, revision: model.revision });
   $("#app-language").onchange = (event) => runAction("setLanguage", { language: event.target.value });
   $("#remapping-enabled").onchange = (event) => runAction(event.target.checked ? "enable" : "pause");
+  $("#input-inspector-enabled").onchange = event => runAction("setInputInspector", { enabled: event.target.checked });
   $("#reverse-mouse-scroll").onchange = (event) => runAction("setReverseMouseScroll", { enabled: event.target.checked });
   $("#mouse-gestures-enabled").onchange = (event) => runAction("setMouseGestures", { enabled: event.target.checked });
   $("#show-gesture-overlay").onchange = (event) => runAction("setGestureOverlay", { enabled: event.target.checked });

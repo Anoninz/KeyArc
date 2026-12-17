@@ -205,6 +205,107 @@ struct InspectionBuffer {
     }
 }
 
+// Main-thread lifecycle. Opening a window, requesting a listener and actually
+// observing input are separate steps. Only an explicit open/resume can arm it.
+final class InspectorSession {
+    enum Phase {
+        case closed, waitingForVisibility, starting, running, paused, interrupted
+
+        var startingUp: Bool { self == .waitingForVisibility || self == .starting }
+        var webState: [String: Bool] {
+            ["enabled": self != .closed, "running": self == .running, "starting": startingUp]
+        }
+        var needsListener: Bool { self == .starting || self == .running }
+        var needsWatch: Bool { self != .closed && self != .interrupted }
+    }
+
+    private let router: InputRouter
+    private(set) var phase = Phase.closed
+    private(set) var epoch: UInt64 = 0
+    private(set) var timer: Timer?
+    var tick: (() -> Void)?
+    var changed: ((Phase) -> Void)?
+
+    init(router: InputRouter) { self.router = router }
+
+    deinit {
+        timer?.invalidate()
+        if router.inspecting(epoch) { router.inspect(false) }
+    }
+
+    private func move(to next: Phase) {
+        guard phase != next else { return }
+        let previous = phase
+        phase = next
+        if previous == .running || next == .running {
+            epoch = router.inspect(next == .running)
+        }
+        if phase.needsWatch {
+            if timer == nil {
+                let heartbeat = Timer(timeInterval: 0.08, repeats: true) { [weak self] timer in
+                    guard let self, self.timer === timer else { return }
+                    self.tick?()
+                }
+                timer = heartbeat
+                RunLoop.main.add(heartbeat, forMode: .common)
+            }
+        } else {
+            timer?.invalidate()
+            timer = nil
+        }
+        changed?(previous)
+    }
+
+    func open() {
+        if phase == .closed { move(to: .waitingForVisibility) }
+    }
+
+    func close() { move(to: .closed) }
+
+    func suspend() {
+        if phase != .closed { move(to: .interrupted) }
+    }
+
+    func pause() {
+        if phase.needsListener || phase == .waitingForVisibility { move(to: .paused) }
+    }
+
+    func resume(visible: Bool, permitted: Bool) {
+        guard phase == .paused || phase == .interrupted else { return }
+        guard visible && permitted else { suspend(); return }
+        move(to: .starting)
+    }
+
+    func check(visible: Bool, permitted: Bool, listener: Bool? = nil) {
+        guard phase.needsWatch else { return }
+        guard permitted else { suspend(); return }
+        guard visible else {
+            // Initial occlusion is asynchronous. After capture has started,
+            // losing visibility clears everything and requires manual resume.
+            if phase != .waitingForVisibility { suspend() }
+            return
+        }
+        switch phase {
+        case .waitingForVisibility:
+            move(to: .starting)
+        case .starting:
+            // A short host refresh timeout is not a failed tap installation.
+            // AppDelegate retries on the owner and reports the applied result.
+            if router.stalled { suspend() }
+            else if let listener { move(to: listener && router.healthy ? .running : .interrupted) }
+        case .running:
+            if listener == false || !router.healthy || !router.inspecting(epoch) { suspend() }
+        default: break
+        }
+    }
+
+    func resetBuffer() {
+        guard phase == .running else { return }
+        guard router.inspecting(epoch) else { suspend(); return }
+        epoch = router.inspect(true)
+    }
+}
+
 final class InputInspector: NSObject, NSWindowDelegate {
     private final class Panel: NSPanel {
         override var canBecomeKey: Bool { false }
@@ -233,9 +334,7 @@ final class InputInspector: NSObject, NSWindowDelegate {
     private let list = HistoryList()
     private var labels: [[NSTextField]] = []
     private var history = InspectionBuffer()
-    private var timer: Timer?
-    private var generation = 0
-    private var captureEpoch: UInt64 = 0
+    private let session: InspectorSession
     private var reading = false
     private var resolving = false
     private struct Lookup: Hashable {
@@ -244,19 +343,25 @@ final class InputInspector: NSObject, NSWindowDelegate {
     }
     private var origins: [Lookup: InputOrigin.Detail] = [:]
     private var english = false
-    private(set) var running = false
-    private(set) var enabled = false
-    var changed: (() -> Void)?
+    private var running: Bool { session.phase == .running }
+    var webState: [String: Bool] { session.phase.webState }
+    var enabled: Bool { session.phase != .closed }
+    var needsListener: Bool { session.phase.needsListener }
+    var changed: ((_ listenerChanged: Bool, _ stateChanged: Bool) -> Void)?
     var permitted: () -> Bool = { false }
 
     init(router: InputRouter) {
         self.router = router
+        session = InspectorSession(router: router)
         super.init()
+        session.tick = { [weak self] in self?.tick() }
+        session.changed = { [weak self] previous in self?.phaseChanged(from: previous) }
         panel.isReleasedWhenClosed = false
+        panel.animationBehavior = .none
         panel.isRestorable = false
         panel.sharingType = .none
-        panel.hidesOnDeactivate = false
         panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.isMovableByWindowBackground = true
@@ -308,99 +413,83 @@ final class InputInspector: NSObject, NSWindowDelegate {
         panel.setFrame(rect, display: true)
     }
 
-    private var visible: Bool { panel.isVisible && panel.occlusionState.contains(.visible) && !NSApp.isHidden }
+    private var visible: Bool {
+        panel.isVisible && !panel.isMiniaturized && panel.alphaValue > 0
+            && panel.occlusionState.contains(.visible) && !NSApp.isHidden
+    }
 
     func open() {
         guard !enabled else { return }
-        enabled = true
-        let token = generation
+        session.open()
         relocate()
         panel.orderFrontRegardless()
-        refreshLanguage()
-        // WindowServer may publish the initial occlusion state one turn later.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.enabled, self.generation == token else { return }
-            if self.visible { self.start() } else { self.close() }
-        }
-    }
-
-    func refreshLanguage() {
-        english = AppText.selection.resolved() == .en
-        panel.title = L("输入检测")
-        pause.title = running ? (english ? "Pause" : "暂停") : (english ? "Resume" : "继续")
-        clear.title = english ? "Clear" : "清空"
-        hint.stringValue = english ? "≈ inferred from HID · PID verified by path · ANSI key positions · no input text"
-            : "≈ 根据 HID 推断 · PID 按进程路径核对 · 仅显示 ANSI 键位，不读取输入文本"
-        render()
-    }
-
-    private func start() {
-        guard enabled && visible && permitted() else { suspend(); return }
-        running = true
-        changed?()
-        guard running && router.isRunning else {
-            suspend()
-            current.stringValue = L("监听未启动")
-            return
-        }
-        captureEpoch = router.inspect(true)
-        if !history.active { history.reset(active: true) }
-        refreshLanguage()
-        watch()
-    }
-
-    private func watch() {
-        guard timer == nil else { return }
-        let heartbeat = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in self?.tick() }
-        timer = heartbeat
-        RunLoop.main.add(heartbeat, forMode: .common)
+        checkVisibility()
     }
 
     func close() {
         if enabled { panel.close() }
     }
 
-    func windowWillClose(_ notification: Notification) {
-        enabled = false
-        suspend()
-        changed?()
+    func windowWillClose(_ notification: Notification) { session.close() }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) { checkVisibility() }
+
+    func suspend() { session.suspend() }
+
+    func listenerUpdated(_ running: Bool) {
+        guard needsListener else { return }
+        checkVisibility(listener: running)
+        if !running && session.phase == .interrupted { current.stringValue = L("监听未启动") }
     }
 
-    func windowDidChangeOcclusionState(_ notification: Notification) {
-        if enabled && !visible && (running || timer != nil) { suspend() }
+    private func checkVisibility(listener: Bool? = nil) {
+        guard session.phase.needsWatch else { return }
+        session.check(visible: visible, permitted: permitted(), listener: listener)
     }
 
-    func suspend() {
-        let notify = running
-        running = false
-        timer?.invalidate()
-        timer = nil
-        clearRows()
+    private func phaseChanged(from previous: InspectorSession.Phase) {
+        let phase = session.phase
+        reading = false
+        resolving = false
+        if !phase.needsWatch {
+            eraseHistory()
+        }
+        if running && !history.active { history.reset(active: true) }
         if enabled { refreshLanguage() }
-        if notify && enabled { changed?() }
+        // The host can synchronously report the listener result here.
+        changed?(previous.needsListener != phase.needsListener, previous.webState != phase.webState)
+    }
+
+    func refreshLanguage() {
+        english = AppText.selection.resolved() == .en
+        panel.title = L("输入检测")
+        pause.title = (running || session.phase.startingUp) ? (english ? "Pause" : "暂停") : (english ? "Resume" : "继续")
+        clear.title = english ? "Clear" : "清空"
+        hint.stringValue = english ? "≈ inferred from HID · PID verified by path · ANSI key positions · no input text"
+            : "≈ 根据 HID 推断 · PID 按进程路径核对 · 仅显示 ANSI 键位，不读取输入文本"
+        render()
     }
 
     @objc private func togglePause() {
-        if running {
-            running = false
-            captureEpoch = router.inspect(false)
-            reading = false
-            generation += 1
-            resolving = false
-            refreshLanguage()
-            changed?()
-            // Retain visible history on manual pause, still guard privacy.
-        } else { start() }
+        if session.phase == .paused || session.phase == .interrupted {
+            session.resume(visible: visible, permitted: permitted())
+        } else {
+            checkVisibility()
+            session.pause()
+        }
     }
 
     @objc private func clearRows() {
-        if running && !router.inspecting(captureEpoch) { suspend(); return }
-        captureEpoch = router.inspect(running)
+        checkVisibility()
+        session.resetBuffer()
         reading = false
-        generation += 1
         resolving = false
+        eraseHistory()
+    }
+
+    private func eraseHistory() {
         origins.removeAll()
-        history.reset(active: true)
+        history.reset(active: running)
         for row in labels { for label in row { label.stringValue = "" } }
         list.scroll(.zero)
         key.stringValue = ""
@@ -412,16 +501,15 @@ final class InputInspector: NSObject, NSWindowDelegate {
     }
 
     private func tick() {
-        guard enabled && visible && permitted() else { suspend(); return }
-        guard running else { return }
-        guard router.healthy && router.inspecting(captureEpoch) else { suspend(); return }
-        guard !reading else { return }
+        checkVisibility()
+        guard running, !reading else { return }
         reading = true
-        let token = generation
-        router.readSamples(captureEpoch) { [weak self] batch in
-            guard let self, self.generation == token, self.running else { return }
+        let token = session.epoch
+        router.readSamples(token) { [weak self] batch in
+            guard let self, self.session.epoch == token, self.running else { return }
             self.reading = false
-            guard let batch, self.visible && self.permitted() && self.router.healthy else { self.suspend(); return }
+            self.checkVisibility()
+            guard self.running, let batch else { self.suspend(); return }
             self.display(batch)
         }
     }
@@ -451,13 +539,14 @@ final class InputInspector: NSObject, NSWindowDelegate {
         let missing = Set(all.map { Lookup(source: $0.source, keyboard: $0.keyboard) })
             .filter { origins[$0] == nil }
         guard !missing.isEmpty else { return }
-        let token = generation
+        let token = session.epoch
         resolving = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let found = missing.map { ($0, InputOrigin.resolve($0.source, keyboard: $0.keyboard)) }
             DispatchQueue.main.async {
-                guard let self, self.generation == token, self.running else { return }
-                guard self.visible && self.permitted() && self.router.healthy && self.router.inspecting(self.captureEpoch) else { self.suspend(); return }
+                guard let self, self.session.epoch == token, self.running else { return }
+                self.checkVisibility()
+                guard self.running else { return }
                 self.resolving = false
                 if self.origins.count + found.count > 64 { self.origins.removeAll() }
                 for (key, value) in found { self.origins[key] = value }
@@ -469,7 +558,9 @@ final class InputInspector: NSObject, NSWindowDelegate {
 
     private func render() {
         if !enabled { return }
-        if !running {
+        if session.phase.startingUp {
+            current.stringValue = english ? "Waiting for input…" : "正在等待输入监听…"
+        } else if !running {
             current.stringValue = english ? "Paused · Resume when input is available" : "已暂停 · 输入可用后请手动继续"
         }
         list.frame.size = NSSize(width: 518, height: max(326, history.rows.count * 64))

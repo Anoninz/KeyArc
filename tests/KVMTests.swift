@@ -30,6 +30,7 @@ enum KVMTests {
         try hotkeys()
         try extraButtons()
         try recoveryAndOwnership()
+        try inspectorLifecycle()
         try stalledInspection()
         try recordingAcknowledgement()
         try shortcutAndPermissionTimeouts()
@@ -1218,6 +1219,160 @@ extension KVMTests {
         try check(key(53, true, flags: .maskControl) != nil && revoked && key(53, false) != nil,
                   "Emergency route still takes precedence over cancellation")
         print("PASS untrusted recording isolation, mapped Escape cancellation and emergency priority")
+    }
+
+    static func inspectorLifecycle() throws {
+        // Run the panel's real state transitions and timer without creating an
+        // NSApplication, a window or a system tap.
+        let router = InputRouter(testing: true)
+        let session = InspectorSession(router: router)
+        let off = ["enabled": false, "starting": false, "running": false]
+        let pending = ["enabled": true, "starting": true, "running": false]
+        let active = ["enabled": true, "starting": false, "running": true]
+        let paused = ["enabled": true, "starting": false, "running": false]
+        var states: [[String: Bool]] = []
+        var listenerChanges: [Bool] = []
+        var ticks = 0
+        session.tick = { ticks += 1 }
+        session.changed = { [weak session] previous in
+            guard let phase = session?.phase else { return }
+            if previous.webState != phase.webState { states.append(phase.webState) }
+            if previous.needsListener != phase.needsListener { listenerChanges.append(phase.needsListener) }
+        }
+        func sample() {
+            for down in [true, false] {
+                let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)!
+                event.flags = []
+                _ = router.route(event, type: event.type)
+            }
+        }
+        func checkPanel(_ visible: Bool = true, permitted: Bool = true, listener: Bool? = nil) {
+            session.check(visible: visible, permitted: permitted, listener: listener)
+        }
+        try check(session.phase.webState == off && session.timer == nil, "Closed by default")
+        session.open()
+        let first = session.timer!
+        for _ in 0..<12 {
+            session.open()
+            checkPanel(false)
+            first.fire()
+            sample()
+        }
+        try check(states == [pending] && listenerChanges.isEmpty && session.timer === first &&
+                  ticks == 12 && router.samples() == nil, "Late initial visibility never closes the panel or collects")
+        checkPanel()
+        for _ in 0..<4 { checkPanel() }
+        sample()
+        try check(states == [pending] && listenerChanges == [true] && router.samples() == nil,
+                  "A pending listener refresh does not report a pause or start sampling")
+        checkPanel(listener: true)
+        let epoch = session.epoch
+        for _ in 0..<4 { checkPanel(listener: true) }
+        sample()
+        try check(states == [pending, active] && session.timer === first && session.epoch == epoch &&
+                  router.samples()?.count == 2, "Foreground refreshes do not restart an active panel")
+        sample()
+        session.resetBuffer()
+        try check(!router.inspecting(epoch) && router.samples()?.isEmpty == true, "Clear invalidates prior samples")
+        session.pause()
+        checkPanel(listener: true)
+        session.open()
+        sample()
+        try check(session.phase == .paused && session.timer === first && router.samples() == nil,
+                  "Pause stops sampling and keeps one privacy watch")
+        session.resume(visible: true, permitted: true)
+        checkPanel(listener: true)
+        sample()
+        checkPanel(false)
+        checkPanel(listener: true)
+        try check(states == [pending, active, paused, pending, active, paused] &&
+                  listenerChanges == [true, false, true, false] && session.phase == .interrupted &&
+                  !first.isValid && session.timer == nil && router.samples() == nil,
+                  "Occlusion clears capture, leaves the panel open and requires manual resume")
+        print("PASS inspector delayed visibility, listener acknowledgement, stable foreground, pause, clear and occlusion")
+
+        session.close()
+        session.open()
+        let opening = session.timer!
+        checkPanel()
+        session.close()
+        session.close()
+        session.suspend()
+        checkPanel(listener: true)
+        try check(session.phase.webState == off && session.timer == nil && !opening.isValid,
+                  "Closing during start rejects late listener and visibility notifications")
+        session.open()
+        checkPanel()
+        checkPanel(listener: true)
+        let old = session.epoch
+        sample()
+        var late: Bool?
+        router.readSamples(old) { late = $0 == nil }
+        session.close()
+        session.open()
+        checkPanel()
+        checkPanel(listener: true)
+        let fresh = session.epoch
+        let limit = Date().addingTimeInterval(1)
+        while late == nil && Date() < limit { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+        try check(late == true && old != fresh && router.inspecting(fresh) && router.samples()?.isEmpty == true,
+                  "Rapid reopen rejects the old batch and starts empty")
+        session.close()
+        let before = ticks
+        first.fire()
+        opening.fire()
+        try check(ticks == before && !router.inspecting(fresh), "Closed timers and gates stay inactive")
+        print("PASS inspector quick close, duplicate callbacks, reopen, stale batches and timer cancellation")
+
+        for cause in ["permission", "session", "tap", "failure", "paused", "opening"] {
+            session.open()
+            if cause != "opening" {
+                checkPanel()
+                checkPanel(listener: cause != "failure")
+                sample()
+            }
+            switch cause {
+            case "permission", "opening": checkPanel(permitted: false)
+            case "session": session.suspend()
+            case "tap": router.simulateLoss(buttons: []); checkPanel()
+            case "paused": session.pause(); checkPanel(permitted: false)
+            default: break
+            }
+            checkPanel(listener: true)
+            session.resume(visible: true, permitted: false)
+            session.resume(visible: false, permitted: true)
+            try check(session.phase == .interrupted && session.phase.webState == paused &&
+                      session.timer == nil && router.samples() == nil, "Fail closed on \(cause)")
+            session.resume(visible: true, permitted: true)
+            checkPanel(listener: true)
+            try check(session.phase == .running && router.samples()?.isEmpty == true, "Safe manual recovery after \(cause)")
+            session.close()
+        }
+        print("PASS inspector interruption, revoke, paused privacy, failed listener, tap loss and manual recovery")
+
+        // Real owner heartbeat, but no system listener is requested or installed.
+        let owner = InputRouter()
+        let waiting = InspectorSession(router: owner)
+        waiting.open()
+        waiting.check(visible: true, permitted: true)
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        defer { resume.signal() }
+        Thread.sleep(forTimeInterval: 0.04)
+        owner.simulateOwnerWork {
+            entered.signal()
+            _ = resume.wait(timeout: .now() + 2)
+        }
+        try check(entered.wait(timeout: .now() + 1) == .success, "Owner stalled during listener setup")
+        let applied = owner.configureFromHost(.init(), listen: false, canPost: false, retry: false)
+        waiting.check(visible: true, permitted: true, listener: applied?.running)
+        try check(applied == nil && waiting.phase == .starting && waiting.epoch == 0,
+                  "Short configuration timeout leaves the panel pending without capture")
+        Thread.sleep(forTimeInterval: 0.14)
+        waiting.check(visible: true, permitted: true)
+        waiting.check(visible: true, permitted: true, listener: true)
+        try check(waiting.phase == .interrupted && waiting.timer == nil && waiting.epoch == 0,
+                  "Missed heartbeat stops startup and prevents late recovery")
+        print("PASS inspector short owner timeout versus missed heartbeat")
     }
 
     static func stalledInspection() throws {

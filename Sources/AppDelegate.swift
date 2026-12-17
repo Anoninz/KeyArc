@@ -115,7 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var showsGestureOverlay: Bool { preferences.object(forKey: "showGestureOverlay") as? Bool ?? true }
     private var listenerFailed: Bool { [remappingState, mouseScrollState, mouseGestureState, mouseButtonState].contains(.listener) }
     private var hasRequestedListener: Bool { (rules.hasRules && wantsRemapping) || wantsMouseScrollReversal || wantsMouseGestures
-        || (mouseRules.hasRules && wantsMouseButtonRemap) || inspector?.running == true || mouseSession != nil }
+        || (mouseRules.hasRules && wantsMouseButtonRemap) || inspector?.needsListener == true || mouseSession != nil }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let kvm {
@@ -1057,12 +1057,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let oldNaturalScroll = systemNaturalScroll
         if checkNaturalScroll { systemNaturalScroll = SystemNaturalScroll.read() ?? systemNaturalScroll }
         permissionGranted = hasInputPermission()
+        if !permissionGranted { inspector?.suspend() }
         let keyboard = rules.hasRules && wantsRemapping
         let gesturesAvailable = wantsMouseGestures
         let scrollAvailable = wantsMouseScrollReversal && inputRouter.scrollAvailable
         let buttons = mouseRules.hasRules && wantsMouseButtonRemap
         let wantsTap = permissionGranted && (keyboard || gesturesAvailable || scrollAvailable || sharingEnabled
-            || buttons || mouseSession != nil || inspector?.running == true)
+            || buttons || mouseSession != nil || inspector?.needsListener == true)
         let wasSharing = inputRouter.isRunning
         let frontmost = NSWorkspace.shared.frontmostApplication
         let frontmostID = frontmost?.bundleIdentifier?.lowercased()
@@ -1095,7 +1096,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.refreshListeners(retry: true)
                 }
             }
-            if inspector?.running == true && (!permissionGranted || inputRouter.stalled) { inspector?.suspend() }
+            if inspector?.needsListener == true && inputRouter.stalled { inspector?.suspend() }
             if mouseSession != nil && !canRecordMouse { finishMouse() }
             return nil
         }
@@ -1111,7 +1112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mouseGestureState = status(wantsMouseGestures)
         mouseButtonState = mouseRules.hasRules ? status(buttons) : .rules
         if mouseSession != nil && (!canRecordMouse || !running) { finishMouse() }
-        if inspector?.running == true && (!running || !permissionGranted) { inspector?.suspend() }
+        inspector?.listenerUpdated(running && permissionGranted)
 
         if !permissionGranted {
             permissionGuide?.showPermissionInstructionsIfRetrying()
@@ -1231,7 +1232,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let language = AppText.selection
         return ["serial": stateSerial, "page": editorPage.rawValue, "language": language.resolved().rawValue,
                 "capabilities": ["pages": build.editorPages.map(\.rawValue), "mouseButtonRemap": true, "inputInspector": true],
-                "inputInspector": ["enabled": inspector?.enabled == true], "kvm": sharingState,
+                "inputInspector": inspector?.webState ?? InspectorSession.Phase.closed.webState,
+                "kvm": sharingState,
                 "languageSelection": language.rawValue,
                 "about": ["icon": appIcon, "version": appVersion, "notices": notices,
                           "buildInfo": build.info,
@@ -1415,23 +1417,23 @@ private extension AppDelegate {
             if inspector == nil {
                 let panel = InputInspector(router: inputRouter)
                 panel.permitted = { [weak self] in self?.sessionSafe == true }
-                panel.changed = { [weak self] in
+                panel.changed = { [weak self] listenerChanged, stateChanged in
                     guard let self else { return }
-                    if self.inspector?.running == true {
+                    if stateChanged { self.publishState() }
+                    guard listenerChanged else { return }
+                    if self.inspector?.needsListener == true {
                         self.refreshListeners(retry: true, checkNaturalScroll: false)
                     } else {
-                        // A stalled owner cannot delay clearing the panel or closing the window.
+                        // Stop capture and clear the UI before waiting for owner cleanup.
                         self.inputRouter.afterOwner { [weak self] in
                             self?.refreshListeners(checkNaturalScroll: false)
                         }
                     }
-                    self.publishState()
                 }
                 inspector = panel
             }
             inspector?.open()
         } else { inspector?.close() }
-        publishState()
     }
 
     func setSession(_ active: Bool, source: String) {

@@ -1,6 +1,6 @@
 import Foundation
 
-enum EditorPage: String, CaseIterable { case rules, mouse, sharing, settings, about }
+enum EditorPage: String, CaseIterable { case rules, mouse, sharing, inspector, settings, about }
 
 struct AppBuild {
     static let current = AppBuild(info: Bundle.main.object(forInfoDictionaryKey: "KeyArcBuild") as? [String: Any] ?? [:])

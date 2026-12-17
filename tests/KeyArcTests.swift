@@ -100,14 +100,16 @@ private struct KeyArcTests {
     private static func testBuildPages() throws {
         for info: [String: Any] in [[:], ["deviceSharing": false], ["deviceSharing": "1"]] {
             let build = AppBuild(info: info)
-            try expect(!build.deviceSharing && build.editorPages == [.rules, .mouse, .settings, .about],
-                       "Only an explicit sharing build exposes the sharing page")
+            try expect(!build.deviceSharing && build.editorPages == [.rules, .mouse, .inspector, .settings, .about],
+                       "Default Mac builds expose the Input Inspector without the sharing page")
             try expect(build.resolve(.sharing) == .settings && build.resolve(.mouse) == .mouse,
                        "A stale sharing page falls back without affecting local pages")
+            try expect(build.resolve(.inspector) == .inspector, "Default Mac builds restore the Input Inspector page")
         }
         let enabled = AppBuild(info: ["deviceSharing": true])
-        try expect(enabled.deviceSharing && enabled.editorPages == [.rules, .mouse, .sharing, .settings, .about]
-                   && enabled.resolve(.sharing) == .sharing, "Sharing builds restore and advertise the sharing page")
+        try expect(enabled.deviceSharing && enabled.editorPages == [.rules, .mouse, .sharing, .inspector, .settings, .about]
+                   && enabled.resolve(.sharing) == .sharing && enabled.resolve(.inspector) == .inspector,
+                   "Sharing builds restore and advertise both the sharing and Input Inspector pages")
     }
 
     private static func testMenuBarStatus(resources: URL) throws {

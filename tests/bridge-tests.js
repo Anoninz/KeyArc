@@ -211,12 +211,13 @@ function loadEditor() {
     return elements.get(selector);
   };
   const nav = [];
-  for (const [tag] of page.matchAll(/<(?:button|section|dialog)\b[^>]*>/g)) {
+  for (const [tag] of page.matchAll(/<(?:button|section|dialog|input)\b[^>]*>/g)) {
     const id = tag.match(/\bid="([^"]+)"/)?.[1];
     const name = tag.match(/data-page="([^"]+)"/)?.[1];
     if (!id && !name) continue;
     const node = get(id ? "#" + id : "nav-" + name);
     node.hidden = /\shidden\b/.test(tag);
+    if (/\sdisabled\b/.test(tag)) node.disabled = true;
     if (name) { node.dataset.page = name; nav.push(node); }
   }
   const windowEvents = new EventTarget(), documentEvents = new EventTarget();
@@ -445,7 +446,7 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
 });
 
 (async () => {
-  const mouseActions = ["setInputInspector", "setMouseButtonRemap", "saveMouseRule", "deleteMouseRule",
+  const mouseActions = ["setMouseButtonRemap", "saveMouseRule", "deleteMouseRule",
     "setMouseRuleEnabled", "startMouseSourceRecording", "cancelMouseSourceRecording"];
   for (const action of mouseActions) assert.ok(!allowlist.includes('"' + action + '"'), action);
   assert.match(page, /id="mouse-remap-title">鼠标按键改键<\/h2>/);
@@ -462,31 +463,29 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
       excludedApps: ["com.apple.ScreenSharing"], manualExcludedApps: [], defaultScreenSharingExclusion: true },
     updates: {}, permission: {},
   };
-  const all = { mouseButtonRemap: true, inputInspector: true };
-  for (const [capabilities, platform, mouseVisible, detectorVisible] of [
-    [undefined, "macos", false, false],
-    [{ mouseButtonRemap: 1, inputInspector: "true" }, "macos", false, false],
-    [{ mouseButtonRemap: true }, "macos", true, false],
-    [{ inputInspector: true }, "macos", false, true],
-    [all, "windows", false, false],
-    [all, "linux", false, false],
+  const all = { mouseButtonRemap: true };
+  for (const [capabilities, platform, mouseVisible] of [
+    [undefined, "macos", false],
+    [{ mouseButtonRemap: 1 }, "macos", false],
+    [all, "macos", true],
+    [{ inputInspector: true }, "macos", false],
+    [all, "windows", false],
+    [all, "linux", false],
   ]) {
     const { get, window, requests } = loadEditor();
-    for (const id of ["#mouse-remap-group", "#rules-input-inspector", "#mouse-input-inspector", "#mouse-rule-dialog"]) {
+    for (const id of ["#mouse-remap-group", "#mouse-rule-dialog"]) {
       assert.equal(get(id).hidden, true, id + " starts hidden");
     }
     await new Promise(setImmediate);
     window.showAppState({ ...state, serial: 1, capabilities, kvm: { platform } });
     assert.equal(get("#mouse-remap-group").hidden, !mouseVisible);
     assert.equal(get("#shared-exclusion-description").hidden, !mouseVisible);
-    for (const id of ["#rules-input-inspector", "#mouse-input-inspector"]) assert.equal(get(id).hidden, !detectorVisible);
     const before = requests.length;
     if (!mouseVisible) {
       get("#mouse-remap-enabled").onchange({ target: { checked: true } });
       get("#add-mouse-rule").onclick();
       get("#record-mouse-source").onclick();
     }
-    if (!detectorVisible) get("#rules-input-inspector").onclick();
     assert.equal(requests.length, before, "Unavailable features issue no requests");
   }
 
@@ -550,16 +549,7 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
     window.showAppState({ ...current, serial: ++serial });
   };
   show();
-  assert.equal(get("#rules-input-inspector")["aria-pressed"], "false");
-  await get("#mouse-input-inspector").onclick();
-  assert.equal(requests.at(-1).action, "setInputInspector");
-  assert.equal(requests.at(-1).enabled, true);
-  show({ inputInspector: { enabled: true } });
-  for (const id of ["#rules-input-inspector", "#mouse-input-inspector"]) assert.equal(get(id)["aria-pressed"], "true");
-  await get("#rules-input-inspector").onclick();
-  assert.equal(requests.at(-1).action, "setInputInspector");
-  assert.equal(requests.at(-1).enabled, false);
-  show({ inputInspector: { enabled: false }, settings: { ...state.settings, mouseButtonRemapState: "permission" } });
+  show({ settings: { ...state.settings, mouseButtonRemapState: "permission" } });
   assert.equal(get("#mouse-remap-action").hidden, false);
   await get("#mouse-remap-action").onclick();
   assert.equal(requests.at(-1).action, "authorize");
@@ -656,5 +646,122 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
   });
   assert.doesNotMatch(page.slice(page.indexOf("let nextMouseSourceSession"), page.indexOf("const directions")),
     /(?:mousedown|mouseup|auxclick|pointerdown|event\.button)/);
-  console.log("PASS mouse editor capabilities, shared exclusions, inspector toggle, and one-shot capture lifecycle");
+  console.log("PASS mouse editor capabilities, shared exclusions, and one-shot capture lifecycle");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+
+(async () => {
+  assert.doesNotMatch(page, /(?:rules|mouse)-input-inspector/);
+  assert.ok(!allowlist.includes('"setInputInspector"'));
+  const nav = ["sharing", "inspector", "about"].map(name => page.indexOf('data-page="' + name + '"'));
+  assert.ok(nav[0] >= 0 && nav[0] < nav[1] && nav[1] < nav[2]);
+  const inspectorMarkup = page.slice(page.indexOf('id="inspector-page"'), page.indexOf('id="settings-page"'));
+  const inspectorCopy = [
+    ["输入检测", "Input Inspector"],
+    ["显示输入检测浮窗", "Show Input Inspector window"],
+    ["检测窗口会在其他应用上方保持显示，方便查看键盘和鼠标按键、左右修饰键、事件来源、处理结果以及最近记录。",
+      "The inspector window stays above other apps so you can see keyboard and mouse buttons, left and right modifiers, event sources, how events were handled, and recent history."],
+    ["只显示键位和事件信息，不解析输入文本。最近记录只保存在内存中，不写入磁盘。",
+      "The inspector shows key positions and event details without interpreting typed text. Recent history is kept in memory and never written to disk."],
+  ];
+  for (const [zh, en] of inspectorCopy) {
+    assert.ok(inspectorMarkup.includes(zh), zh);
+    assert.equal(english[zh], en);
+  }
+
+  const localPages = ["settings", "rules", "mouse", "about"];
+  const sharingPages = [...localPages, "sharing"];
+  const state = {
+    rules: { rules: [] }, gestures: { entries: [] }, settings: {}, remapping: { state: "paused" },
+    permission: {}, updates: {},
+  };
+  for (const [pages, capability, platform] of [
+    [undefined, undefined, undefined],
+    [undefined, true, "macos"],
+    [localPages, true, "macos"],
+    [sharingPages, true, "macos"],
+    [[...localPages, "inspector"], undefined, "macos"],
+    [[...localPages, "inspector"], false, "macos"],
+    [[...localPages, "inspector"], "true", "macos"],
+    [[...localPages, "inspector"], true, "windows"],
+    [[...sharingPages, "inspector"], true, "windows"],
+    [[...localPages, "inspector"], true, "linux"],
+  ]) {
+    const { get, window, requests } = loadEditor();
+    const tab = get("nav-inspector"), toggle = get("#input-inspector-enabled");
+    assert.ok(tab.hidden && get("#inspector-page").hidden && toggle.disabled, "Inspector starts hidden and disabled");
+    tab.onclick();
+    await toggle.onchange({ target: { checked: true } });
+    window.showAppState({ ...state, serial: 1, page: "inspector", capabilities: { pages, inputInspector: capability },
+      kvm: { platform }, inputInspector: { enabled: true, running: true, starting: true } });
+    assert.ok(tab.hidden && get("#inspector-page").hidden && toggle.disabled && !toggle.checked);
+    assert.equal(get("#settings-page").hidden, false, "A stale inspector page falls back to settings");
+    assert.equal(get("nav-settings")["aria-current"], "page");
+    assert.equal(get("nav-sharing").hidden, !(pages?.includes("sharing") ?? false), "Sharing keeps its existing gate");
+    for (const name of localPages) assert.equal(get("nav-" + name).hidden, false);
+    tab.onclick();
+    await toggle.onchange({ target: { checked: true } });
+    await new Promise(setImmediate);
+    assert.deepEqual(requests.map(request => request.action), ["state"]);
+  }
+
+  for (const [pages, platform] of [[localPages, undefined], [sharingPages, "macos"]]) {
+    const { get, window, requests } = loadEditor();
+    await new Promise(setImmediate);
+    let serial = 0;
+    let current = { ...state, page: "rules", capabilities: { pages: [...pages, "inspector"], inputInspector: true },
+      kvm: { platform } };
+    const show = (patch = {}) => {
+      current = { ...current, ...patch };
+      window.showAppState({ ...current, serial: ++serial });
+    };
+    const toggle = get("#input-inspector-enabled");
+    const text = get("#input-inspector-status");
+    show();
+    assert.equal(get("nav-inspector").hidden, false);
+    assert.equal(get("#inspector-page").hidden, true);
+    await toggle.onchange({ target: { checked: true } });
+    assert.deepEqual(requests.map(request => request.action), ["state"], "The toggle can only act on the inspector page");
+    get("nav-inspector").onclick();
+    await new Promise(setImmediate);
+    assert.equal(requests.at(-1).action, "navigate");
+    assert.equal(requests.at(-1).page, "inspector");
+    show({ page: "inspector", inputInspector: { enabled: false, running: false } });
+    assert.equal(get("#inspector-page").hidden, false);
+    assert.equal(get("nav-inspector")["aria-current"], "page");
+    assert.equal(toggle.disabled, false);
+    assert.equal(toggle.checked, false);
+    await toggle.onchange({ target: { checked: true } });
+    assert.equal(requests.at(-1).action, "setInputInspector");
+    assert.equal(requests.at(-1).enabled, true);
+    const afterEnable = requests.length;
+
+    const statuses = [
+      [{ enabled: true, running: false, starting: true }, true, "正在准备", "Preparing"],
+      [{ enabled: true, running: true, starting: false }, true, "检测中", "Inspecting input"],
+      [{ enabled: true, running: false, starting: false }, true, "检测已暂停", "Inspection paused"],
+      [{ enabled: false, running: false, starting: false }, false, "检测已关闭", "Inspection off"],
+    ];
+    for (const language of ["zh-Hans", "en"]) {
+      for (const [inputInspector, checked, zh, en] of statuses) {
+        show({ language, inputInspector });
+        assert.equal(toggle.checked, checked);
+        assert.equal(text.textContent, language === "en" ? en : zh);
+      }
+    }
+    assert.equal(requests.length, afterEnable, "Native or menu state pushes update the switch without sending requests");
+
+    show({ inputInspector: { enabled: true, running: false } });
+    assert.equal(toggle.checked, true);
+    assert.equal(text.textContent, "Inspection paused");
+    await toggle.onchange({ target: { checked: false } });
+    assert.equal(requests.at(-1).action, "setInputInspector");
+    assert.equal(requests.at(-1).enabled, false);
+    show({ inputInspector: { enabled: false, running: false } });
+    assert.equal(toggle.checked, false);
+    assert.equal(text.textContent, "Inspection off");
+    show({ capabilities: { pages: [...pages, "inspector"], inputInspector: false } });
+    assert.ok(get("#inspector-page").hidden && get("nav-inspector").hidden && toggle.disabled);
+    assert.equal(get("#settings-page").hidden, false);
+  }
+  console.log("PASS Input Inspector navigation, capability gates, bilingual status, and native toggle synchronization");
 })().catch(error => { console.error(error); process.exitCode = 1; });

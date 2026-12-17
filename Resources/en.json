@@ -1,5 +1,12 @@
 {
   "输入检测": "Input Inspector",
+  "显示输入检测浮窗": "Show Input Inspector window",
+  "正在准备": "Preparing",
+  "检测中": "Inspecting input",
+  "检测已暂停": "Inspection paused",
+  "检测已关闭": "Inspection off",
+  "检测窗口会在其他应用上方保持显示，方便查看键盘和鼠标按键、左右修饰键、事件来源、处理结果以及最近记录。": "The inspector window stays above other apps so you can see keyboard and mouse buttons, left and right modifiers, event sources, how events were handled, and recent history.",
+  "只显示键位和事件信息，不解析输入文本。最近记录只保存在内存中，不写入磁盘。": "The inspector shows key positions and event details without interpreting typed text. Recent history is kept in memory and never written to disk.",
   "鼠标按键改键": "Mouse Button Remapping",
   "启用鼠标按键改键": "Enable Mouse Button Remapping",
   "用中键（按钮 3）和更高编号的鼠标按键触发快捷键或媒体操作。": "Use the middle button (button 3) or a higher-numbered mouse button to trigger a shortcut or media action.",
