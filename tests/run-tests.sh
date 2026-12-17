@@ -27,12 +27,14 @@ compile_swift_tests() {
         -import-objc-header "$project/core/include/keyarc_core.h" \
         -L "$CARGO_TARGET_DIR/$rust_target/release" -lkeyarc_core -liconv -lc -lm \
         "$project/Sources/EventTap.swift" \
+        "$project/Sources/InputInspector.swift" \
         "$project/Sources/InputRouter.swift" \
         "$project/Sources/KVMTopology.swift" \
         "$project/Sources/KVMEdgeOverlay.swift" \
         "$project/Sources/MouseScrollReverser.swift" \
         "$project/Sources/MouseGestureController.swift" \
         "$project/Sources/MouseGestureOverlay.swift" \
+        "$project/Sources/MouseRuleStore.swift" \
         "$project/Sources/GestureStore.swift" \
         "$project/Sources/KeyboardRemapper.swift" \
         "$project/Sources/KeyMap.swift" \

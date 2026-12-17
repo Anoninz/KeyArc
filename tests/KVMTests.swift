@@ -25,6 +25,13 @@ enum KVMTests {
         try earlyRefusals()
         try ackRollback()
         try hotkeys()
+        try extraButtons()
+        try recoveryAndOwnership()
+        try stalledInspection()
+        try recordingAcknowledgement()
+        try shortcutAndPermissionTimeouts()
+        try replayCancellation()
+        try deferredWheel()
         try localYield()
         try permissions()
         try identity(URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -551,7 +558,7 @@ enum KVMTests {
             return event
         }
         var settings = InputRouter.Settings()
-        settings.recordingShortcut = true
+        settings.shortcutSession = InputRouter.ShortcutRecording()
         router.configure(settings, listen: false, canPost: false)
         for binding in [device, emergency] {
             for down in [true, false] {
@@ -560,7 +567,7 @@ enum KVMTests {
             }
         }
         try check(intents.isEmpty && revocations == 0, "Recording cannot switch targets or trigger emergency return")
-        settings.recordingShortcut = false
+        settings.shortcutSession = nil
         router.configure(settings, listen: false, canPost: false)
         try check(router.prepare(lease) && router.activate(lease, peer: peer), "Test lease did not activate")
         try check(router.route(key(device, true), type: .keyDown) == nil &&
@@ -869,5 +876,535 @@ enum KVMTests {
         let response = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         try check(data.last == 10 && data.filter { $0 == 10 }.count == 1 &&
                   response.map(KVMIPC.exitCode) == code, "CLI must emit a single JSON line")
+    }
+}
+
+extension KVMTests {
+    static func extraButtons() throws {
+        var records: [KeyArcKvmInput] = []
+        var releases: [Int] = []
+        let router = InputRouter(testing: true, testRelease: { releases.append($0) })
+        router.attach(send: { records.append($0); return .accepted }, revoked: {})
+        var settings = InputRouter.Settings()
+        func button(_ n: Int, _ type: CGEventType) -> CGEvent? {
+            let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: .center)!
+            event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(n))
+            event.setIntegerValueField(.mouseEventDeltaX, value: 8)
+            event.flags = []
+            return router.route(event, type: type)
+        }
+        router.inspect(true)
+        router.simulatedSender = 7
+        for n in 2...4 {
+            let session = MouseRecording(id: n)
+            var captured: [Int] = []
+            session.completion = { number, _ in captured.append(number ?? -1) }
+            settings.mouseRecording = session
+            router.configure(settings, listen: true, canPost: true)
+            try check(button(n, .otherMouseDown) == nil && captured == [n], "One shot")
+            try check(button(41, .otherMouseDown) != nil, "High native down delivered")
+            let lease = InputRouter.Lease(generation: UInt64(n), epoch: 4)
+            try check(router.prepare(lease) && router.activate(lease, peer: UUID()), "Remote capture")
+            try check(releases.last == 256 + 41, "Held high button released before switching")
+            try check(button(n, .otherMouseUp) == nil && records.isEmpty, "Quarantine consumes recorded up")
+            try check(button(41, .otherMouseDragged) == nil && button(41, .otherMouseUp) == nil
+                      && button(50, .otherMouseDown) == nil && records.isEmpty, "No unsupported frames or drag")
+            try check(router.samples()?.last?.decision == .unsupported, "Unsupported not reported as sent")
+            try check(button(n, .otherMouseDown) == nil && button(n, .otherMouseUp) == nil
+                      && records.map(\.a) == [Int32(n + 1), Int32(n + 1)], "Next supported click forwarded")
+            try check(router.samples()?.last?.decision == .submitted, "Real submission traced")
+            router.returnLocal()
+            try check(button(50, .otherMouseUp) == nil && button(n, .otherMouseDown) != nil
+                      && button(n, .otherMouseUp) != nil, "Next local click unaffected")
+            records.removeAll()
+        }
+        let cancelled = MouseRecording(id: 7)
+        settings.mouseRecording = cancelled
+        router.configure(settings, listen: true, canPost: true)
+        router.observeReceiver(4) { _ in }
+        try check(cancelled.finished, "Receiver takeover cancels recording")
+        router.observeReceiver(0) { _ in }
+        settings.mouseRecording = nil
+        settings.mouseRules = try MouseRuleDocument(text: #"""
+        {"schemaVersion":1,"rules":[{"buttonNumber":3,"to":"b","enabled":true,"modifiers":[],"allowExtraModifiers":false}]}
+        """#, keyMap: KeyMap())
+        router.configure(settings, listen: true, canPost: true)
+        try check(button(3, .otherMouseDown)?.type == .keyDown, "Local mapping before tap loss")
+        router.simulateLoss(buttons: [3])
+        try check(router.samples() == nil && releases.last == Int(KeyMap().code(for: "b")!)
+                  && button(3, .otherMouseUp) == nil, "Loss clears samples, releases output and fences original up")
+        print("PASS high buttons, recording quarantine across leases, delivery, unsupported decisions and tap loss")
+    }
+}
+
+extension KVMTests {
+    static func recoveryAndOwnership() throws {
+        let map = KeyMap()
+        let b = Int(map.code(for: "b")!)
+        var released: [Int] = []
+        let router = InputRouter(testing: true, testRelease: { released.append($0) })
+        var settings = InputRouter.Settings()
+        settings.mouseRules = try MouseRuleDocument(text: #"""
+        {"schemaVersion":1,"rules":[
+         {"buttonNumber":17,"to":"b","enabled":true,"modifiers":[],"allowExtraModifiers":false},
+         {"buttonNumber":3,"to":"b","enabled":true,"modifiers":[],"allowExtraModifiers":false}]}
+        """#, keyMap: map)
+        settings.keyboard = true
+        settings.rules = try RuleDocument(text: #"[{"from":"escape","to":"cmd+w"},{"from":"a","to":"b"}]"#,
+                                          keyMap: map).compiled
+        settings.gestures = true
+        settings.showOverlay = false
+        settings.gestureActions = try GestureDocument(text: #"[{"gesture":"R","name":"Pulse","to":"b"}]"#,
+                                                        keyMap: map).compiled
+        func apply(_ listen: Bool = true) {
+            router.configure(settings, listen: listen, canPost: true)
+        }
+        func button(_ n: Int, _ type: CGEventType) -> CGEvent? {
+            let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: .center)!
+            event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(n))
+            event.flags = []
+            return router.route(event, type: type)
+        }
+        func key(_ code: Int, _ down: Bool, flags: CGEventFlags = []) -> CGEvent? {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: down)!
+            event.flags = flags
+            return router.route(event, type: down ? .keyDown : .keyUp)
+        }
+        func gesture() {
+            for type in [CGEventType.rightMouseDown, .rightMouseUp] {
+                let point = CGPoint(x: type == .rightMouseDown ? 0 : 100, y: 0)
+                let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .right)!
+                event.flags = []
+                _ = router.route(event, type: type)
+            }
+            router.simulateGestureFlush()
+        }
+        apply()
+        router.simulateLoss(keys: [b], buttons: [4])
+        try check(released.isEmpty && button(17, .otherMouseDown) == nil && button(17, .otherMouseUp) == nil,
+                  "A B down delivered during the gap is counted as a physical owner")
+        try check(key(b, false) != nil && button(4, .otherMouseUp) != nil,
+                  "New keyboard and button presses during tap loss retain their native ups")
+        _ = key(b, true)
+        router.simulateLoss(keys: [b], buttons: [])
+        try check(released == [b] && key(b, false) == nil,
+                  "A pre-loss B was released by recovery and its physical up remains isolated")
+        released.removeAll()
+        print("PASS recovery distinguishes pre-loss and newly delivered presses")
+        router.simulateInstall(keys: [b])
+        try check(button(17, .otherMouseDown) == nil && button(17, .otherMouseUp) == nil,
+                  "An already-delivered physical target is neither pressed again nor released")
+        gesture()
+        try check(released.isEmpty && key(b, false) != nil, "Physical up remains the final owner")
+        try check(button(17, .otherMouseDown)?.type == .keyDown, "Mouse presses target")
+        gesture()
+        try check(released.isEmpty && button(17, .otherMouseUp)?.type == .keyUp, "Gesture cannot release a mapped target")
+        _ = key(0, true)
+        gesture()
+        try check(released.isEmpty && key(0, false)?.type == .keyUp, "Keyboard ownership also covers gestures")
+        gesture()
+        try check(released == [b], "Unowned gestures emit one pulse")
+        print("PASS initial physical ledger and shared keyboard, mouse and gesture targets")
+
+        var drains = 0
+        router.drained = { drains += 1 }
+        router.simulatedSender = 22
+        _ = button(17, .otherMouseDown)
+        router.simulateLoss(buttons: [17])
+        try check(released.last == b && button(17, .otherMouseDragged) == nil && button(17, .otherMouseUp) == nil,
+                  "A live mapping remains fenced when recovery itself releases its target")
+        for number in [17, 3] {
+            for recording in [false, true] {
+                settings.mouseRecording = recording ? MouseRecording(id: number) : nil
+                apply()
+                let down = button(number, .otherMouseDown)
+                try check(recording ? settings.mouseRecording?.finished == true && down == nil : down?.type == .keyDown,
+                          "Mapped or recorded down")
+                settings.mouseRecording = nil
+                apply(false)
+                let before = drains
+                router.simulateLoss(buttons: [number])
+                try check(drains == before && button(number, .otherMouseDragged) == nil && button(number, .otherMouseUp) == nil,
+                          "Held buttons remain isolated after loss")
+                try check(drains == before + 1, "Quarantined up completes drain exactly once")
+                apply()
+                try check(button(number, .otherMouseDown)?.type == .keyDown && button(number, .otherMouseUp)?.type == .keyUp,
+                          "First new click after recovery survives")
+                _ = button(number, .otherMouseDown)
+                apply(false)
+                router.simulateLoss(buttons: [])
+                try check(drains == before + 2, "Lost up during downtime finishes drain without an event")
+            }
+        }
+        apply()
+        _ = button(17, .otherMouseDown)
+        apply(false)
+        router.simulateLoss(buttons: [17], restored: false)
+        try check(drains == 9, "Failed reinstall also completes drain")
+        print("PASS recovery resync, raw 17 and low button quarantine, missing ups and failed reinstall")
+
+        let recording = MouseRecording(id: 100)
+        settings.mouseRecording = recording
+        var results: [Int] = []
+        recording.completion = { value, _ in results.append(value ?? -1) }
+        router.simulatedSender = 0
+        apply()
+        try check(button(17, .otherMouseDown) == nil && button(17, .otherMouseUp) == nil
+                  && results.isEmpty, "Untrusted mapped click cannot trigger rules or capture")
+        try check(button(4, .otherMouseDown) == nil && button(4, .otherMouseUp) == nil
+                  && results.isEmpty, "Untrusted non-mapped click cannot escape to WebKit")
+        try check(key(53, true) == nil && results == [-1], "Escape cancels without invoking cmd+w")
+        settings.mouseRecording = nil
+        apply(false)
+        try check(key(53, false) == nil && drains == 10, "Paired cancellation up consumed after last listener closed")
+        apply()
+        try check(key(53, true)?.flags.contains(.maskCommand) == true && key(53, false) != nil, "Next Escape remaps")
+        var revoked = false
+        router.attach(send: { _ in .accepted }, revoked: { revoked = true })
+        router.setSwitching(.init(emergency: .init(mods: ["control"], hid: 41))) { _ in }
+        settings.mouseRecording = MouseRecording(id: 101)
+        apply()
+        try check(key(53, true, flags: .maskControl) != nil && revoked && key(53, false) != nil,
+                  "Emergency route still takes precedence over cancellation")
+        print("PASS untrusted recording isolation, mapped Escape cancellation and emergency priority")
+    }
+
+    static func stalledInspection() throws {
+        // Only the worker run loop is created. No configure or tap installation.
+        let router = InputRouter()
+        let epoch = router.inspect(true)
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let ended = DispatchSemaphore(value: 0)
+        router.simulateOwnerWork {
+            started.signal()
+            _ = resume.wait(timeout: .now() + 2)
+        }
+        try check(started.wait(timeout: .now() + 1) == .success, "Simulated owner stall entered")
+        var late = false
+        router.readSamples(epoch) { batch in late = batch == nil }
+        let start = DispatchTime.now().uptimeNanoseconds
+        // Simulate the status timer and app activation in the first heartbeat
+        // interval. Even if the block ran unexpectedly listen=false cannot install a tap.
+        let refreshed = router.configureFromHost(.init(), listen: false, canPost: false, retry: false)
+        router.cancelGesture(frontmostChanged: true)
+        router.inspect(false)
+        try check(refreshed == nil && !router.inspecting(epoch),
+                  "Bounded refresh must yield to lock-screen stop before the 120 ms watchdog")
+        router.afterOwner { ended.signal() }
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        resume.signal()
+        try check(!router.inspecting(epoch) && elapsed < 200_000_000, "Stop and listener notification cannot wait on tap")
+        let limit = Date().addingTimeInterval(1)
+        while Date() < limit && ended.wait(timeout: .now()) != .success {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        try check(late && !router.inspecting(epoch), "Late samples rejected by generation")
+        print("PASS stalled owner, immediate inspection gate, asynchronous clear and late batch rejection")
+    }
+}
+
+extension KVMTests {
+    static func deferredWheel() throws {
+        let scroll = MouseScrollReverser()
+        let first = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 1, wheel2: 0, wheel3: 0)!
+        let second = first.copy()!
+        let worker = DispatchSemaphore(value: 0)
+        let gate = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        var replayed: [Bool] = []
+        var order: [CGEvent] = []
+        scroll.lookupForTest = { sender in
+            if !Thread.isMainThread { worker.signal() }
+            _ = gate.wait(timeout: .now() + 2)
+            return sender == 7
+        }
+        scroll.replayForTest = { event, mouse in
+            order.append(event)
+            replayed.append(mouse)
+        }
+        func flush() {
+            scroll.flush { work in
+                DispatchQueue.main.async {
+                    work()
+                    done.signal()
+                }
+            }
+        }
+        func finish() throws {
+            gate.signal()
+            let limit = Date().addingTimeInterval(1)
+            while done.wait(timeout: .now()) != .success {
+                try check(Date() < limit, "Timed out waiting for simulated wheel classification")
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+        }
+        scroll.enqueueForTest(first, sender: 7)
+        flush()
+        try check(worker.wait(timeout: .now() + 1) == .success, "Sender lookup runs off owner")
+        scroll.enqueueForTest(second, sender: 7)
+        flush()
+        try check(order.isEmpty, "Pending first event cannot be overtaken")
+        try finish()
+        try check(replayed == [true, true] && order[0] === first && order[1] === second, "First mouse wheel reversed in order")
+        scroll.enqueueForTest(second, sender: 8)
+        flush()
+        scroll.discardDeferred()
+        try finish()
+        try check(replayed.count == 2, "Invalidated lookup cannot replay into a later lease")
+        print("PASS off-owner wheel lookup, first-event classification, ordering and invalidation")
+    }
+}
+
+extension KVMTests {
+    static func recordingAcknowledgement() throws {
+        let router = InputRouter(testing: true)
+        router.simulatedTapRunning = true
+        router.simulatedSender = 42
+        var settings = InputRouter.Settings()
+        settings.keyboard = true
+        func apply() -> InputRouter.ListenerResult? {
+            router.configureFromHost(settings, listen: true, canPost: true, retry: true)
+        }
+        try check(apply()?.running == true, "Other feature has already installed the simulated tap")
+
+        let entered = DispatchSemaphore(value: 0)
+        let unblock = DispatchSemaphore(value: 0)
+        let drained = DispatchSemaphore(value: 0)
+        router.simulateOwnerWork {
+            entered.signal()
+            _ = unblock.wait(timeout: .now() + 2)
+        }
+        try check(entered.wait(timeout: .now() + 1) == .success, "Owner blocked")
+        let session = MouseRecording(id: 1001)
+        var captures: [Int] = []
+        session.completion = { button, _ in captures.append(button ?? -1) }
+        settings.mouseRecording = session
+        let early = apply()
+        // Model the editor losing focus immediately after the failed start.
+        session.invalidate()
+        settings.mouseRecording = nil
+        Thread.sleep(forTimeInterval: 0.14)
+        let late = MouseRecording(id: 1002)
+        settings.mouseRecording = late
+        let stalled = apply()
+        late.invalidate()
+        settings.mouseRecording = nil
+        router.simulateOwnerWork { drained.signal() }
+        unblock.signal()
+        try check(early == nil && stalled == nil && drained.wait(timeout: .now() + 1) == .success,
+                  "Neither a fresh stall nor a missed heartbeat can acknowledge a recording")
+
+        func mouse(_ type: CGEventType) -> CGEvent? {
+            let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: .center)!
+            event.setIntegerValueField(.mouseEventButtonNumber, value: 17)
+            return router.route(event, type: type)
+        }
+        try check(mouse(.otherMouseDown) != nil && mouse(.otherMouseUp) != nil && captures.isEmpty,
+                  "Timed-out work cannot resurrect recording on recovery")
+        Thread.sleep(forTimeInterval: 0.04)
+        settings.mouseRecording = MouseRecording(id: 1003, now: 0)
+        try check(apply()?.recordingReady == false, "Expired session is not acknowledged")
+        let active = MouseRecording(id: 1004)
+        active.completion = { button, _ in captures.append(button ?? -1) }
+        settings.mouseRecording = active
+        try check(apply()?.recordingReady == true && mouse(.otherMouseDown) == nil &&
+                  mouse(.otherMouseUp) == nil && captures == [17], "Only an installed session can acknowledge and capture")
+        print("PASS owner-confirmed recording, bounded refresh, expiry and focus cancellation during stalls")
+    }
+
+    static func shortcutAndPermissionTimeouts() throws {
+        let map = KeyMap()
+        let a = map.code(for: "a")!, b = map.code(for: "b")!
+        var releases: [Int] = []
+        var duringRelease: (() -> Void)?
+        let router = InputRouter(testing: true, testRelease: { releases.append($0); duringRelease?() })
+        router.simulatedTapRunning = true
+        var settings = InputRouter.Settings()
+        settings.keyboard = true
+        settings.rules = try RuleDocument(text: #"[{"from":"a","to":"b"},{"from":"c","media":"MUTE"}]"#,
+                                          keyMap: map).compiled
+        settings.mouseRules = try MouseRuleDocument(text: #"""
+        {"schemaVersion":1,"rules":[
+         {"buttonNumber":3,"to":"b","enabled":true,"modifiers":[],"allowExtraModifiers":false}]}
+        """#, keyMap: map)
+        func apply(_ granted: Bool = true) -> InputRouter.ListenerResult? {
+            router.configureFromHost(settings, listen: granted, canPost: granted, retry: true)
+        }
+        func press(_ code: CGKeyCode) -> [CGKeyCode] {
+            [true, false].compactMap { down in
+                let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+                event.flags = []
+                return router.route(event, type: event.type).map { CGKeyCode($0.getIntegerValueField(.keyboardEventKeycode)) }
+            }
+        }
+        func blockOwner() throws -> DispatchSemaphore {
+            let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            router.simulateOwnerWork {
+                entered.signal()
+                _ = resume.wait(timeout: .now() + 2)
+            }
+            try check(entered.wait(timeout: .now() + 1) == .success, "Blocking a live input owner")
+            return resume
+        }
+        func resumeOwner(_ resume: DispatchSemaphore) throws {
+            let drained = DispatchSemaphore(value: 0)
+            router.simulateOwnerWork { drained.signal() }
+            resume.signal()
+            try check(drained.wait(timeout: .now() + 1) == .success, "Expired work drained")
+        }
+
+        try check(apply()?.running == true, "Another feature is already listening")
+        let resume = try blockOwner()
+        var queued: [CGKeyCode] = []
+        router.simulateOwnerWork { queued = press(a) }
+        let rejected = InputRouter.ShortcutRecording()
+        settings.shortcutSession = rejected
+        let result = apply()
+        try check(result == nil && !rejected.confirm(result) && !rejected.active,
+                  "An existing tap cannot acknowledge a timed-out shortcut start")
+        settings.shortcutSession = nil
+        try resumeOwner(resume)
+        try check(queued == [b, b] && press(a) == [b, b], "Old mapping remains normal outside a confirmed recording")
+        let session = InputRouter.ShortcutRecording()
+        settings.shortcutSession = session
+        let ready = apply()
+        let c = map.code(for: "c")!
+        try check(session.confirm(ready) && ready?.recordingReady == false && press(a) == [a, a] && press(c) == [c, c],
+                  "Confirmed shortcuts bypass both key and media rules independently of mouse capture")
+        session.cancel()
+        try check(!session.confirm(ready) && press(a) == [b, b], "Revocation reaches the installed snapshot before refresh")
+        settings.shortcutSession = nil
+        print("PASS shortcut confirmation, queued remap before refresh, media bypass and late cancellation")
+
+        func button(_ type: CGEventType) -> CGEvent? {
+            let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: .center)!
+            event.setIntegerValueField(.mouseEventButtonNumber, value: 3)
+            event.flags = []
+            return router.route(event, type: type)
+        }
+        // Start the refresh within budget but block it halfway through releasing
+        // a mapped button on a foreground change, before settings are installed.
+        try check(button(.otherMouseDown)?.type == .keyDown, "Hold B before changing foreground")
+        let started = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0)
+        duringRelease = { started.signal(); _ = finish.wait(timeout: .now() + 2) }
+        let late = InputRouter.ShortcutRecording()
+        settings.shortcutSession = late
+        settings.frontmostPID = 99
+        let expired = apply()
+        try check(started.wait(timeout: .now() + 1) == .success && !late.confirm(expired), "In-flight refresh timed out")
+        try resumeOwner(finish)
+        duringRelease = nil
+        settings.shortcutSession = nil
+        try check(button(.otherMouseUp) == nil && releases == [Int(b)] && press(a) == [b, b],
+                  "Late settings cannot revive the rejected shortcut session")
+        releases.removeAll()
+
+        for shutdown in [false, true] {
+            try check(apply()?.running == true, "Granted configuration applied")
+            let down = button(.otherMouseDown)
+            try check(down?.type == .keyDown && down?.getIntegerValueField(.keyboardEventKeycode) == Int64(b), "Held mapped B")
+            let unblock = try blockOwner()
+            let saved = settings
+            settings = .init()
+            try check(apply(false) == nil && releases.isEmpty, "The first permission-loss refresh expires")
+            try resumeOwner(unblock)
+            if shutdown { router.stop(canPost: false) }
+            try check(apply(false)?.running == false && apply(false) != nil && releases == [Int(b)],
+                      "Revoke retry or shutdown balances the previous down exactly once")
+            _ = button(.otherMouseUp)
+            releases.removeAll()
+            settings = saved
+        }
+        let web = InputRouter.ShortcutRecording()
+        settings = .init()
+        settings.shortcutSession = web
+        let offline = apply(false)
+        try check(offline?.running == false && web.confirm(offline), "Web shortcuts still work without a tap")
+        print("PASS permission timeout, retry and shutdown balance held target once, web recording without tap")
+    }
+
+    static func replayCancellation() throws {
+        for variant in ["current", "foreground", "disabled", "ownerBusy"] {
+            let router = InputRouter(testing: true)
+            router.simulatedTapRunning = true
+            var settings = InputRouter.Settings()
+            settings.frontmostPID = 100
+            settings.keyboard = true
+            settings.gestures = true
+            settings.showOverlay = false
+            settings.reverseScroll = true
+            let scroll = router.testScroll
+            let gestures = router.testGestures
+            func apply() -> InputRouter.ListenerResult? {
+                router.configureFromHost(settings, listen: true, canPost: true, retry: true)
+            }
+            try check(apply()?.running == true, "Initial replay context active")
+
+            let started = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            var clicks = 0
+            var wheels = 0
+            var clicksDone = false
+            var wheelsDone = false
+            gestures.resolveClickForTest = { down, up in
+                started.signal()
+                _ = release.wait(timeout: .now() + 2)
+                return [down, up]
+            }
+            gestures.postClickForTest = { _ in clicks += 1 }
+            scroll.lookupForTest = { _ in
+                started.signal()
+                _ = release.wait(timeout: .now() + 2)
+                return true
+            }
+            scroll.replayForTest = { _, _ in wheels += 1 }
+            for type in [CGEventType.rightMouseDown, .rightMouseUp] {
+                let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: .right)!
+                event.flags = []
+                _ = router.route(event, type: type)
+            }
+            gestures.flush()
+            gestures.afterClicksForTest { clicksDone = true }
+            let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 1, wheel2: 0, wheel3: 0)!
+            scroll.enqueueForTest(event, sender: 9)
+            scroll.flush { work in
+                DispatchQueue.main.async {
+                    work()
+                    DispatchQueue.main.async { wheelsDone = true }
+                }
+            }
+            try check(started.wait(timeout: .now() + 1) == .success && started.wait(timeout: .now() + 1) == .success,
+                      "Both lookups held in flight")
+            let busy = DispatchSemaphore(value: 0)
+            let resume = DispatchSemaphore(value: 0)
+            if variant == "ownerBusy" {
+                router.simulateOwnerWork {
+                    busy.signal()
+                    _ = resume.wait(timeout: .now() + 2)
+                }
+                try check(busy.wait(timeout: .now() + 1) == .success, "Blocked reconfiguration")
+            }
+            if variant == "foreground" {
+                router.cancelGesture(frontmostChanged: true)
+                settings.frontmostPID = 200
+            } else if variant != "current" {
+                settings.gestures = false
+                settings.reverseScroll = false
+            }
+            let refreshed = apply()
+            try check((refreshed == nil) == (variant == "ownerBusy"), "Only a blocked owner defers refresh")
+            release.signal()
+            release.signal()
+            let limit = Date().addingTimeInterval(1)
+            while !(clicksDone && wheelsDone) && Date() < limit {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            resume.signal()
+            let valid = variant == "current"
+            try check(clicksDone && wheelsDone && clicks == (valid ? 2 : 0) && wheels == (valid ? 1 : 0),
+                      "Late right-click and first wheel must honor \(variant) context")
+        }
+        print("PASS blocked click and wheel lookups across focus changes, disabled features and pending host updates")
     }
 }

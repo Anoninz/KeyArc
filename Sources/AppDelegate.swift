@@ -6,7 +6,7 @@ import ServiceManagement
 import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private enum ConfigurationKind: String { case rules, gestures }
+    private enum ConfigurationKind: String { case rules, gestures, mouseRules = "mouse-rules" }
 
     private enum RemappingState: String {
         case rules, paused, permission, listener, active
@@ -37,14 +37,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var sharingMenuItem = item("", action: #selector(runSharingMenuAction(_:)))
     private var sharingActions: [NSMenuItem] = []
     private var toggleItems: [NSMenuItem] {
-        [reverseScrollItem, mouseGesturesItem, keyboardItem] + (build.deviceSharing ? [sharingMenuItem] : []) + [loginItem]
+        [mouseButtonsItem, reverseScrollItem, mouseGesturesItem, keyboardItem, inspectorItem] + (build.deviceSharing ? [sharingMenuItem] : []) + [loginItem]
     }
     private var inputObservers: [(NotificationCenter, NSObjectProtocol)] = []
     private enum MouseFeature: String {
+        case buttons = "mouseButtonRemapEnabled"
         case scroll = "reverseMouseScroll"
         case gestures = "mouseGesturesEnabled"
     }
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private lazy var mouseButtonsItem = item("", action: #selector(toggleMouseFeature))
+    private lazy var inspectorItem = item("", action: #selector(toggleInspector))
+    private var inspector: InputInspector?
+    private var inactiveSources = Set<String>()
+    private var mouseSession: MouseRecording?
+    private var mouseTimeout: Timer?
+    private var lastMouseID = 0
+    private var mouseButtonState: RemappingState = .paused
     private lazy var keyboardItem = item("", action: #selector(toggleKeyboard))
     private lazy var reverseScrollItem = item("", action: #selector(toggleMouseFeature))
     private lazy var mouseGesturesItem = item("", action: #selector(toggleMouseFeature))
@@ -65,13 +74,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var editor: EditorWindow?
     private var runningApps = RunningApps()
     private var activationObserver: NSObjectProtocol?
-    private var recordingShortcut = false
+    private var shortcutSession: InputRouter.ShortcutRecording? {
+        didSet { oldValue?.cancel() }
+    }
     private var recordingTimeout: Timer?
     private var editorPage: EditorPage = .settings
     private var permissionGuide: PermissionGuide?
     private var store: RuleStore!
     private var rules: RuleSnapshot!
     private var gestures = GestureSnapshot()
+    private var mouseRules = MouseRuleSnapshot()
     private var pendingFolder: URL?
     private var isChoosingFolder = false
     private var folderError = ""
@@ -98,10 +110,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private var wantsRemapping: Bool { preferences.bool(forKey: "remappingEnabled") }
     private var wantsMouseScrollReversal: Bool { preferences.bool(forKey: MouseFeature.scroll.rawValue) }
+    private var wantsMouseButtonRemap: Bool { preferences.bool(forKey: "mouseButtonRemapEnabled") }
     private var wantsMouseGestures: Bool { preferences.bool(forKey: MouseFeature.gestures.rawValue) }
     private var showsGestureOverlay: Bool { preferences.object(forKey: "showGestureOverlay") as? Bool ?? true }
-    private var listenerFailed: Bool { [remappingState, mouseScrollState, mouseGestureState].contains(.listener) }
-    private var hasRequestedListener: Bool { (rules.hasRules && wantsRemapping) || wantsMouseScrollReversal || wantsMouseGestures }
+    private var listenerFailed: Bool { [remappingState, mouseScrollState, mouseGestureState, mouseButtonState].contains(.listener) }
+    private var hasRequestedListener: Bool { (rules.hasRules && wantsRemapping) || wantsMouseScrollReversal || wantsMouseGestures
+        || (mouseRules.hasRules && wantsMouseButtonRemap) || inspector?.running == true || mouseSession != nil }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let kvm {
@@ -124,7 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rules = RuleSnapshot(url: location.url, keyMap: KeyMap.current())
         store = RuleStore(snapshot: rules)
         gestures = store.gestures.snapshot
-        store.onChange = { [weak self] rules, gestures in
+        store.onChange = { [weak self] rules, gestures, mouseRules in
             guard let self else { return }
             self.rules = rules
             if rules.document != nil && self.preferences.string(forKey: "rulesFilePath")?.isEmpty != false {
@@ -132,6 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             if self.gestures.url != gestures.url { self.inputRouter.cancelGesture() }
             self.gestures = gestures
+            self.mouseRules = mouseRules
             self.refreshListeners()
             self.publishState()
         }
@@ -143,6 +158,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self, selector: #selector(naturalScrollChanged),
             name: SystemNaturalScroll.changeNotification, object: nil, suspensionBehavior: .deliverImmediately
         )
+        inputRouter.drained = { [weak self] in
+            DispatchQueue.main.async { self?.refreshListeners(checkNaturalScroll: false) }
+        }
+        inputRouter.interrupted = { [weak self] in
+            DispatchQueue.main.async {
+                if self?.inspector?.enabled == true { self?.inspector?.suspend() }
+            }
+        }
+        for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
+            DistributedNotificationCenter.default().addObserver(
+                self, selector: #selector(lockChanged(_:)), name: Notification.Name(name),
+                object: nil, suspensionBehavior: .deliverImmediately)
+        }
         let workspace = NSWorkspace.shared
         if let frontmost = workspace.frontmostApplication {
             runningApps.recordActivation(of: Self.runningAppCandidate(frontmost))
@@ -152,7 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ) { [weak self] notification in
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             self?.runningApps.recordActivation(of: Self.runningAppCandidate(app))
-            self?.inputRouter.cancelGesture()
+            self?.inputRouter.cancelGesture(frontmostChanged: true)
             self?.refreshListeners(checkNaturalScroll: false)
         }
 
@@ -167,6 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let center = workspace.notificationCenter
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 guard let self else { return }
+                self.setSession(active, source: source)
                 self.kvm?.setSessionActive(active, source: source)
                 if active { self.refreshListeners(retry: true) }
             }
@@ -175,7 +204,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let center = NotificationCenter.default
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                guard self?.recordingShortcut == true else { return }
+                if self?.editor?.window?.isKeyWindow != true { self?.finishMouse() }
+                guard self?.shortcutSession != nil else { return }
+                if self?.editor?.window?.isKeyWindow != true { self?.shortcutSession = nil }
                 self?.refreshListeners(checkNaturalScroll: false)
             }
             inputObservers.append((center, token))
@@ -184,6 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             let previousPair = (self.sharingState["pendingPair"] as? [String: Any])?["id"] as? String
             self.sharingState = state
+            if !self.localControl { self.finishMouse() }
             if let prompt = state["pendingPair"] as? [String: Any], prompt["incoming"] as? Bool == true,
                prompt["id"] as? String != previousPair,
                self.editor?.window?.isVisible == true, self.editorPage != .sharing {
@@ -201,7 +233,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         reverseScrollItem.representedObject = MouseFeature.scroll.rawValue
         mouseGesturesItem.representedObject = MouseFeature.gestures.rawValue
-        var items = [reverseScrollItem, mouseGesturesItem, .separator(), keyboardItem, .separator()]
+        mouseButtonsItem.representedObject = MouseFeature.buttons.rawValue
+        var items = [mouseButtonsItem, reverseScrollItem, mouseGesturesItem, .separator(), keyboardItem, inspectorItem, .separator()]
         if build.deviceSharing { items += [sharingMenuItem, .separator()] }
         items += [loginItem, settingsItem, updateItem, quitItem]
         items.forEach(menu.addItem)
@@ -310,6 +343,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // The router schedules media releases on the main queue. Let those
         // releases finish before AppKit terminates the event loop.
+        terminating = true
+        inspector?.close()
+        finishMouse()
         kvm?.emergencyReturn()
         inputRouter.stop(canPost: permissionGranted)
         DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }
@@ -340,6 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
+        inspector?.relocate()
         kvm?.screenParametersChanged()
     }
 
@@ -365,6 +402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func setEditorPage(_ page: EditorPage) {
+        if page != .mouse { finishMouse() }
         editorPage = build.resolve(page)
         preferences.set(editorPage.rawValue, forKey: "editorPage")
     }
@@ -383,8 +421,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 self.handleEditorRequest(body, reply: reply)
             }
+            window.onDocumentEnd = { [weak self] in self?.resetRecording() }
             window.onClose = { [weak self] in
-                self?.recordingShortcut = false
+                self?.resetRecording()
                 self?.editor = nil
                 self?.refreshListeners()
             }
@@ -520,6 +559,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         switch action {
+        case "setInputInspector":
+            guard let enabled = body["enabled"] as? Bool else { reply(nil, L("无法识别此操作。")); return }
+            setInspector(enabled)
+        case "startMouseSourceRecording":
+            guard let id = body["sessionId"] as? Int, id > lastMouseID, canRecordMouse else {
+                if !hasInputPermission() { requestInputPermission() }
+                reply(nil, L("无法开始录制，请重试。"))
+                return
+            }
+            guard beginMouse(id) else { reply(nil, L("监听未启动")); return }
+            reply(nil, nil)
+            return
+        case "cancelMouseSourceRecording":
+            if let id = body["sessionId"] as? Int, mouseSession?.id == id { finishMouse() }
+            reply(nil, nil)
+            return
         case "setShortcutRecording":
             guard let enabled = body["enabled"] as? Bool else {
                 reply(nil, L("无法读取快捷键录制状态。"))
@@ -533,14 +588,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
             recordingTimeout?.invalidate()
-            if enabled && editorPage == .sharing {
-                recordingTimeout = Timer.scheduledTimer(withTimeInterval: 35, repeats: false) { [weak self] _ in
-                    self?.recordingShortcut = false
-                    self?.refreshListeners(checkNaturalScroll: false)
+            if enabled { finishMouse() }
+            shortcutSession = enabled ? InputRouter.ShortcutRecording() : nil
+            let session = shortcutSession
+            let applied = refreshListeners(checkNaturalScroll: false)
+            if let session {
+                guard session.confirm(applied) else {
+                    if shortcutSession === session {
+                        shortcutSession = nil
+                        kvm?.setShortcutRecording(false)
+                    }
+                    reply(nil, L("无法开始录制，请重试。"))
+                    return
+                }
+                if editorPage == .sharing {
+                    recordingTimeout = Timer.scheduledTimer(withTimeInterval: 35, repeats: false) { [weak self, weak session] _ in
+                        guard let self, let session, self.shortcutSession === session else { return }
+                        self.shortcutSession = nil
+                        self.refreshListeners(checkNaturalScroll: false)
+                    }
                 }
             }
-            recordingShortcut = enabled
-            refreshListeners(checkNaturalScroll: false)
             reply(nil, nil)
             return
         case "state":
@@ -551,6 +619,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             preferences.set(choice.rawValue, forKey: "appLanguage")
+            inspector?.refreshLanguage()
             permissionGuide?.refreshLanguage()
             publishState()
         case "listRunningApps":
@@ -562,7 +631,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                       let path = body["path"] as? String else {
                     throw RuleError("找不到要处理的配置文件。")
                 }
-                let selected = kind == .rules ? rules.url : gestures.url
+                let selected: URL?
+                switch kind {
+                case .rules: selected = rules.url
+                case .gestures: selected = gestures.url
+                case .mouseRules: selected = mouseRules.url
+                }
                 let url = try ConfigurationFile.selectedURL(selected, matching: path)
                 if action == "showConfiguration" {
                     NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -576,6 +650,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     switch kind {
                     case .rules: store.reset(path: path, completion: finish)
                     case .gestures: store.gestures.reset(path: path, completion: finish)
+                    case .mouseRules: store.mouseRules.reset(path: path, completion: finish)
                     }
                     return
                 }
@@ -587,7 +662,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             store.reload { [weak self] in reply(self?.editorState(), nil) }
             return
         case "save", "delete", "setRuleEnabled", "saveGesture", "deleteGesture", "setGestureEnabled",
-             "importGestures", "addExcludedApp", "removeExcludedApp":
+             "importGestures", "addExcludedApp", "removeExcludedApp", "saveMouseRule", "deleteMouseRule",
+             "setMouseRuleEnabled":
             let finish: (Result<Void, Error>) -> Void = { [weak self] result in
                 switch result {
                 case .success: reply(self?.editorState(), nil)
@@ -601,6 +677,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     store.update(try Self.decodeEnabled(body), at: revision, completion: finish)
                 case "setGestureEnabled":
                     store.gestures.update(try Self.decodeEnabled(body), at: revision, completion: finish)
+                case "setMouseRuleEnabled":
+                    store.mouseRules.update(try Self.decodeEnabled(body), at: revision, completion: finish)
+                case "saveMouseRule", "deleteMouseRule":
+                    let change = try Self.decodeEdit(body, deleting: action == "deleteMouseRule", draftKey: "mouseRule") { draft in
+                        let data = try JSONSerialization.data(withJSONObject: draft)
+                        guard var rule = try? JSONDecoder().decode(MouseRuleDraft.self, from: data) else {
+                            throw RuleError("无法读取鼠标按键规则，字段类型须正确。")
+                        }
+                        let name = rule.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        rule.name = name?.isEmpty == false ? name : nil
+                        return rule
+                    }
+                    store.mouseRules.update(change, at: revision, completion: finish)
                 case "save", "delete":
                     let change = try Self.decodeEdit(body, deleting: action == "delete", draftKey: "rule") { draft in
                         guard let source = draft["from"] as? String,
@@ -620,12 +709,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let bundleID = body["bundleId"] as? String else {
                         throw RuleError("请输入应用的 Bundle ID。")
                     }
-                    store.gestures.addExcludedApp(bundleID, at: revision, completion: finish)
+                    if body["manual"] as? Bool == true {
+                        store.gestures.setManualExclusion(bundleID, excluded: true, at: revision, completion: finish)
+                    } else {
+                        store.gestures.addExcludedApp(bundleID, at: revision, completion: finish)
+                    }
                 case "removeExcludedApp":
                     guard let bundleID = body["bundleId"] as? String else {
                         throw RuleError("找不到要移除的应用。")
                     }
-                    store.gestures.removeExcludedApp(bundleID, at: revision, completion: finish)
+                    if body["manual"] as? Bool == true {
+                        store.gestures.setManualExclusion(bundleID, excluded: false, at: revision, completion: finish)
+                    } else {
+                        store.gestures.removeExcludedApp(bundleID, at: revision, completion: finish)
+                    }
                 default:
                     let change = try Self.decodeEdit(body, deleting: action == "deleteGesture", draftKey: "gestureRule") { draft in
                         guard let gesture = draft["gesture"] as? String, let name = draft["name"] as? String,
@@ -656,6 +753,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             preferences.set(visible, forKey: "showInMenuBar")
             statusItem.isVisible = visible
+        case "setMouseButtonRemap":
+            guard let enabled = body["enabled"] as? Bool else {
+                reply(nil, L("无法读取鼠标功能开关。"))
+                return
+            }
+            setMouseFeature(.buttons, enabled: enabled)
         case "setReverseMouseScroll", "setMouseGestures", "setGestureOverlay":
             guard let enabled = body["enabled"] as? Bool else {
                 reply(nil, L("无法读取鼠标功能开关。"))
@@ -941,8 +1044,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         KVMController.hasInputPermission()
     }
 
-    private func refreshListeners(retry: Bool = false, checkNaturalScroll: Bool = true) {
-        let oldStates = [remappingState, mouseScrollState, mouseGestureState]
+    private var refreshPending = false
+    private var terminating = false
+
+    // A running tap alone does not acknowledge a new recording session.
+    @discardableResult
+    private func refreshListeners(retry: Bool = false, checkNaturalScroll: Bool = true) -> InputRouter.ListenerResult? {
+        guard !terminating else { return nil }
+        let oldStates = [remappingState, mouseScrollState, mouseGestureState, mouseButtonState]
         let oldPermission = permissionGranted
         let oldNaturalScroll = systemNaturalScroll
         if checkNaturalScroll { systemNaturalScroll = SystemNaturalScroll.read() ?? systemNaturalScroll }
@@ -950,25 +1059,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let keyboard = rules.hasRules && wantsRemapping
         let gesturesAvailable = wantsMouseGestures
         let scrollAvailable = wantsMouseScrollReversal && inputRouter.scrollAvailable
-        let wantsTap = permissionGranted && (keyboard || gesturesAvailable || scrollAvailable || sharingEnabled)
+        let buttons = mouseRules.hasRules && wantsMouseButtonRemap
+        let wantsTap = permissionGranted && (keyboard || gesturesAvailable || scrollAvailable || sharingEnabled
+            || buttons || mouseSession != nil || inspector?.running == true)
         let wasSharing = inputRouter.isRunning
-        let frontmostID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased()
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let frontmostID = frontmost?.bundleIdentifier?.lowercased()
         let excluded = frontmostID.map { gestures.document?.excludedBundleIDs.contains($0) == true } ?? false
         var settings = InputRouter.Settings()
         settings.rules = rules.document?.compiled ?? [:]
+        settings.frontmostPID = frontmost?.processIdentifier ?? 0
+        settings.frontmost = frontmost?.localizedName ?? frontmostID ?? "—"
+        settings.mouseRules = permissionGranted && buttons ? mouseRules.document : nil
+        settings.mouseExcluded = frontmostID.map { gestures.document?.manualExcludedBundleIDs.contains($0) == true } ?? false
+        settings.mouseRecording = permissionGranted ? mouseSession : nil
         settings.gestureActions = gestures.document?.compiled ?? [:]
         settings.keyboard = permissionGranted && keyboard
         settings.reverseScroll = permissionGranted && scrollAvailable
         settings.gestures = permissionGranted && gesturesAvailable
         settings.showOverlay = showsGestureOverlay
         settings.excludedFrontmostApp = excluded
-        settings.recordingShortcut = recordingShortcut && NSApp.isActive && editor?.window?.isKeyWindow == true
-        kvm?.setShortcutRecording(settings.recordingShortcut)
+        if NSApp.isActive && editor?.window?.isKeyWindow == true { settings.shortcutSession = shortcutSession }
+        if !settings.recordingShortcut { kvm?.setShortcutRecording(false) }
         settings.naturalScroll = systemNaturalScroll
         kvm?.updateScrollSettings(natural: systemNaturalScroll == true, reverse: wantsMouseScrollReversal)
-        let running = inputRouter.configure(settings, listen: wantsTap,
-                                            canPost: permissionGranted || oldPermission,
-                                            retry: retry || !listenerFailed || wasSharing)
+        guard let result = inputRouter.configureFromHost(settings, listen: wantsTap,
+                                                         canPost: permissionGranted,
+                                                         retry: retry || !listenerFailed || wasSharing) else {
+            // Retry with freshly read state, never a retained recording request.
+            if !refreshPending {
+                refreshPending = true
+                inputRouter.afterOwner { [weak self] in
+                    self?.refreshPending = false
+                    self?.refreshListeners(retry: true)
+                }
+            }
+            if inspector?.running == true && (!permissionGranted || inputRouter.stalled) { inspector?.suspend() }
+            if mouseSession != nil && !canRecordMouse { finishMouse() }
+            return nil
+        }
+        if settings.recordingShortcut { kvm?.setShortcutRecording(result.shortcutSession?.active == true) }
+        let running = result.running
         func status(_ requested: Bool, supported: Bool = true) -> RemappingState {
             if !requested { return .paused }
             if !permissionGranted { return .permission }
@@ -977,6 +1108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         remappingState = rules.hasRules ? status(keyboard) : .rules
         mouseScrollState = status(wantsMouseScrollReversal, supported: scrollAvailable)
         mouseGestureState = status(wantsMouseGestures)
+        mouseButtonState = mouseRules.hasRules ? status(buttons) : .rules
+        if mouseSession != nil && (!canRecordMouse || !running) { finishMouse() }
+        if inspector?.running == true && (!running || !permissionGranted) { inspector?.suspend() }
 
         if !permissionGranted {
             permissionGuide?.showPermissionInstructionsIfRetrying()
@@ -1005,10 +1139,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusTimer?.invalidate()
             statusTimer = nil
         }
-        if oldStates != [remappingState, mouseScrollState, mouseGestureState]
+        if oldStates != [remappingState, mouseScrollState, mouseGestureState, mouseButtonState]
             || oldPermission != permissionGranted || oldNaturalScroll != systemNaturalScroll {
             publishState()
         }
+        return result
     }
 
     private static func runningAppCandidate(_ app: NSRunningApplication) -> RunningApps.Candidate {
@@ -1094,7 +1229,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         gestureData["excludedAppItems"] = excluded.map(excludedApp)
         let language = AppText.selection
         return ["serial": stateSerial, "page": editorPage.rawValue, "language": language.resolved().rawValue,
-                "capabilities": ["pages": build.editorPages.map(\.rawValue)], "kvm": sharingState,
+                "capabilities": ["pages": build.editorPages.map(\.rawValue), "mouseButtonRemap": true, "inputInspector": true],
+                "inputInspector": ["enabled": inspector?.enabled == true], "kvm": sharingState,
                 "languageSelection": language.rawValue,
                 "about": ["icon": appIcon, "version": appVersion, "notices": notices,
                           "buildInfo": build.info,
@@ -1105,7 +1241,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                              "reverseMouseScroll": wantsMouseScrollReversal, "mouseScrollState": mouseScrollState.rawValue,
                              "systemNaturalScroll": systemNaturalScroll.map { $0 as Any } ?? NSNull(),
                              "mouseGesturesEnabled": wantsMouseGestures, "mouseGestureState": mouseGestureState.rawValue,
-                             "showGestureOverlay": showsGestureOverlay],
+                             "mouseButtonRemapState": mouseButtonState.rawValue,
+                             "showGestureOverlay": showsGestureOverlay, "mouseButtonRemapEnabled": wantsMouseButtonRemap],
                 "permission": ["granted": permissionGranted, "listenerFailed": listenerFailed,
                                "pane": permissionPane, "dragAuthorization": dragAuthorization,
                                "appPath": Bundle.main.bundleURL.path],
@@ -1113,7 +1250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "gestureRecognition": ["start": MouseGestureRecognizer.startThreshold,
                                        "turn": MouseGestureRecognizer.turnThreshold,
                                        "maxSteps": MouseGestureRecognizer.maxSteps],
-                "rules": rules.editorData, "gestures": gestureData, "pendingFolder": pendingFolder?.path ?? "",
+                "rules": rules.editorData, "mouseRules": mouseRules.editorData, "gestures": gestureData, "pendingFolder": pendingFolder?.path ?? "",
                 "choosingFolder": isChoosingFolder, "folderError": L(folderError),
                 "remapping": ["state": remappingState.rawValue, "text": L(remappingState.title),
                               "requested": wantsRemapping, "version": appVersion]]
@@ -1122,7 +1259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func publishState() {
         let status = MenuBarStatus(keyboardActive: remappingState == .active,
                                    scrollActive: mouseScrollState == .active,
-                                   gesturesActive: mouseGestureState == .active)
+                                   gesturesActive: mouseGestureState == .active, buttonsActive: mouseButtonState == .active)
         if let button = statusItem.button {
             if menuBarIconState?.keyboard != status.keyboardActive || menuBarIconState?.mouse != status.mouseActive {
                 button.image = Self.makeMenuBarIcon(keyboardActive: status.keyboardActive, mouseActive: status.mouseActive)
@@ -1134,6 +1271,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 button.setAccessibilityLabel(toolTip)
             }
         }
+        mouseButtonsItem.title = L("启用鼠标按键改键")
+        mouseButtonsItem.state = wantsMouseButtonRemap ? .on : .off
+        inspectorItem.title = L("输入检测")
+        inspectorItem.state = inspector?.enabled == true ? .on : .off
         reverseScrollItem.title = L("反转鼠标滚轮")
         mouseGesturesItem.title = L("启用右键手势")
         keyboardItem.title = L("启用键盘改键")
@@ -1197,3 +1338,118 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+
+private extension AppDelegate {
+    var localControl: Bool {
+        (sharingState["inputMode"] as? String ?? "local") == "local"
+            && (sharingState["handoffTarget"] as? String ?? "").isEmpty
+    }
+
+    var sessionSafe: Bool {
+        inactiveSources.isEmpty && !IsSecureEventInputEnabled() && hasInputPermission()
+    }
+
+    var canRecordMouse: Bool {
+        editorPage == .mouse && NSApp.isActive && editor?.window?.isKeyWindow == true
+            && localControl && sessionSafe
+    }
+
+    func beginMouse(_ id: Int) -> Bool {
+        finishMouse()
+        lastMouseID = id
+        recordingTimeout?.invalidate()
+        shortcutSession = nil
+        let session = MouseRecording(id: id)
+        mouseSession = session
+        session.completion = { [weak self, weak session] button, modifiers in
+            DispatchQueue.main.async {
+                guard let self, let session, self.mouseSession === session else { return }
+                self.finishMouse(button: button, modifiers: modifiers)
+            }
+        }
+        let timer = Timer(timeInterval: 30, repeats: false) { [weak self, weak session] _ in
+            if let session, self?.mouseSession === session { self?.finishMouse() }
+        }
+        mouseTimeout = timer
+        RunLoop.main.add(timer, forMode: .common)
+        guard refreshListeners(retry: true, checkNaturalScroll: false)?.recordingReady == true,
+              mouseSession === session, canRecordMouse, DispatchTime.now().uptimeNanoseconds < session.deadline else {
+            if mouseSession === session { finishMouse() }
+            return false
+        }
+        return true
+    }
+
+    func finishMouse(button: Int? = nil, modifiers: [String] = [], notify: Bool = true) {
+        guard let session = mouseSession else { return }
+        session.invalidate()
+        mouseSession = nil
+        mouseTimeout?.invalidate()
+        mouseTimeout = nil
+        refreshListeners(checkNaturalScroll: false)
+        guard notify, let editor else { return }
+        var result: [String: Any] = ["sessionId": session.id, "status": "cancelled"]
+        if let button, canRecordMouse, DispatchTime.now().uptimeNanoseconds < session.deadline {
+            result["status"] = "captured"
+            result["source"] = ["buttonNumber": button, "modifiers": modifiers]
+        }
+        var state = editorState()
+        state["mouseSourceRecording"] = result
+        editor.updateState(state)
+    }
+
+    func resetRecording() {
+        lastMouseID = 0
+        recordingTimeout?.invalidate()
+        shortcutSession = nil
+        finishMouse(notify: false)
+        refreshListeners(checkNaturalScroll: false)
+    }
+
+    @objc func toggleInspector() { setInspector(inspector?.enabled != true) }
+
+    func setInspector(_ enabled: Bool) {
+        if enabled {
+            guard hasInputPermission() else { requestInputPermission(); return }
+            if inspector == nil {
+                let panel = InputInspector(router: inputRouter)
+                panel.permitted = { [weak self] in self?.sessionSafe == true }
+                panel.changed = { [weak self] in
+                    guard let self else { return }
+                    if self.inspector?.running == true {
+                        self.refreshListeners(retry: true, checkNaturalScroll: false)
+                    } else {
+                        // A stalled owner cannot delay clearing the panel or closing the window.
+                        self.inputRouter.afterOwner { [weak self] in
+                            self?.refreshListeners(checkNaturalScroll: false)
+                        }
+                    }
+                    self.publishState()
+                }
+                inspector = panel
+            }
+            inspector?.open()
+        } else { inspector?.close() }
+        publishState()
+    }
+
+    func setSession(_ active: Bool, source: String) {
+        if active { inactiveSources.remove(source) }
+        else {
+            inactiveSources.insert(source)
+            if inspector?.enabled == true { inspector?.suspend() }
+            finishMouse()
+        }
+    }
+
+    @objc func lockChanged(_ notification: Notification) {
+        setSession(notification.name.rawValue == "com.apple.screenIsUnlocked", source: "lock")
+    }
+}
+
+extension AppDelegate {
+    func applicationDidResignActive(_ notification: Notification) { finishMouse() }
+    func applicationDidHide(_ notification: Notification) {
+        if inspector?.enabled == true { inspector?.suspend() }
+    }
+}

@@ -156,6 +156,7 @@ struct KeyRule {
     let from: Shortcut
     let to: Target
     let allowExtra: Bool
+    var trace: RuleTrace? = nil
 }
 
 final class KeyboardRemapper {
@@ -177,32 +178,12 @@ final class KeyboardRemapper {
         case media(code: Int, down: Bool, flags: CGEventFlags)
     }
 
-    func releasePressedKeys(post releaseKeys: Bool) {
-        defer { pressed.removeAll(keepingCapacity: true) }
-        guard releaseKeys, !pressed.isEmpty else { return }
-        let held = Modifiers.held(in: CGEventSource.flagsState(.combinedSessionState))
-        for rule in pressed.values {
-            let extra = rule.from.extraModifiers(in: held)
-            let release: CGEvent?
-            switch rule.to {
-            case .key(let target):
-                release = CGEvent(keyboardEventSource: nil, virtualKey: target.key, keyDown: false)
-                if let release {
-                    release.flags = Modifiers.replacing(release.flags, with: extra.union(target.modifiers))
-                }
-            case .media(let code):
-                MediaKey.post(code: code, isDown: false, flags: Modifiers.replacing([], with: extra))
-                continue
-            }
-            if let release {
-                SyntheticEvent.mark(release)
-                release.post(tap: .cghidEventTap)
-            }
-        }
-    }
+    // InputRouter balances outputs shared with physical and mouse presses.
+    func reset() { pressed.removeAll(keepingCapacity: true) }
 
     // Keep the original mapping until key-up, even if the rules or modifiers change.
-    func route(_ event: CGEvent, type: CGEventType, recording: Bool = false) -> Route {
+    func route(_ event: CGEvent, type: CGEventType, recording: Bool = false,
+               matched: (KeyRule) -> Void = { _ in }) -> Route {
         guard !SyntheticEvent.contains(event), type == .keyDown || type == .keyUp else {
             return .keyboard(event)
         }
@@ -222,6 +203,7 @@ final class KeyboardRemapper {
         guard let rule = isDown ? pressed[key] : pressed.removeValue(forKey: key) else {
             return .keyboard(event)
         }
+        matched(rule)
         switch rule.to {
         case .key(let target):
             event.setIntegerValueField(.keyboardEventKeycode, value: Int64(target.key))

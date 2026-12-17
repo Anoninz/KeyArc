@@ -186,18 +186,33 @@ console.log("PASS setup guide markup, scenario copy, and complete English transl
 // Exercise the actual editor with a minimal DOM and a native bridge that records requests.
 function loadEditor() {
   const elements = new Map();
-  const element = () => ({
-    dataset: {}, children: [], textContent: "", hidden: false, ownerDocument: {}, style: {}, classList: { add() {} },
-    addEventListener() {}, append() {}, replaceChildren() {}, focus() {}, scrollIntoView() {},
-    getAttribute(name) { return this[name]; }, setAttribute(name, value) { this[name] = value; },
-    removeAttribute(name) { delete this[name]; }, querySelector: element, insertRow: element, insertCell: element,
-  });
+  const element = () => {
+    const subelements = new Map();
+    return {
+      dataset: {}, children: [], textContent: "", hidden: false, ownerDocument: {}, style: {}, classList: { add() {} },
+      addEventListener() {}, append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = nodes; },
+      add(node) { this.append(node); if (this.value === undefined) this.value = node.value; },
+      get options() { return this.children; },
+      get valueAsNumber() { return this.value === "" || this.value === undefined ? NaN : Number(this.value); },
+      focus() {}, scrollIntoView() {}, showModal() { this.open = true; },
+      close() { this.open = false; this.onclose?.(); }, click() { return this.onclick?.(); },
+      getAttribute(name) { return this[name]; }, setAttribute(name, value) { this[name] = value; },
+      removeAttribute(name) { delete this[name]; },
+      querySelector(selector) {
+        if (!subelements.has(selector)) subelements.set(selector, element());
+        return subelements.get(selector);
+      },
+      insertRow() { const row = element(); this.append(row); return row; },
+      insertCell() { const cell = element(); this.append(cell); return cell; },
+    };
+  };
   const get = selector => {
-    if (!elements.has(selector)) elements.set(selector, { ...element(), id: selector.slice(1) });
+    if (!elements.has(selector)) elements.set(selector, Object.assign(element(), { id: selector.slice(1) }));
     return elements.get(selector);
   };
   const nav = [];
-  for (const [tag] of page.matchAll(/<(?:button|section)\b[^>]*>/g)) {
+  for (const [tag] of page.matchAll(/<(?:button|section|dialog)\b[^>]*>/g)) {
     const id = tag.match(/\bid="([^"]+)"/)?.[1];
     const name = tag.match(/data-page="([^"]+)"/)?.[1];
     if (!id && !name) continue;
@@ -205,21 +220,32 @@ function loadEditor() {
     node.hidden = /\shidden\b/.test(tag);
     if (name) { node.dataset.page = name; nav.push(node); }
   }
+  const windowEvents = new EventTarget(), documentEvents = new EventTarget();
   const document = {
     documentElement: {}, createTreeWalker: () => ({ nextNode: () => false }), createElement: element,
     querySelector: get, querySelectorAll: selector => selector === ".nav-button" ? nav : [],
-    addEventListener() {},
+    addEventListener: documentEvents.addEventListener.bind(documentEvents),
+    removeEventListener: documentEvents.removeEventListener.bind(documentEvents),
   };
   const requests = [];
   const window = {
-    addEventListener() {}, keyArcEnglish: english, keyArcSharing: require("../Resources/sharing.js"),
+    removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
+    addEventListener: windowEvents.addEventListener.bind(windowEvents), keyArcEnglish: english, keyArcSharing: require("../Resources/sharing.js"),
     keyArcLayout: { create: () => ({ update() {} }) },
     webkit: { messageHandlers: { keyboardRules: { postMessage: body => { requests.push(body); } } } },
   };
-  const context = { document, window, NodeFilter: { SHOW_TEXT: 4 }, Option: class {}, ResizeObserver: class { observe() {} } };
+  const timers = new Map();
+  let timerId = 0;
+  const context = {
+    document, window, NodeFilter: { SHOW_TEXT: 4 },
+    Option: class { constructor(label, value) { this.textContent = label; this.value = value; } },
+    ResizeObserver: class { observe() {} },
+    setTimeout(callback, delay) { timers.set(++timerId, { callback, delay }); return timerId; },
+    clearTimeout: id => timers.delete(id),
+  };
   runInNewContext(bridge, context);
   for (const [, source] of page.matchAll(/<script>([\s\S]*?)<\/script>/g)) runInNewContext(source, context);
-  return { get, window, requests, rows: runInNewContext("pairedRows", context), sharingStatus: context.sharingStatus };
+  return { get, window, requests, windowEvents, documentEvents, timers, rows: runInNewContext("pairedRows", context), sharingStatus: context.sharingStatus };
 }
 
 const { sharingStatus } = loadEditor();
@@ -418,3 +444,218 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
   console.error(error);
   process.exitCode = 1;
 });
+
+(async () => {
+  const mouseActions = ["setInputInspector", "setMouseButtonRemap", "saveMouseRule", "deleteMouseRule",
+    "setMouseRuleEnabled", "startMouseSourceRecording", "cancelMouseSourceRecording"];
+  for (const action of mouseActions) assert.ok(!allowlist.includes('"' + action + '"'), action);
+  assert.match(page, /id="mouse-remap-title">鼠标按键改键<\/h2>/);
+  assert.equal(english["鼠标按键改键"], "Mouse Button Remapping");
+  assert.match(english["用中键（按钮 3）和更高编号的鼠标按键触发快捷键或媒体操作。"], /middle button \(button 3\) or a higher-numbered mouse button/);
+  assert.match(english["请按一下中键或更高编号的鼠标按键，可同时按修饰键。按 Esc 取消。"], /middle button or a higher-numbered mouse button/);
+
+
+  const state = {
+    page: "mouse", language: "en", kvm: { platform: "macos" }, settings: {},
+    remapping: { state: "paused" }, rules: { rules: [], keys: ["a"], media: ["PLAY"] },
+    mouseRules: { path: "/test/mouse-rules.json", revision: "", ready: true, rules: [] },
+    gestures: { path: "/test/gestures.json", revision: "", ready: true, entries: [],
+      excludedApps: ["com.apple.ScreenSharing"], manualExcludedApps: [], defaultScreenSharingExclusion: true },
+    updates: {}, permission: {},
+  };
+  const all = { mouseButtonRemap: true, inputInspector: true };
+  for (const [capabilities, platform, mouseVisible, detectorVisible] of [
+    [undefined, "macos", false, false],
+    [{ mouseButtonRemap: 1, inputInspector: "true" }, "macos", false, false],
+    [{ mouseButtonRemap: true }, "macos", true, false],
+    [{ inputInspector: true }, "macos", false, true],
+    [all, "windows", false, false],
+    [all, "linux", false, false],
+  ]) {
+    const { get, window, requests } = loadEditor();
+    for (const id of ["#mouse-remap-group", "#rules-input-inspector", "#mouse-input-inspector", "#mouse-rule-dialog"]) {
+      assert.equal(get(id).hidden, true, id + " starts hidden");
+    }
+    await new Promise(setImmediate);
+    window.showAppState({ ...state, serial: 1, capabilities, kvm: { platform } });
+    assert.equal(get("#mouse-remap-group").hidden, !mouseVisible);
+    assert.equal(get("#shared-exclusion-description").hidden, !mouseVisible);
+    for (const id of ["#rules-input-inspector", "#mouse-input-inspector"]) assert.equal(get(id).hidden, !detectorVisible);
+    const before = requests.length;
+    if (!mouseVisible) {
+      get("#mouse-remap-enabled").onchange({ target: { checked: true } });
+      get("#add-mouse-rule").onclick();
+      get("#record-mouse-source").onclick();
+    }
+    if (!detectorVisible) get("#rules-input-inspector").onclick();
+    assert.equal(requests.length, before, "Unavailable features issue no requests");
+  }
+
+  for (const [page, selector, platform, capabilities, waitForOwner] of [
+    ["mouse", "#mouse-rule-to", "macos", all, true],
+    ["rules", "#from", "macos", all, true],
+    ["rules", "#to", "macos", undefined, false],
+    ["rules", "#from", "windows", all, false],
+  ]) {
+    const { window, get, documentEvents, windowEvents } = loadEditor();
+    await new Promise(setImmediate);
+    window.showAppState({ ...state, serial: 1, page, capabilities, kvm: { platform } });
+    get(page === "mouse" ? "#add-mouse-rule" : "#add").onclick();
+    const [row, selectors] = get(selector).children;
+    const [button, hint] = row.children;
+    const key = selectors.children[1];
+    const starts = [];
+    window.webkit.messageHandlers.keyboardRules.postMessage = message => {
+      if (message.action === "setShortcutRecording" && message.enabled) {
+        return new Promise((resolve, reject) => starts.push({ resolve, reject }));
+      }
+    };
+    const press = name => documentEvents.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }),
+      { key: name, code: "Key" + name.toUpperCase(), getModifierState: () => false }));
+    button.onclick();
+    assert.equal(button["aria-pressed"], String(!waitForOwner));
+    press("a");
+    await new Promise(setImmediate);
+    if (!waitForOwner) {
+      assert.equal(key.value, "a", "Old hosts and Windows keep immediate web recording");
+      starts[0].resolve();
+      continue;
+    }
+    assert.equal(key.value, "", "No shortcut is recorded before the native acknowledgement");
+    starts[0].reject(new Error("timeout"));
+    await new Promise(setImmediate);
+    assert.equal(button["aria-pressed"], "false");
+    assert.equal(hint.textContent, english["无法开始录制，请手动选择。"]);
+    button.onclick();
+    windowEvents.dispatchEvent(new Event("blur"));
+    button.onclick();
+    await new Promise(setImmediate);
+    starts[1].resolve();
+    await new Promise(setImmediate);
+    assert.equal(button["aria-pressed"], "false", "A late acknowledgement cannot activate the next attempt");
+    starts[2].resolve();
+    await new Promise(setImmediate);
+    assert.equal(button["aria-pressed"], "true");
+    press("a");
+    assert.equal(key.value, "a");
+    assert.equal(button["aria-pressed"], "false");
+  }
+  console.log("PASS keyboard and mouse shortcut acknowledgement, rejection, stale reply and legacy hosts");
+
+  const { window, get, requests, windowEvents, documentEvents, timers } = loadEditor();
+  await new Promise(setImmediate);
+  let serial = 0;
+  let current = { ...state, capabilities: all };
+  const show = (patch = {}) => {
+    current = { ...current, ...patch };
+    window.showAppState({ ...current, serial: ++serial });
+  };
+  show();
+  assert.equal(get("#rules-input-inspector")["aria-pressed"], "false");
+  await get("#mouse-input-inspector").onclick();
+  assert.equal(requests.at(-1).action, "setInputInspector");
+  assert.equal(requests.at(-1).enabled, true);
+  show({ inputInspector: { enabled: true } });
+  for (const id of ["#rules-input-inspector", "#mouse-input-inspector"]) assert.equal(get(id)["aria-pressed"], "true");
+  await get("#rules-input-inspector").onclick();
+  assert.equal(requests.at(-1).action, "setInputInspector");
+  assert.equal(requests.at(-1).enabled, false);
+  show({ inputInspector: { enabled: false }, settings: { ...state.settings, mouseButtonRemapState: "permission" } });
+  assert.equal(get("#mouse-remap-action").hidden, false);
+  await get("#mouse-remap-action").onclick();
+  assert.equal(requests.at(-1).action, "authorize");
+  show({ settings: { ...state.settings, mouseButtonRemapState: "listener" } });
+  await get("#mouse-remap-action").onclick();
+  assert.equal(requests.at(-1).action, "check");
+  await get("#mouse-remap-enabled").onchange({ target: { checked: true } });
+  assert.equal(requests.at(-1).action, "setMouseButtonRemap");
+  assert.equal(requests.at(-1).enabled, true);
+  get("#excluded-app-input").value = "com.apple.ScreenSharing";
+  await get("#excluded-app-form").onsubmit({ preventDefault() {} });
+  assert.equal(requests.at(-1).action, "addExcludedApp");
+  assert.equal(requests.at(-1).manual, true);
+  assert.equal(requests.at(-1).path, state.gestures.path);
+  const excludedList = get("#excluded-app-list");
+  assert.equal(excludedList.children[0].children.at(-1).textContent, "Allow Right-Click Gestures");
+  show({ gestures: { ...state.gestures, revision: "explicit", manualExcludedApps: ["com.apple.ScreenSharing"],
+    defaultScreenSharingExclusion: false } });
+  const removeManual = excludedList.children[0].children.at(-1);
+  assert.equal(removeManual.textContent, "Remove Exclusion");
+  await removeManual.onclick();
+  assert.equal(requests.at(-1).action, "removeExcludedApp");
+  assert.equal(requests.at(-1).manual, true);
+  assert.equal(requests.at(-1).revision, "explicit");
+
+
+  get("#add-mouse-rule").onclick();
+  const record = get("#record-mouse-source"), input = get("#mouse-button-number");
+  assert.equal(get("#mouse-rule-dialog").open, true);
+  const start = async () => {
+    await record.onclick();
+    assert.equal(requests.at(-1).action, "startMouseSourceRecording");
+    assert.equal(record["aria-pressed"], "true");
+    return requests.at(-1).sessionId;
+  };
+  const checkCancel = async session => {
+    await new Promise(setImmediate);
+    assert.equal(requests.at(-1).action, "cancelMouseSourceRecording");
+    assert.equal(requests.at(-1).sessionId, session);
+    assert.equal(record["aria-pressed"], "false");
+  };
+  const first = await start();
+  const escape = Object.assign(new Event("keydown", { cancelable: true }), { key: "Escape" });
+  documentEvents.dispatchEvent(escape);
+  assert.equal(escape.defaultPrevented, true);
+  await checkCancel(first);
+  const second = await start();
+  assert.notEqual(first, second);
+  show({ mouseSourceRecording: { sessionId: first, status: "captured", source: { buttonNumber: 99, modifiers: [] } } });
+  assert.equal(input.value, "");
+  show({ mouseSourceRecording: { sessionId: second, status: "captured", source: { buttonNumber: 4, modifiers: ["rightCmd"] } } });
+  assert.equal(input.value, 5);
+  assert.equal(record["aria-pressed"], "false");
+  assert.equal(requests.at(-1).action, "startMouseSourceRecording", "A successful one-shot capture is already closed natively");
+  const third = await start();
+  const deadline = [...timers.values()].find(timer => timer.delay === 30000);
+  assert.ok(deadline);
+  deadline.callback();
+  await checkCancel(third);
+
+  const fourth = await start();
+  windowEvents.dispatchEvent(new Event("blur"));
+  await checkCancel(fourth);
+  const fifth = await start();
+  show({ kvm: { platform: "macos", inputMode: "remote" } });
+  await checkCancel(fifth);
+  record.onclick();
+  await checkCancel(fifth);
+  show({ kvm: { platform: "macos", inputMode: "local" } });
+  const sixth = await start();
+  show({ page: "rules" });
+  await checkCancel(sixth);
+  assert.equal(get("#mouse-rule-dialog").open, false);
+
+  show({ page: "mouse" });
+  get("#add-mouse-rule").onclick();
+  const seventh = await start();
+  get("#mouse-rule-cancel").onclick();
+  await checkCancel(seventh);
+
+  get("#add-mouse-rule").onclick();
+  const last = await start();
+  show({ mouseSourceRecording: { sessionId: last, status: "captured", source: { buttonNumber: 3, modifiers: ["rightCmd"] } } });
+  get("#mouse-rule-kind").value = "media";
+  get("#mouse-rule-kind").onchange();
+  await get("#mouse-rule-form").onsubmit({ preventDefault() {} });
+  const save = requests.at(-1);
+  assert.equal(save.action, "saveMouseRule");
+  assert.equal(save.path, state.mouseRules.path);
+  assert.equal(save.revision, state.mouseRules.revision);
+  assert.equal(save.index, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(save.mouseRule)), {
+    buttonNumber: 3, modifiers: ["rightCmd"], allowExtraModifiers: false, name: "", enabled: true, media: "PLAY",
+  });
+  assert.doesNotMatch(page.slice(page.indexOf("let nextMouseSourceSession"), page.indexOf("const directions")),
+    /(?:mousedown|mouseup|auxclick|pointerdown|event\.button)/);
+  console.log("PASS mouse editor capabilities, shared exclusions, inspector toggle, and one-shot capture lifecycle");
+})().catch(error => { console.error(error); process.exitCode = 1; });

@@ -368,10 +368,12 @@
   .actions { display: flex; justify-content: flex-end; gap: 7px; }
   #delete-rule { margin-inline-end: auto; }
   #delete-description, #gesture-delete-description { margin: 0 0 16px; }
-  #gesture-fields { display: grid; gap: 10px; }
-  #gesture-fields fieldset { margin-bottom: 0; }
-  #gesture-edit-actions, #gesture-edit-error { margin-top: 12px; }
-  #gesture-delete { margin-inline-end: auto; }
+  #gesture-fields, #mouse-rule-fields { display: grid; gap: 10px; }
+  #gesture-fields fieldset, #mouse-rule-fields fieldset { margin-bottom: 0; }
+  #gesture-edit-actions, #gesture-edit-error, #mouse-rule-actions, #mouse-rule-error { margin-top: 12px; }
+  #gesture-delete, #mouse-rule-delete { margin-inline-end: auto; }
+  #mouse-button-number { width: 9ch; }
+  #mouse-source-modifiers { margin-block: 8px; }
   .gesture-input { display: grid; gap: 7px; }
   .gesture-preview { color: var(--accent); font-weight: 650; min-height: 25px; }
   .gesture-pad {
@@ -599,6 +601,7 @@
         <h1 id="rules-title" tabindex="-1">键盘设置</h1>
         <p id="status" class="hint" role="status"></p>
       </div>
+      <button id="rules-input-inspector" class="edit" type="button" aria-pressed="false" hidden>输入检测</button>
     </header>
 
     <section class="settings-group" aria-label="键盘改键开关">
@@ -645,7 +648,41 @@
   </section>
 
   <section class="page" id="mouse-page" aria-labelledby="mouse-title" hidden>
-    <header class="page-header"><h1 id="mouse-title" tabindex="-1">鼠标设置</h1></header>
+    <header class="page-header">
+      <h1 id="mouse-title" tabindex="-1">鼠标设置</h1>
+      <button id="mouse-input-inspector" class="edit" type="button" aria-pressed="false" hidden>输入检测</button>
+    </header>
+    <section id="mouse-remap-group" class="settings-group" aria-labelledby="mouse-remap-title" hidden>
+      <h2 id="mouse-remap-title">鼠标按键改键</h2>
+      <div class="settings-card">
+        <div class="setting-row">
+          <div class="setting-copy">
+            <label class="field-title" for="mouse-remap-enabled">启用鼠标按键改键</label>
+            <p class="hint" id="mouse-remap-hint">用中键（按钮 3）和更高编号的鼠标按键触发快捷键或媒体操作。</p>
+            <p id="mouse-remap-status" class="hint" role="status" hidden></p>
+            <button id="mouse-remap-action" type="button" class="edit" hidden></button>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="mouse-remap-enabled" role="switch" aria-describedby="mouse-remap-hint">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+      </div>
+      <div id="mouse-rules-setup" class="panel" hidden>
+        <p class="hint">先在通用设置选好规则文件夹，即可添加规则。</p>
+        <button id="open-mouse-rule-settings" type="button">前往通用设置</button>
+      </div>
+      <div id="mouse-rules-problem" class="configuration-problem" data-file="mouse-rules" hidden>
+        <p class="problem" role="status"></p>
+      </div>
+      <div id="mouse-rule-table" class="table rule-table" hidden>
+        <table aria-label="鼠标按键规则">
+          <thead><tr><th scope="col">鼠标按钮</th><th scope="col">触发按键</th><th scope="col">动作说明</th><th scope="col">操作</th></tr></thead>
+          <tbody id="mouse-rule-rows"></tbody>
+          <tfoot><tr><td colspan="4"><button id="add-mouse-rule" class="edit" type="button">+ 新增规则</button></td></tr></tfoot>
+        </table>
+      </div>
+    </section>
     <section class="settings-group" aria-labelledby="scroll-title">
       <h2 id="scroll-title" tabindex="-1">滚轮</h2>
       <div class="settings-card">
@@ -716,7 +753,8 @@
           <button id="choose-running-app" class="primary" type="button" aria-expanded="false" aria-controls="running-apps-panel">从运行中的应用选择</button>
         </div>
       </div>
-      <p class="hint excluded-hint">在以下应用处于前台时自动跳过右键手势，适合游戏、3D 软件或远程桌面。</p>
+      <p id="gesture-exclusion-description" class="hint excluded-hint">在以下应用处于前台时自动跳过右键手势，适合游戏、3D 软件或远程桌面。</p>
+      <p id="shared-exclusion-description" class="hint excluded-hint" hidden>手动排除同时适用于鼠标按键改键和右键手势。系统「屏幕共享」的默认排除仅适用于右键手势。</p>
       <div id="running-apps-panel" class="settings-card running-apps-panel" hidden>
         <div class="page-header">
           <p id="running-apps-status" class="hint" role="status"></p>
@@ -988,6 +1026,52 @@
   </form>
 </dialog>
 
+<dialog id="mouse-rule-dialog" aria-labelledby="mouse-rule-title" hidden>
+  <form id="mouse-rule-form">
+    <h2 id="mouse-rule-title"></h2>
+    <div id="mouse-rule-fields">
+      <fieldset>
+        <legend>鼠标按钮</legend>
+        <div class="recording-row">
+          <button type="button" id="record-mouse-source" class="record-key" aria-pressed="false">录制鼠标按键</button>
+          <span id="mouse-source-hint" class="hint" role="status"></span>
+        </div>
+        <label class="checkbox">按钮编号
+          <input id="mouse-button-number" type="number" min="3" max="4294967296" step="1" required>
+        </label>
+        <div id="mouse-source-modifiers" class="modifier-grid"></div>
+        <label class="checkbox"><input id="mouse-allow-extra" type="checkbox">允许同时按其他修饰键</label>
+      </fieldset>
+      <fieldset>
+        <legend>改为</legend>
+        <div class="output">
+          <select id="mouse-rule-kind" aria-label="目标类型">
+            <option value="key">按键</option>
+            <option value="media">媒体键</option>
+          </select>
+          <div id="mouse-rule-to" class="key-controls"></div>
+          <select id="mouse-rule-media" aria-label="目标媒体键" hidden></select>
+        </div>
+      </fieldset>
+      <label class="gesture-name-field">动作说明（可选）<input id="mouse-rule-name" type="text"></label>
+      <label class="checkbox"><input id="mouse-rule-enabled" type="checkbox">启用这条规则</label>
+    </div>
+    <p id="mouse-rule-error" role="alert" hidden></p>
+    <div id="mouse-rule-actions" class="actions">
+      <button id="mouse-rule-delete" type="button" class="destructive" hidden>删除这条规则</button>
+      <button id="mouse-rule-cancel" type="button">取消</button>
+      <button id="mouse-rule-save" type="submit" class="primary">保存规则</button>
+    </div>
+    <div id="mouse-rule-delete-confirmation" hidden>
+      <p id="mouse-rule-delete-description"></p>
+      <div class="actions">
+        <button id="mouse-rule-cancel-delete" type="button">取消</button>
+        <button id="mouse-rule-confirm-delete" type="button" class="destructive">确认删除</button>
+      </div>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="rule-dialog" aria-labelledby="edit-title">
   <form id="rule-form">
     <h2 id="edit-title"></h2>
@@ -1194,6 +1278,325 @@
   let trialPath = [];
   let feedbackTimer;
   let runningAppsRequest = 0;
+  const mouseRuleDialog = $("#mouse-rule-dialog");
+  let mouseRuleModel;
+  let mouseRuleEdit;
+  let mouseOutputPicker;
+  let mouseModifierPickers;
+  let writingMouseRule = false;
+  let mouseAllowExtraTouched = false;
+  const mouseButtonInput = $("#mouse-button-number");
+  const mouseSourceButton = $("#record-mouse-source");
+  const hasCapability = (name, state = appState) => (state?.kvm?.platform ?? "macos") === "macos"
+    && state?.capabilities?.[name] === true;
+
+  function validMouseButton(number) {
+    return Number.isInteger(number) && number >= 2 && number <= 0xffffffff;
+  }
+
+  function mouseButtonLabel(number) {
+    return t("按钮 {0}", number + 1);
+  }
+
+  function mouseRuleLabel(rule) {
+    return [...rule.modifiers.map(mod => t(modifierLabels[mod] ?? mod)), mouseButtonLabel(rule.buttonNumber)].join(" + ");
+  }
+
+  function renderMouseFeatures(state, busy, languageChanged) {
+    const showInspector = hasCapability("inputInspector", state);
+    for (const id of ["#rules-input-inspector", "#mouse-input-inspector"]) {
+      const button = $(id);
+      button.hidden = !showInspector;
+      button.disabled = busy || !showInspector;
+      button.setAttribute("aria-pressed", String(showInspector && state.inputInspector?.enabled === true));
+    }
+
+    const visible = hasCapability("mouseButtonRemap", state);
+    $("#mouse-remap-group").hidden = !visible;
+    if (!visible) {
+      endMouseSource(false);
+      mouseRuleModel = undefined;
+      if (mouseRuleDialog.open) mouseRuleDialog.close();
+      return;
+    }
+    const previous = mouseRuleModel;
+    mouseRuleModel = state.mouseRules ?? { path: "", revision: "", ready: false, rules: [] };
+    const data = mouseRuleModel;
+    const canEdit = data.ready && !data.problem && !busy && !writingMouseRule;
+    const toggle = $("#mouse-remap-enabled");
+    toggle.checked = state.settings.mouseButtonRemapEnabled === true;
+    toggle.disabled = busy;
+    renderListener("mouse-remap", state.settings.mouseButtonRemapState, t("鼠标按键改键已启用"), busy);
+    renderConfigurationProblem("#mouse-rules-problem", data, t("鼠标按键规则"), busy);
+    $("#mouse-rules-setup").hidden = Boolean(data.path);
+    $("#mouse-rule-table").hidden = !data.ready;
+    $("#add-mouse-rule").disabled = !canEdit;
+    if (!previous || languageChanged || previous.path !== data.path ||
+        previous.revision !== data.revision || previous.ready !== data.ready) {
+      const rows = $("#mouse-rule-rows");
+      rows.replaceChildren();
+      data.rules.forEach((rule, index) => {
+        const row = rows.insertRow();
+        const source = row.insertCell();
+        const label = mouseRuleLabel(rule);
+        source.textContent = label;
+        if (rule.allowExtraModifiers) {
+          const extra = document.createElement("span");
+          extra.className = "extra-modifiers";
+          extra.textContent = t("+修饰");
+          extra.title = t("允许同时按其他修饰键");
+          source.append(extra);
+        }
+        renderRuleTarget(row.insertCell(), rule);
+        ruleNote(row, rule);
+        ruleActions(row, "mouse-rules", rule, index, label);
+      });
+      if (!data.rules.length) emptyRuleTable(rows, t("还没有鼠标按键规则。"));
+    }
+    for (const button of document.querySelectorAll("#mouse-rule-rows button")) button.disabled = !canEdit;
+    if (state.page !== "mouse" && mouseRuleDialog.open) {
+      endMouseSource();
+      mouseRuleDialog.close();
+    }
+    if (mouseRuleDialog.open) {
+      if (!mouseDraftCurrent()) endMouseSource();
+      else if (previous?.problem && !data.problem) reportMouseRuleError("");
+    }
+    syncMouseSource(state);
+    checkMouseDraft();
+  }
+
+  function mouseDraftCurrent() {
+    return hasCapability("mouseButtonRemap") && mouseRuleModel?.ready && mouseRuleEdit?.path === mouseRuleModel.path
+      && mouseRuleEdit.revision === mouseRuleModel.revision && !mouseRuleModel.problem;
+  }
+
+  function reportMouseRuleError(message) {
+    const error = $("#mouse-rule-error");
+    error.hidden = !message;
+    error.textContent = message;
+  }
+
+  function mouseModifiers() {
+    return mouseModifierPickers.flatMap(picker => picker.value().split("+").filter(Boolean));
+  }
+
+  function checkMouseDraft() {
+    if (!mouseRuleDialog.open) return;
+    const current = mouseDraftCurrent();
+    const blocked = !current || writingMouseRule;
+    if (!current) reportMouseRuleError(t("规则文件刚刚更新，请重新读取后再试。"));
+    const waiting = mouseSourceSession !== undefined;
+    mouseSourceButton.disabled = blocked || !mouseCaptureAvailable();
+    $("#mouse-rule-save").disabled = blocked || waiting || !validMouseButton(mouseButtonInput.valueAsNumber - 1);
+    $("#mouse-rule-delete").disabled = blocked || waiting;
+    $("#mouse-rule-confirm-delete").disabled = blocked || waiting;
+    $("#mouse-rule-cancel").disabled = writingMouseRule;
+    $("#mouse-rule-cancel-delete").disabled = writingMouseRule;
+  }
+
+  function showMouseRuleDelete(show) {
+    $("#mouse-rule-title").textContent = show ? t("删除鼠标按键规则")
+      : mouseRuleEdit.index === null ? t("添加鼠标按键规则") : t("编辑鼠标按键规则");
+    $("#mouse-rule-fields").hidden = show;
+    $("#mouse-rule-actions").hidden = show;
+    $("#mouse-rule-delete-confirmation").hidden = !show;
+  }
+
+  function editMouseRule(index) {
+    if (!hasCapability("mouseButtonRemap") || !mouseRuleModel?.ready || mouseRuleModel.problem) return;
+    const rule = mouseRuleModel.rules[index] ?? { modifiers: [] };
+    mouseRuleEdit = { index, path: mouseRuleModel.path, revision: mouseRuleModel.revision };
+    mouseButtonInput.value = rule.buttonNumber === undefined ? "" : rule.buttonNumber + 1;
+    mouseAllowExtraTouched = index !== null;
+    $("#mouse-allow-extra").checked = rule.allowExtraModifiers ?? true;
+    $("#mouse-rule-name").value = rule.name ?? "";
+    $("#mouse-rule-enabled").checked = rule.enabled ?? true;
+    $("#mouse-rule-delete").hidden = index === null;
+    $("#mouse-rule-delete-description").textContent = index === null ? ""
+      : t("「{0}」将被删除。共用这份规则文件的设备也会同步删除。", mouseRuleLabel(rule));
+    mouseModifierPickers = modifierSets.map(([name, values, symbol]) =>
+      modifierChip(t("鼠标按钮"), name, values, symbol, rule.modifiers, updateMouseModifiers));
+    for (const name of ["fn", "capslock"]) {
+      const label = document.createElement("label");
+      label.className = "checkbox";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = rule.modifiers.includes(name);
+      input.onchange = updateMouseModifiers;
+      label.append(input, modifierLabels[name]);
+      mouseModifierPickers.push({
+        group: label, value: () => input.checked ? name : "",
+        set: held => { input.checked = held.includes(name); },
+      });
+    }
+    $("#mouse-source-modifiers").replaceChildren(...mouseModifierPickers.map(picker => picker.group));
+    mouseOutputPicker = outputPicker("mouse-rule-", rule);
+    showMouseRuleDelete(false);
+    reportMouseRuleError("");
+    $("#mouse-source-hint").textContent = "";
+    mouseRuleDialog.hidden = false;
+    mouseRuleDialog.showModal();
+    checkMouseDraft();
+    mouseButtonInput.focus();
+  }
+
+  function updateMouseModifiers() {
+    if (!mouseAllowExtraTouched) $("#mouse-allow-extra").checked = mouseModifiers().length === 0;
+  }
+
+  async function writeMouseRule(action, fields = {}) {
+    if (!hasCapability("mouseButtonRemap") || !mouseRuleDialog.open) return;
+    const deleting = action === "deleteMouseRule";
+    const button = $(deleting ? "#mouse-rule-confirm-delete" : "#mouse-rule-save");
+    if (button.disabled) return;
+    writingMouseRule = true;
+    reportMouseRuleError("");
+    checkMouseDraft();
+    try {
+      const state = await request({ action, ...mouseRuleEdit, ...fields });
+      mouseRuleDialog.close();
+      window.showAppState(state);
+      showFeedback(deleting ? t("已删除规则") : t("已保存规则"));
+    } catch (error) {
+      reportMouseRuleError(t(error?.message ?? String(error)));
+    } finally {
+      writingMouseRule = false;
+      window.showAppState(appState);
+    }
+  }
+
+  $("#add-mouse-rule").onclick = () => editMouseRule(null);
+  $("#open-mouse-rule-settings").onclick = () => {
+    if (hasCapability("mouseButtonRemap")) return navigateTo("settings", "#rule-location");
+  };
+  $("#mouse-remap-enabled").onchange = event => {
+    if (hasCapability("mouseButtonRemap")) return runAction("setMouseButtonRemap", { enabled: event.target.checked });
+  };
+  mouseButtonInput.oninput = checkMouseDraft;
+  $("#mouse-allow-extra").onchange = () => { mouseAllowExtraTouched = true; };
+  $("#mouse-rule-cancel").onclick = () => mouseRuleDialog.close();
+  $("#mouse-rule-delete").onclick = () => {
+    showMouseRuleDelete(true);
+    $("#mouse-rule-cancel-delete").focus();
+  };
+  $("#mouse-rule-cancel-delete").onclick = () => {
+    showMouseRuleDelete(false);
+    $("#mouse-rule-delete").focus();
+  };
+  $("#mouse-rule-confirm-delete").onclick = () => writeMouseRule("deleteMouseRule");
+  mouseRuleDialog.oncancel = event => {
+    if (writingMouseRule) event.preventDefault();
+    else if (!$("#mouse-rule-delete-confirmation").hidden) {
+      event.preventDefault();
+      $("#mouse-rule-cancel-delete").click();
+    }
+  };
+  mouseRuleDialog.onclose = () => {
+    endMouseSource();
+    stopShortcutRecording?.();
+    mouseRuleDialog.hidden = true;
+  };
+  $("#mouse-rule-form").onsubmit = event => {
+    event.preventDefault();
+    if (!$("#mouse-rule-delete-confirmation").hidden || !mouseOutputPicker) return;
+    const mouseRule = {
+      buttonNumber: mouseButtonInput.valueAsNumber - 1, modifiers: mouseModifiers(),
+      allowExtraModifiers: $("#mouse-allow-extra").checked,
+      name: $("#mouse-rule-name").value, enabled: $("#mouse-rule-enabled").checked, ...mouseOutputPicker.value(),
+    };
+    return writeMouseRule("saveMouseRule", { mouseRule });
+  };
+
+  for (const id of ["#rules-input-inspector", "#mouse-input-inspector"]) {
+    $(id).onclick = () => {
+      if (hasCapability("inputInspector")) {
+        return runAction("setInputInspector", { enabled: appState.inputInspector?.enabled !== true });
+      }
+    };
+  }
+
+  let nextMouseSourceSession = 0;
+  let mouseSourceSession;
+  let mouseSourceDeadline;
+
+  function mouseCaptureAvailable(state = appState) {
+    return hasCapability("mouseButtonRemap", state) && state.page === "mouse"
+      && (state.kvm?.inputMode ?? "local") === "local" && !state.kvm?.handoffTarget;
+  }
+
+  function setMouseSourceActive(active) {
+    mouseSourceButton.textContent = t(active ? "取消录制" : "录制鼠标按键");
+    mouseSourceButton.setAttribute("aria-pressed", String(active));
+    $("#mouse-source-hint").textContent = active ? t("请按一下中键或更高编号的鼠标按键，可同时按修饰键。按 Esc 取消。") : "";
+    checkMouseDraft();
+  }
+
+  function endMouseSource(notify = true) {
+    if (mouseSourceSession === undefined) return;
+    const sessionId = mouseSourceSession;
+    mouseSourceSession = undefined;
+    clearTimeout(mouseSourceDeadline);
+    document.removeEventListener("keydown", cancelMouseSourceOnEscape, true);
+    setMouseSourceActive(false);
+    if (notify) request({ action: "cancelMouseSourceRecording", sessionId }).catch(() => {});
+  }
+
+  function cancelMouseSourceOnEscape(event) {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    endMouseSource();
+  }
+
+  function syncMouseSource(state) {
+    if (mouseSourceSession === undefined) return;
+    if (!mouseRuleDialog.open || !mouseCaptureAvailable(state)) {
+      endMouseSource();
+      return;
+    }
+    const result = state.mouseSourceRecording;
+    if (result?.sessionId !== mouseSourceSession) return;
+    if (result.status === "cancelled") {
+      endMouseSource(false);
+    } else if (result.status === "captured") {
+      endMouseSource(false);
+      const source = result.source;
+      const knownModifiers = Object.keys(modifierLabels);
+      if (!validMouseButton(source?.buttonNumber) || !Array.isArray(source.modifiers)
+          || source.modifiers.some(name => !knownModifiers.includes(name))) return;
+      mouseButtonInput.value = source.buttonNumber + 1;
+      const grouped = modifierSets.map(([, values]) => values.filter(name => source.modifiers.includes(name)).join("+"));
+      grouped.forEach((value, index) => mouseModifierPickers[index].set(value));
+      for (const picker of mouseModifierPickers.slice(grouped.length)) picker.set(source.modifiers);
+      updateMouseModifiers();
+      checkMouseDraft();
+    }
+  }
+
+  mouseSourceButton.onclick = () => {
+    if (mouseSourceSession !== undefined) {
+      endMouseSource();
+      return;
+    }
+    if (!mouseCaptureAvailable() || !mouseRuleDialog.open || !mouseDraftCurrent()) return;
+    stopShortcutRecording?.();
+    recorder?.end();
+    const sessionId = ++nextMouseSourceSession;
+    mouseSourceSession = sessionId;
+    setMouseSourceActive(true);
+    document.addEventListener("keydown", cancelMouseSourceOnEscape, true);
+    mouseSourceDeadline = setTimeout(() => endMouseSource(), 30000);
+    return request({ action: "startMouseSourceRecording", sessionId }).catch(() => {
+      if (mouseSourceSession !== sessionId) return;
+      endMouseSource();
+      $("#mouse-source-hint").textContent = t("无法开始录制，请手动选择。");
+    });
+  };
+  mouseSourceButton.onblur = () => endMouseSource();
+  window.addEventListener("blur", () => endMouseSource());
+  window.addEventListener("pagehide", () => endMouseSource());
+
   const directions = { U: "↑", D: "↓", L: "←", R: "→" };
   const gestureDialog = $("#gesture-dialog");
   const runningAppsPanel = $("#running-apps-panel");
@@ -1280,6 +1683,8 @@
     hint.className = "hint";
     hint.setAttribute("role", "status");
     const held = new Set();
+    let attempt;
+    let ready = false;
     let deadline;
 
     function setActive(active) {
@@ -1291,6 +1696,8 @@
     function end() {
       if (stopShortcutRecording !== end) return;
       stopShortcutRecording = undefined;
+      attempt = undefined;
+      ready = false;
       clearTimeout(deadline);
       document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("keyup", onKeyUp, true);
@@ -1315,6 +1722,7 @@
         end();
         return;
       }
+      if (!ready) return;
       const modifier = modifierForEvent(event);
       if (modifier) {
         held.add(modifier);
@@ -1350,16 +1758,29 @@
         return;
       }
       stopShortcutRecording?.();
+      endMouseSource();
       record.focus();
       stopShortcutRecording = end;
       if (onWindows()) deadline = setTimeout(end, 30000);
-      setActive(true);
-      hint.textContent = t("请按下组合键，按 Esc 取消");
+      const entry = {};
+      attempt = entry;
+      function begin() {
+        if (attempt !== entry) return;
+        ready = true;
+        setActive(true);
+        hint.textContent = t("请按下组合键，按 Esc 取消");
+      }
+      // Older hosts start synchronously. The Mac host with mouse rules
+      // confirms the exact session before any shortcut can be accepted.
+      if (hasCapability("mouseButtonRemap")) record.textContent = "…";
+      else begin();
       document.addEventListener("keydown", onKeyDown, true);
       document.addEventListener("keyup", onKeyUp, true);
       window.addEventListener("blur", end);
-      request({ action: "setShortcutRecording", enabled: true }).catch(() => {
-        if (stopShortcutRecording !== end) return;
+      request({ action: "setShortcutRecording", enabled: true }).then(() => {
+        if (!ready) begin();
+      }, () => {
+        if (attempt !== entry) return;
         end();
         hint.textContent = t("无法开始录制，请手动选择。");
       });
@@ -1487,7 +1908,8 @@
     const controls = document.createElement("div");
     controls.className = "rule-operations";
     const isGesture = kind === "gestures";
-    const edit = isGesture ? editGesture : editRule;
+    const isMouseRule = kind === "mouse-rules";
+    const edit = isGesture ? editGesture : isMouseRule ? editMouseRule : editRule;
     const enabled = rule.enabled !== false;
     const button = (title, action, destructive = false) => {
       const control = document.createElement("button");
@@ -1499,7 +1921,7 @@
       controls.append(control);
       return control;
     };
-    if (onWindows() && !isGesture) {
+    if (onWindows() && kind === "rules") {
       for (const direction of [-1, 1]) {
         if (!model.rules[index + direction]) continue;
         const move = button(direction < 0 ? "↑" : "↓", () => runAction("moveRule", {
@@ -1510,14 +1932,15 @@
     }
     const editButton = button(t("编辑"), () => edit(index));
     button(t(enabled ? "停用" : "启用"), () => {
-      const document = isGesture ? gestureModel : model;
-      return runAction(isGesture ? "setGestureEnabled" : "setRuleEnabled", {
+      const document = configurationModel(kind);
+      const action = isGesture ? "setGestureEnabled" : isMouseRule ? "setMouseRuleEnabled" : "setRuleEnabled";
+      return runAction(action, {
         path: document.path, revision: document.revision, index, enabled: !enabled,
       }, t(enabled ? "已停用" : "已启用"));
     });
     button(t("删除"), () => {
       edit(index);
-      $(isGesture ? "#gesture-delete" : "#delete-rule").click();
+      $(isGesture ? "#gesture-delete" : isMouseRule ? "#mouse-rule-delete" : "#delete-rule").click();
     }, true);
     cell.append(controls);
     enableRowAction(row, editButton);
@@ -1742,12 +2165,24 @@
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "edit";
-      remove.textContent = t("取消排除");
-      remove.setAttribute("aria-label", t("取消排除 {0}", item.name || item.bundleId));
+      const shared = hasCapability("mouseButtonRemap");
+      const manual = shared && isAppExcluded(item.bundleId);
+      const implicit = shared && !manual && gestureModel.defaultScreenSharingExclusion
+        && item.bundleId.toLowerCase() === "com.apple.screensharing";
+      remove.textContent = t(implicit ? "允许右键手势" : "取消排除");
+      remove.setAttribute("aria-label", t(implicit ? "在 {0} 中允许右键手势" : "取消排除 {0}", item.name || item.bundleId));
       remove.onclick = () => runAction("removeExcludedApp", {
         path: gestureModel.path, revision: gestureModel.revision, bundleId: item.bundleId,
+        ...(manual ? { manual: true } : {}),
       }, t("已移除排除应用"));
-      row.append(excludedAppDetails(item), remove);
+      const details = excludedAppDetails(item);
+      if (manual || implicit) {
+        const badge = document.createElement("span");
+        badge.className = "hint";
+        badge.textContent = t(manual ? "手动排除 · 鼠标按键改键及右键手势" : "默认排除 · 仅右键手势");
+        details.append(badge);
+      }
+      row.append(details, remove);
       list.append(row);
     }
   }
@@ -1759,11 +2194,13 @@
   function setAppExclusion(item, excluded) {
     return runAction(excluded ? "removeExcludedApp" : "addExcludedApp", {
       path: gestureModel.path, revision: gestureModel.revision, bundleId: item.bundleId,
+      ...(hasCapability("mouseButtonRemap") ? { manual: true } : {}),
     }, t(excluded ? "已取消排除 {0}" : "已排除 {0}", item.name || item.bundleId));
   }
 
   function isAppExcluded(bundleId) {
-    return gestureModel.excludedApps.some((id) => id.toLowerCase() === bundleId.toLowerCase());
+    const apps = hasCapability("mouseButtonRemap") ? gestureModel.manualExcludedApps : gestureModel.excludedApps;
+    return (apps ?? []).some(id => id.toLowerCase() === bundleId.toLowerCase());
   }
 
   function updateRunningAppChoices(canEdit) {
@@ -1841,7 +2278,10 @@
     $("#gesture-list-header").hidden = !gestures.ready;
     $("#gesture-table").hidden = !gestures.ready;
     $("#gesture-exclusions").hidden = !gestures.ready;
-    $("#screen-sharing-exclusion-hint").hidden = onWindows();
+    const sharedExclusions = hasCapability("mouseButtonRemap");
+    $("#gesture-exclusion-description").hidden = sharedExclusions;
+    $("#shared-exclusion-description").hidden = !sharedExclusions;
+    $("#screen-sharing-exclusion-hint").hidden = onWindows() || sharedExclusions;
     const canEdit = canEditGestureSettings(busy);
     $("#add-gesture").disabled = !canEdit;
     $("#import-gestures").disabled = !canEdit;
@@ -1881,7 +2321,7 @@
   let resetSelection;
 
   function configurationModel(file) {
-    return file === "rules" ? model : gestureModel;
+    return file === "rules" ? model : file === "mouse-rules" ? mouseRuleModel : gestureModel;
   }
 
   function renderConfigurationProblem(selector, document, name, busy) {
@@ -1909,14 +2349,19 @@
     const { file } = group.dataset;
     const name = file + ".json";
     const reveal = group.querySelector("[data-reveal]");
-    reveal.onclick = () => runAction("showConfiguration", { file, path: configurationModel(file).path });
+    reveal.onclick = () => {
+      if (file === "mouse-rules" && !hasCapability("mouseButtonRemap")) return;
+      return runAction("showConfiguration", { file, path: configurationModel(file).path });
+    };
     const reset = group.querySelector("[data-reset]");
     reset.onclick = () => {
+      if (file === "mouse-rules" && !hasCapability("mouseButtonRemap")) return;
       const { path, canReset } = configurationModel(file);
       if (!canReset || !path) return;
       resetSelection = { file, path };
       $("#configuration-reset-title").textContent = t("清空并重置 {0}？", name);
-      const content = file === "rules" ? t("全部键盘规则") : t("全部手势和排除应用");
+      const content = file === "rules" ? t("全部键盘规则") : file === "mouse-rules"
+        ? t("全部鼠标按键规则") : t("全部手势和排除应用");
       $("#configuration-reset-description").textContent =
         t("这会清空 {0} 中的{1}。共用这个文件夹的其他设备也会同步此更改。", name, content);
       $("#confirm-configuration-reset").disabled = false;
@@ -1926,7 +2371,8 @@
   $("#cancel-configuration-reset").onclick = () => resetDialog.close();
   resetDialog.querySelector("form").onsubmit = (event) => {
     event.preventDefault();
-    if ($("#confirm-configuration-reset").disabled) return;
+    if ($("#confirm-configuration-reset").disabled
+        || (resetSelection.file === "mouse-rules" && !hasCapability("mouseButtonRemap"))) return;
     resetDialog.close();
     return runAction("resetConfiguration", resetSelection, t("已重置配置文件"));
   };
@@ -2142,8 +2588,9 @@
     if (!bundleId) return;
     await runAction("addExcludedApp", {
       path: gestureModel.path, revision: gestureModel.revision, bundleId,
+      ...(hasCapability("mouseButtonRemap") ? { manual: true } : {}),
     }, t("已添加排除应用"));
-    if (gestureModel.excludedApps?.some((item) => item.toLowerCase() === bundleId.toLowerCase())) {
+    if (isAppExcluded(bundleId)) {
       input.value = "";
     }
   };
@@ -2876,6 +3323,7 @@
     if (!window.keyArcNative.acceptsState(state, appState)) return;
     const previous = model;
     const previousGestures = gestureModel;
+    const hadMouseRemap = hasCapability("mouseButtonRemap");
     const pages = pagesFor(state);
     if (!pages.includes(state.page)) state = { ...state, page: "settings" };
     const pageChanged = state.page !== appState?.page;
@@ -2884,6 +3332,8 @@
     $("#sharing-status").hidden = !pages.includes("sharing");
     for (const button of document.querySelectorAll(".nav-button")) button.hidden = !pages.includes(button.dataset.page);
     if (pageChanged) {
+      if (hadMouseRemap) stopShortcutRecording?.();
+      endMouseSource();
       recorder?.end();
       for (const page of ["rules", "settings", "mouse", "about", "sharing"]) $(`#${page}-page`).hidden = state.page !== page;
       for (const button of document.querySelectorAll(".nav-button")) {
@@ -2894,6 +3344,7 @@
     }
     if (pages.includes("sharing")) renderKVM(state.kvm, pageChanged || languageChanged);
     if (!pages.includes("rules")) {
+      renderMouseFeatures(state, true, languageChanged);
       renderReceiverSettings(state);
       return;
     }
@@ -2930,7 +3381,8 @@
     if (scrollHint.textContent !== directionHint) scrollHint.textContent = directionHint;
     renderListener("mouse-scroll", state.settings.mouseScrollState, t("滚轮反转已启用"), busy);
     renderListener("mouse-gesture", state.settings.mouseGestureState, t("右键手势已启用"), busy);
-    renderGestureState(state, previousGestures, busy, languageChanged);
+    renderMouseFeatures(state, busy, languageChanged);
+    renderGestureState(state, previousGestures, busy, languageChanged || hadMouseRemap !== hasCapability("mouseButtonRemap"));
     $("#app-language").disabled = busy;
     $("#remapping-enabled").disabled = busy || !hasRules;
     $("#remapping-hint").textContent = hasRules ? (onWindows() ? t(statusText[remapping.state]) : remapping.text) : t("添加或启用键盘规则后即可开启改键。");
@@ -2982,7 +3434,8 @@
     if (resetDialog.open) {
       const document = configurationModel(resetSelection.file);
       $("#confirm-configuration-reset").disabled =
-        busy || !document.canReset || document.path !== resetSelection.path;
+        busy || !document?.canReset || document.path !== resetSelection.path
+          || (resetSelection.file === "mouse-rules" && !hasCapability("mouseButtonRemap"));
     }
     $("#keyboard-table").hidden = !model.ready;
     $("#import-rules").hidden = !onWindows() || !model.ready;
@@ -3024,6 +3477,8 @@
   async function runAction(action, fields = {}, successMessage = "") {
     if (!action || runningAction) return;
     if (action === "navigate" && !pagesFor(appState).includes(fields.page)) return;
+    if (action === "navigate" && fields.page !== appState?.page) endMouseSource();
+    if (["setMouseRuleEnabled", "setMouseButtonRemap"].includes(action) && !hasCapability("mouseButtonRemap")) return;
     runningAction = true;
     window.showAppState(appState);
     try {

@@ -45,6 +45,16 @@ struct KeyMap {
         })
     }
 
+    static func position(_ key: Int) -> String {
+        switch key {
+        case kVK_Command: return "leftCmd"
+        case kVK_Control: return "leftCtrl"
+        case kVK_Shift: return "leftShift"
+        case kVK_Option: return "leftAlt"
+        default: return namedKeys.first { $0.1 == key }?.0 ?? ansiUSCharacters.first { $0.1 == key }?.0 ?? "?"
+        }
+    }
+
     func code(for name: String) -> CGKeyCode? {
         namesToCodes[name.lowercased()].map(CGKeyCode.init)
     }

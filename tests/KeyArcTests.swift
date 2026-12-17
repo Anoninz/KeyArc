@@ -62,6 +62,8 @@ private struct KeyArcTests {
             try testRemapper()
             print("PASS KeyboardRemapper")
             try testInputRouter()
+            try mouseRouting()
+            try wheelGrouping()
             print("PASS InputRouter capture, isolation, bypass and rollback")
             try testFunctionKeyModifiers()
             print("PASS implicit Fn matching and output flags")
@@ -81,6 +83,12 @@ private struct KeyArcTests {
             print("PASS rule descriptions and enabled state")
             try testDocuments(resources: resources)
             print("PASS RuleDocument and GestureDocument")
+            try testMouseRuleDocument()
+            print("PASS mouse rule schema, validation, button matching, and original row indices")
+            try testManualExclusions()
+            print("PASS manual and default Screen Sharing exclusions")
+            try testMouseRuleStore()
+            print("PASS coordinated mouse rule store, isolated corruption, reset, reload, and folder switch")
             try testStores(resources: resources)
             print("PASS coordinated stores, revisions, fallback, and FSEvents")
         } catch {
@@ -163,7 +171,7 @@ private struct KeyArcTests {
         try expect(!FileManager.default.fileExists(atPath: path.path), "Resolving the legacy path does not create a second file")
         let store = RuleStore(snapshot: RuleSnapshot(url: path, keyMap: KeyMap()))
         var ready = false
-        store.onChange = { rules, _ in ready = rules.document != nil }
+        store.onChange = { rules, _, _ in ready = rules.document != nil }
         store.start(creatingDefault: true)
         try waitFor("First launch creates an editable rules file") { ready }
         try expect(try String(contentsOf: path, encoding: .utf8) == RuleDocument.emptyText, "Default file is an empty JSON array")
@@ -313,7 +321,9 @@ private struct KeyArcTests {
         router.configure(settings, listen: false, canPost: false)
 
         func key(_ code: UInt16, _ down: Bool) -> CGEvent {
-            CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+            event.flags = []
+            return event
         }
         func mouse(_ type: CGEventType, _ button: CGMouseButton) -> CGEvent {
             CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: button)!
@@ -855,6 +865,172 @@ private struct KeyArcTests {
         }
     }
 
+    private static func testMouseRuleDocument() throws {
+        let map = KeyMap()
+        let text = """
+        {"schemaVersion":1,"rules":[
+          {"buttonNumber":3,"modifiers":[],"allowExtraModifiers":true,"to":"left","enabled":true},
+          {"buttonNumber":3,"modifiers":["ctrl"],"allowExtraModifiers":true,"to":"right","enabled":true},
+          {"buttonNumber":3,"modifiers":["rightCtrl"],"allowExtraModifiers":false,"media":"PLAY","enabled":true},
+          {"buttonNumber":3,"modifiers":["leftCtrl"],"allowExtraModifiers":false,"media":"MUTE","enabled":false},
+          {"buttonNumber":3,"modifiers":["rightCtrl","shift"],"allowExtraModifiers":true,"to":"cmd+a","enabled":true}
+        ]}
+        """
+        let document = try MouseRuleDocument(text: text, keyMap: map)
+        try expect(document.entries.count == 5 && document.compiled[3]?.map(\.index) == [4, 2, 1, 0],
+                   "Compiled entries are ordered by specificity with their original indices; disabled entries stay editable")
+        try expect(document.match(buttonNumber: 3, held: [])?.index == 0
+                   && document.match(buttonNumber: 3, held: ["leftCtrl"])?.index == 1
+                   && document.match(buttonNumber: 3, held: ["rightCtrl"])?.index == 2
+                   && document.match(buttonNumber: 3, held: ["rightCtrl", "alt"])?.index == 1
+                   && document.match(buttonNumber: 3, held: ["rightCtrl", "leftShift", "alt"])?.index == 4
+                   && document.match(buttonNumber: 2, held: []) == nil,
+                   "A side, extra modifiers, and a more specific chord select the correct raw-button rule")
+        let combined = document.match(buttonNumber: 3, held: ["rightCtrl", "rightShift", "alt"])
+        try expect(combined?.extraModifiers(in: ["rightCtrl", "rightShift", "alt"]) == ["alt"],
+                   "A matched rule retains only modifiers not consumed by its source")
+        if case .media(let code)? = document.match(buttonNumber: 3, held: ["rightCtrl"])?.target {
+            try expect(code == MediaKey.codes["PLAY"], "Mouse outputs use the shared media compiler")
+        } else { throw TestFailure(message: "Expected a media target") }
+        if case .key(let key)? = combined?.target {
+            try expect(key == Shortcut("cmd+a", keyMap: map), "Mouse outputs use the shared shortcut compiler")
+        } else { throw TestFailure(message: "Expected a shortcut target") }
+        let afterEnable = try document.applying(.setEnabled(index: 3, true), keyMap: map)
+        try expect(afterEnable.match(buttonNumber: 3, held: ["leftCtrl"])?.index == 3, "Enable by the original row index")
+        let afterDelete = try afterEnable.applying(.delete(index: 1), keyMap: map)
+        try expect(afterDelete.entries.count == 4 && afterDelete.entries[1].modifiers == ["rightCtrl"],
+                   "Deleting a rule preserves document order")
+        let invalid = [
+            #"{"buttonNumber":1,"modifiers":[],"allowExtraModifiers":true,"to":"a","enabled":true}"#,
+            #"{"buttonNumber":2.5,"modifiers":[],"allowExtraModifiers":true,"to":"a","enabled":true}"#,
+            #"{"buttonNumber":true,"modifiers":[],"allowExtraModifiers":true,"to":"a","enabled":true}"#,
+            #"{"buttonNumber":2,"modifiers":["bad"],"allowExtraModifiers":true,"media":"PLAY","enabled":false}"#,
+            #"{"buttonNumber":2,"modifiers":["ctrl","leftCtrl"],"allowExtraModifiers":true,"to":"a","enabled":true}"#,
+            #"{"buttonNumber":2,"modifiers":[],"allowExtraModifiers":true,"to":"a","media":"PLAY","enabled":true}"#,
+            #"{"buttonNumber":2,"modifiers":[],"allowExtraModifiers":true,"media":"BAD","enabled":true}"#
+        ]
+        let valid = #"{"buttonNumber":2,"modifiers":["option"],"allowExtraModifiers":true,"to":"a","enabled":true}"#
+        for row in invalid + [valid.replacingOccurrences(of: "option", with: "alt")] {
+            do {
+                _ = try MouseRuleDocument(text: "{\"schemaVersion\":1,\"rules\":[\(valid),\(row)]}", keyMap: map)
+                throw TestFailure(message: "Invalid or equivalent duplicate rule accepted")
+            } catch let error as RuleError {
+                try expect(error.message.hasPrefix("第 2 条鼠标按键规则："), "Validation identifies the original rule line")
+            }
+        }
+    }
+
+    private static func testManualExclusions() throws {
+        let map = KeyMap()
+        let screen = "com.apple.ScreenSharing"
+        let legacy = try GestureDocument(text: #"[{"gesture":"D","media":"MUTE"}]"#, keyMap: map)
+        let saved = try legacy.applying(.setEnabled(index: 0, false), keyMap: map)
+        let manualGame = try saved.settingManualExclusion("com.example.game", excluded: true, keyMap: map)
+        try expect(manualGame.defaultScreenSharingExclusion && manualGame.manualExcludedApps == ["com.example.game"]
+                   && !manualGame.manualExcludedBundleIDs.contains(screen.lowercased()),
+                   "Old arrays and later edits leave the Screen Sharing default gesture-only")
+        let manualScreen = try manualGame.settingManualExclusion(" COM.APPLE.SCREENSHARING ", excluded: true, keyMap: map)
+        let reload = try GestureDocument(text: manualScreen.text, keyMap: map)
+        try expect(!reload.defaultScreenSharingExclusion && reload.manualExcludedBundleIDs.contains(screen.lowercased())
+                   && !reload.allowScreenSharingGestures && reload.excludedApps.count == 2,
+                   "Explicit Screen Sharing applies to both features alongside other manual entries")
+        let afterDelete = try reload.settingManualExclusion(screen, excluded: false, keyMap: map)
+        try expect(afterDelete.defaultScreenSharingExclusion && afterDelete.manualExcludedApps == ["com.example.game"],
+                   "Removing the manual Screen Sharing entry restores the gesture default")
+        let optedOut = try legacy.removingExcludedApp(screen, keyMap: map)
+        let added = try optedOut.settingManualExclusion(screen, excluded: true, keyMap: map)
+        let removed = try added.settingManualExclusion(screen, excluded: false, keyMap: map)
+        let final = try GestureDocument(text: removed.text, keyMap: map)
+        try expect(final.allowScreenSharingGestures && final.excludedApps.isEmpty,
+                   "Explicit add and remove preserve a preexisting allowScreenSharingGestures opt-out")
+    }
+
+    private static func testMouseRuleStore() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("KeyArcMouseTests-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let rulesURL = root.appendingPathComponent("rules.json")
+        let gesturesURL = root.appendingPathComponent("gestures.json")
+        let mouseURL = root.appendingPathComponent("mouse-rules.json")
+        try Data(RuleDocument.emptyText.utf8).write(to: rulesURL)
+        let gestureText = #"{"gestures":[],"excludedApps":["com.apple.ScreenSharing"]}"#
+        try Data(gestureText.utf8).write(to: gesturesURL)
+        let store = RuleStore(snapshot: RuleSnapshot(url: rulesURL, keyMap: KeyMap()))
+        var mouse: MouseRuleSnapshot?
+        var gestures: GestureSnapshot?
+        store.onChange = { _, gestureState, mouseState in
+            mouse = mouseState
+            gestures = gestureState
+        }
+        store.start()
+        try waitFor("Missing mouse file loads as an empty document") { mouse?.document?.entries.isEmpty == true }
+        try expect(mouse?.url == mouseURL && !FileManager.default.fileExists(atPath: mouseURL.path),
+                   "Loading an absent file does not create it")
+        let missing = DocumentRevision(path: mouseURL.path, text: "")
+        let draft = MouseRuleDraft(buttonNumber: 2, modifiers: [], allowExtraModifiers: true, to: "a",
+                                   media: nil, name: "Synthetic rule", enabled: true)
+        try runStoreOperation { store.mouseRules.update(.save(index: nil, draft), at: missing, completion: $0) }
+        let first = try String(contentsOf: mouseURL, encoding: .utf8)
+        try expect(mouse?.document?.entries == [draft] && mouse?.hasRules == true, "First save atomically creates and publishes a rule")
+        try expectConflict("An absent-file revision cannot replace a new file") {
+            try runStoreOperation { store.mouseRules.update(.save(index: nil, draft), at: missing, completion: $0) }
+        }
+        let current = DocumentRevision(path: mouseURL.path, text: first)
+        try runStoreOperation { store.mouseRules.update(.setEnabled(index: 0, false), at: current, completion: $0) }
+        let disabled = try String(contentsOf: mouseURL, encoding: .utf8)
+        try expect(mouse?.hasRules == false && mouse?.document?.entries.first?.enabled == false, "Toggle is persistent")
+        let edited = MouseRuleDraft(buttonNumber: 4, modifiers: ["rightCmd"], allowExtraModifiers: false, to: nil,
+                                    media: "MUTE", name: "Edited", enabled: true)
+        let edit = DocumentRevision(path: mouseURL.path, text: disabled)
+        try runStoreOperation { store.mouseRules.update(.save(index: 0, edited), at: edit, completion: $0) }
+        try expect(mouse?.document?.entries == [edited], "Saving an edit replaces the selected row")
+        try Data("{ broken".utf8).write(to: mouseURL, options: .atomic)
+        try waitFor("The watcher publishes damaged mouse rules") { mouse?.problem?.canReset == true }
+        try expect(mouse?.document?.entries == [edited] && gestures?.document?.manualExcludedApps == ["com.apple.ScreenSharing"],
+                   "Damaged mouse rules retain their last snapshot and isolate gesture exclusions")
+        let future = #"{"schemaVersion":2,"newFormat":[]}"#
+        try Data(future.utf8).write(to: mouseURL, options: .atomic)
+        try expectError("Reset cannot replace a future schema, even before the watcher updates") {
+            try runStoreOperation { store.mouseRules.reset(path: mouseURL.path, completion: $0) }
+        }
+        try expect(mouse?.problem?.canReset == false && (try String(contentsOf: mouseURL, encoding: .utf8)) == future,
+                   "The unknown schema is preserved with an explanatory problem")
+        try Data([0xff]).write(to: mouseURL, options: .atomic)
+        try runStoreOperation { store.mouseRules.reset(path: mouseURL.path, completion: $0) }
+        try expect(try String(contentsOf: mouseURL, encoding: .utf8) == MouseRuleDocument.emptyText,
+                   "Confirmed reset writes a valid empty mouse file")
+        try expect(try String(contentsOf: rulesURL, encoding: .utf8) == RuleDocument.emptyText
+                   && String(contentsOf: gesturesURL, encoding: .utf8) == gestureText,
+                   "Reset does not touch the sibling files")
+
+        let reset = DocumentRevision(path: mouseURL.path, text: MouseRuleDocument.emptyText)
+        try runStoreOperation { store.mouseRules.update(.save(index: nil, draft), at: reset, completion: $0) }
+        try Data("{ broken again".utf8).write(to: mouseURL, options: .atomic)
+        try waitFor("Fallback is populated before changing folders") { mouse?.problem?.canReset == true }
+        let next = root.appendingPathComponent("new", isDirectory: true)
+        try FileManager.default.createDirectory(at: next, withIntermediateDirectories: false)
+        try Data(RuleDocument.emptyText.utf8).write(to: next.appendingPathComponent("rules.json"))
+        let nextMouseURL = next.appendingPathComponent("mouse-rules.json")
+        try Data("{ broken in a second folder".utf8).write(to: nextMouseURL)
+        try runStoreOperation { finish in
+            store.selectFolder(next) { result in finish(result.map { _ in () }) }
+        }
+        try expect(mouse?.url == nextMouseURL && mouse?.document == nil && mouse?.problem?.canReset == true,
+                   "Changing folders does not inherit the previous folder's last-good configuration")
+        try expectConflict("A stale editor cannot reset the former folder") {
+            try runStoreOperation { store.mouseRules.reset(path: mouseURL.path, completion: $0) }
+        }
+        try Data(first.utf8).write(to: nextMouseURL, options: .atomic)
+        var didReload = false
+        store.reload { didReload = true }
+        try waitFor("Explicit reload picks up the repaired mouse file") {
+            didReload && mouse?.document?.entries == [draft] && mouse?.problem == nil
+        }
+        try Data("{ broken gestures".utf8).write(to: next.appendingPathComponent("gestures.json"), options: .atomic)
+        try waitFor("A malformed gesture file is reported independently") { gestures?.problem?.canReset == true }
+        try expect(mouse?.hasRules == true && mouse?.problem == nil, "Gesture-file damage does not affect mouse rule loading")
+    }
+
     private static func testStores(resources: URL) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("KeyArcTests-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -867,9 +1043,9 @@ private struct KeyArcTests {
         let store = RuleStore(snapshot: RuleSnapshot(url: rulesURL, keyMap: keyMap))
         var rules: RuleSnapshot?
         var gestures: GestureSnapshot?
-        store.onChange = {
-            rules = $0
-            gestures = $1
+        store.onChange = { keyboardState, gestureState, _ in
+            rules = keyboardState
+            gestures = gestureState
         }
         store.start()
         try waitFor("The shared folder must load empty keyboard and gesture documents") {
@@ -958,5 +1134,182 @@ private struct KeyArcTests {
         try waitFor("An externally removed gestures file becomes a valid empty document") {
             gestures?.document?.entries.isEmpty == true && gestures?.problem == nil
         }
+    }
+}
+
+private extension KeyArcTests {
+    static func mouseRouting() throws {
+        let map = KeyMap()
+        var releases: [Int] = []
+        let router = InputRouter(testing: true, testRelease: { releases.append($0) })
+        let document = try MouseRuleDocument(text: #"""
+        {"schemaVersion":1,"rules":[
+          {"buttonNumber":9,"modifiers":[],"to":"d","allowExtraModifiers":false,"enabled":false},
+          {"buttonNumber":2,"modifiers":[],"name":"Middle","to":"b","allowExtraModifiers":false,"enabled":true},
+          {"buttonNumber":3,"modifiers":[],"to":"b","allowExtraModifiers":false,"enabled":true},
+          {"buttonNumber":4,"modifiers":[],"media":"PLAY","allowExtraModifiers":false,"enabled":true},
+          {"buttonNumber":17,"modifiers":["rightCmd"],"to":"alt+c","allowExtraModifiers":true,"enabled":true}]}
+        """#, keyMap: map)
+        var settings = InputRouter.Settings()
+        settings.frontmost = "Test"
+        settings.keyboard = true
+        settings.rules = try RuleDocument(text: #"[{"from":"a","to":"b","name":"Alpha"}]"#, keyMap: map).compiled
+        settings.mouseRules = document
+        settings.excludedFrontmostApp = true
+        func apply() { router.configure(settings, listen: true, canPost: true) }
+        apply()
+        func button(_ number: Int, _ type: CGEventType = .otherMouseDown, flags: CGEventFlags = []) -> CGEvent? {
+            let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: .center)!
+            event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(number))
+            event.flags = flags
+            return router.route(event, type: type)
+        }
+        func key(_ name: String, _ down: Bool, repeatKey: Bool = false) -> CGEvent? {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: map.code(for: name)!, keyDown: down)!
+            event.flags = []
+            if repeatKey { event.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+            return router.route(event, type: down ? .keyDown : .keyUp)
+        }
+        let b = Int64(map.code(for: "b")!)
+        try expect(router.samples() == nil, "Off by default")
+        router.inspect(true)
+        let middle = button(2)!
+        try expect(middle.type == .keyDown && SyntheticEvent.contains(middle)
+                   && middle.getIntegerValueField(.keyboardEventKeycode) == b, "Implicit right-click exception leaves middle mapped")
+        try expect(router.route(middle, type: .keyDown) === middle, "Tagged outputs cannot reenter")
+        let first = router.samples()!
+        try expect(first.count == 2 && first[0].app == "Test" && first[0].code == 2 && first[1].decision == .marked
+                   && first[0].decision == .rule(RuleTrace(index: 1, name: "Middle", output: .key("b")), shared: false),
+                   "Decision uses original row before mapping")
+        try expect(button(2) == nil && button(2, .otherMouseDragged)?.type == .mouseMoved, "No repeat or native middle drag")
+        try expect(button(3) == nil && key("a", true) == nil && button(2, .otherMouseUp) == nil
+                   && button(3, .otherMouseUp) == nil && key("a", false)?.type == .keyUp, "One final up across three owners")
+        try expect(key("b", true) != nil && button(2) == nil && key("b", false) == nil
+                   && button(2, .otherMouseUp)?.type == .keyUp, "Physical target first")
+        try expect(button(3) != nil && key("b", true) == nil && button(3, .otherMouseUp) == nil
+                   && key("b", false) != nil, "Physical target last")
+        let right = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 16 | CGEventFlags.maskShift.rawValue)
+        let high = button(17, flags: right)!
+        try expect(high.flags.contains([.maskShift, .maskAlternate]) && !high.flags.contains(.maskCommand)
+                   && button(17, .otherMouseUp)?.flags == high.flags, "Side and extra modifiers frozen on down")
+        try expect(button(17, flags: .maskCommand)?.type == .otherMouseDown && button(17, .otherMouseUp) != nil,
+                   "Unmatched side remains native")
+        try expect(button(4) == nil && button(4, .otherMouseUp) == nil, "Media pair intercepted")
+        try expect(router.samples()?.last?.decision == .rule(RuleTrace(index: 3, name: nil, output: .media("PLAY")), shared: false),
+                   "Media outcome comes from selected rule")
+        _ = button(2)
+        settings.frontmostPID = 2
+        settings.mouseExcluded = true
+        apply()
+        try expect(releases == [Int(b)] && button(2, .otherMouseUp) == nil && button(2)?.type == .otherMouseDown,
+                   "App changes release prior target and manual exclusions apply without gestures")
+        try expect(router.samples()?.last?.decision == .excluded, "Excluded app recorded")
+        _ = button(2, .otherMouseUp)
+        settings.mouseExcluded = false
+        apply()
+        _ = button(3)
+        settings.mouseRules = nil
+        apply()
+        try expect(releases.count == 2 && button(3, .otherMouseUp) == nil, "Disabling releases exactly once")
+        _ = router.samples()
+        let mapped = key("a", true)!
+        for _ in 0..<80 { _ = key("a", true, repeatKey: true) }
+        let rows = router.samples()!
+        try expect(rows.count == 1 && rows[0].count == 81 && rows[0].code == Int(map.code(for: "a")!)
+                   && mapped.getIntegerValueField(.keyboardEventKeycode) == b, "Repeat grouped, original key frozen")
+        _ = key("a", false)
+        let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 1, wheel2: 0, wheel3: 0)!
+        for _ in 0..<100 { _ = router.route(scroll, type: .scrollWheel) }
+        try expect(router.samples()?.map(\.count) == [1, 100], "Wheel counts are separate from keys")
+        for _ in 0..<50 { _ = key("b", true); _ = key("b", false) }
+        try expect(router.samples()?.count == 20, "Bounded history")
+        _ = key("b", true)
+        router.inspect(false)
+        _ = key("b", false)
+        try expect(router.samples() == nil, "No capture on close")
+        router.inspect(true)
+        try expect(router.samples()?.isEmpty == true, "Clear prevents old batches returning")
+        let source = InputSample.Source(tag: 0, pid: 0, sender: 8)
+        try expect(InputOrigin.classify(source, keyboard: true, sharing: false, acceleration: nil) == .keyboard
+                   && InputOrigin.classify(source, keyboard: false, sharing: false, acceleration: nil) == .unknown
+                   && InputOrigin.classify(source, keyboard: false, sharing: false, acceleration: "HIDTrackpadScrollAcceleration") == .trackpad
+                   && InputOrigin.classify(source, keyboard: false, sharing: true, acceleration: nil) == .sharing
+                   && InputOrigin.safeProduct("Model") == "Model" && InputOrigin.safeProduct("bad\nname") == nil,
+                   "Evidence-based origin and safe product names")
+        let injection = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
+        injection.setIntegerValueField(.eventSourceUserData, value: SyntheticEvent.kvmTag)
+        try expect(router.route(injection, type: .keyDown) === injection, "Injected events remain untouched")
+        let injected = router.samples()!.first!
+        try expect(injected.decision == .marked && InputOrigin.classify(injected.source, keyboard: true,
+                   sharing: false, acceleration: nil) == .injected, "Injection is observed without feedback")
+        settings.gestures = true
+        settings.excludedFrontmostApp = false
+        settings.gestureActions = try GestureDocument(text: #"[{"gesture":"R","name":"Quiet","media":"MUTE"}]"#,
+                                                       keyMap: map).compiled
+        apply()
+        let rightDown = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown, mouseCursorPosition: .zero, mouseButton: .right)!
+        rightDown.flags = []
+        let rightUp = CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: CGPoint(x: 200, y: 0),
+                              mouseButton: .right)!
+        try expect(router.route(rightDown, type: .rightMouseDown) == nil && router.route(rightUp, type: .rightMouseUp) == nil
+                   && router.samples()?.last?.decision == .gesture("→", "#1 Quiet → MUTE"), "Gesture outcome after recognition")
+        let cancelled = MouseRecording(id: 99)
+        var late = 0
+        cancelled.completion = { _, _ in late += 1 }
+        cancelled.invalidate()
+        cancelled.finish(17)
+        try expect(cancelled.finished && late == 0, "A cancelled session cannot publish a late capture")
+        let session = MouseRecording(id: 1, now: 0)
+        settings.mouseRecording = session
+        apply()
+        _ = key("a", true)
+        try expect(session.finished, "Expired native recording cancels before routing")
+        _ = key("a", false)
+        settings.shortcutSession = InputRouter.ShortcutRecording()
+        let conflict = MouseRecording(id: 2)
+        settings.mouseRecording = conflict
+        apply()
+        try expect(conflict.finished, "Keyboard recording and button recording are mutually exclusive")
+        print("PASS mouse owners, side modifiers, raw input decisions, source evidence, bounded privacy and recording")
+    }
+}
+
+private extension KeyArcTests {
+    static func wheelGrouping() throws {
+        func wheel(_ app: String, _ decision: InputDecision = .pass, marked: Bool = false) -> InputSample {
+            let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 1, wheel2: 0, wheel3: 0)!
+            event.flags = []
+            if marked { SyntheticEvent.mark(event) }
+            var row = InputSample(event, type: .scrollWheel, app: app)!
+            row.decision = decision
+            return row
+        }
+        var buffer = InspectionBuffer()
+        buffer.reset(active: true)
+        let first = wheel("One")
+        buffer.append(first)
+        buffer.append(first)
+        let pair = buffer.drain()[0]
+        try expect(pair.count == 2, "Same wheel group counts together")
+        for other in [wheel("Two"), wheel("One", .reversed), wheel("One", marked: true)] {
+            buffer.append(first)
+            buffer.append(other)
+            var row = buffer.drain()[0]
+            try expect(row.count == 1 && row.app == other.app && row.source == other.source && row.decision == other.decision,
+                       "App, origin and decision delimit wheel groups inside a batch")
+            row = other
+            row.combineWheel(after: pair)
+            try expect(row.count == 1, "The same group rules apply across ticks")
+            buffer.append(other)
+            buffer.append(first)
+            buffer.append(first)
+            row = buffer.drain()[0]
+            row.combineWheel(after: pair)
+            try expect(row.count == 2, "A change and return within one tick does not merge older counts")
+        }
+        var same = first
+        same.combineWheel(after: pair)
+        try expect(same.count == 3, "Same group continues across ticks")
+        print("PASS wheel counts split by app, origin and routing decision inside and across ticks")
     }
 }

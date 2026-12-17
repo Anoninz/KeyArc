@@ -22,15 +22,34 @@ final class InputRouter {
         }
     }
 
+    // A timed-out refresh may already be executing on the owner. Revocation
+    // must also reach that snapshot without waiting for another refresh.
+    final class ShortcutRecording {
+        private let valid = Atomic(true)
+        var active: Bool { valid.load(ordering: .acquiring) }
+        func cancel() { valid.store(false, ordering: .releasing) }
+
+        func confirm(_ result: ListenerResult?) -> Bool {
+            guard result?.shortcutSession === self else { cancel(); return false }
+            return active
+        }
+    }
+
     struct Settings {
         var rules: [CGKeyCode: [KeyRule]] = [:]
         var gestureActions: [String: GestureAction] = [:]
+        var mouseRules: MouseRuleDocument?
+        var mouseExcluded = false
+        var frontmost = ""
+        var frontmostPID: Int32 = 0
+        var mouseRecording: MouseRecording?
         var keyboard = false
         var reverseScroll = false
         var gestures = false
         var showOverlay = true
         var excludedFrontmostApp = false
-        var recordingShortcut = false
+        var shortcutSession: ShortcutRecording?
+        var recordingShortcut: Bool { shortcutSession?.active == true }
         var naturalScroll: Bool?
     }
 
@@ -148,6 +167,11 @@ final class InputRouter {
 
     func observeReceiver(_ generation: UInt64, onYield: @escaping (UInt64) -> Void) {
         onOwnerAsync {
+            if generation != 0 {
+                self.settings.mouseRecording?.finish()
+                self.releaseMappings(mouse: true, keys: false, post: true)
+                if !self.testing { self.flushMedia() }
+            }
             self.receiving = generation
             self.motion = LocalMotion()
             if generation != 0 { self.pressure = KVMEdgePressure() }
@@ -277,6 +301,70 @@ final class InputRouter {
     private let keyboard = KeyboardRemapper()
     private let scroll = MouseScrollReverser()
     private let gestures = MouseGestureController()
+    private var inspection = InspectionBuffer()
+    // Odd epochs allow capture. Closing the gate never waits for the owner.
+    private let inspectionEpoch = Atomic<UInt64>(0)
+    private var bufferEpoch: UInt64 = 0
+    private var decision = InputDecision.pass
+    private var owners: [Destination: Int] = [:]
+    private var gesturePulses: [Hold] = []
+    private var mouseHeld: [Int: Hold] = [:]
+    private var keyHeld: [Int: Hold] = [:]
+    private var swallowed = Set<Int>()
+    // The five-button protocol cannot carry these. Retain locally delivered
+    // downs separately so a lease transition can release and fence them.
+    private var extraDelivered = Set<Int>()
+    private var draining = false
+    private var drainCheckPending = false
+    private var isolatedHigh = Set<Int>()
+    private var cancellingEscape = false
+    var drained: (() -> Void)?
+    var interrupted: (() -> Void)?
+
+    @discardableResult
+    func inspect(_ enabled: Bool) -> UInt64 {
+        var old = inspectionEpoch.load(ordering: .acquiring)
+        while true {
+            let next = (old &+ 2) & ~1 | (enabled ? 1 : 0)
+            let result = inspectionEpoch.compareExchange(expected: old, desired: next, ordering: .acquiringAndReleasing)
+            if result.exchanged {
+                onOwnerAsync {
+                    guard self.inspectionEpoch.load(ordering: .acquiring) == next else { return }
+                    self.bufferEpoch = next
+                    self.inspection.reset(active: enabled)
+                }
+                return next
+            }
+            old = result.original
+        }
+    }
+
+    func inspecting(_ epoch: UInt64) -> Bool {
+        epoch & 1 == 1 && inspectionEpoch.load(ordering: .acquiring) == epoch
+    }
+
+    func afterOwner(_ work: @escaping () -> Void) {
+        onOwnerAsync { DispatchQueue.main.async(execute: work) }
+    }
+
+    func readSamples(_ epoch: UInt64, completion: @escaping ([InputSample]?) -> Void) {
+        onOwnerAsync {
+            let batch = self.bufferEpoch == epoch && self.inspecting(epoch) ? self.inspection.drain() : nil
+            DispatchQueue.main.async { completion(self.inspecting(epoch) ? batch : nil) }
+        }
+    }
+
+    func samples() -> [InputSample]? {
+        precondition(testing)
+        return inspecting(bufferEpoch) ? inspection.drain() : nil
+    }
+
+    private func interrupt() {
+        settings.mouseRecording?.finish()
+        inspect(false)
+        interrupted?()
+    }
+
     private var settings = Settings()
     private(set) var mode = Mode.local
     private var physical = Presses()
@@ -329,6 +417,8 @@ final class InputRouter {
         let callbacks = TapCallbacks()
         tap = EventTap(events: Self.supportedEvents, recover: {
             callbacks.router?.recover()
+        }, restored: { installed in
+            callbacks.router?.restorePhysicalState(installed: installed)
         }, work: {
             callbacks.router?.flush()
         }, handle: { type, event in
@@ -345,6 +435,7 @@ final class InputRouter {
 
     var isRunning: Bool { !testing && tap.isRunning }
     var healthy: Bool { testing || tap.healthy }
+    var stalled: Bool { !testing && tap.stalled }
     var scrollAvailable: Bool { scroll.available }
 
     private func onOwner<T>(_ work: @escaping () -> T) -> T {
@@ -375,41 +466,108 @@ final class InputRouter {
         }
     }
 
+    private var requestedFrontmost: Int32? // host only
+    // Only the owner advances this state. A missed host deadline must not
+    // discard the obligation to balance downs from the last applied settings.
+    private var appliedCanPost = false
+
+    struct ListenerResult {
+        let running: Bool
+        let recordingReady: Bool
+        let shortcutSession: ShortcutRecording?
+    }
+
+    // Main-thread requests are serialized by the input owner. An expired
+    // request never acknowledges a session just because another feature
+    // already has the tap running.
+    func configureFromHost(_ next: Settings, listen: Bool, canPost: Bool, retry: Bool) -> ListenerResult? {
+        // Fence in-flight queries on main even if the input loop is already
+        // stalled. The owner discards its staged work before flushing below.
+        let changedApp = requestedFrontmost != next.frontmostPID
+        requestedFrontmost = next.frontmostPID
+        if changedApp || !listen || !next.gestures || next.excludedFrontmostApp { gestures.invalidateClicks() }
+        if changedApp || !listen || !next.reverseScroll { scroll.invalidateReplay() }
+        return tap.syncIfReady {
+            let running = self.configure(next, listen: listen, canPost: canPost, retry: retry)
+            let ready: Bool
+            if let session = next.mouseRecording {
+                ready = running && listen && canPost && self.settings.mouseRecording === session
+                    && !session.finished && DispatchTime.now().uptimeNanoseconds < session.deadline
+            } else {
+                ready = false
+            }
+            // Web key capture also works without an installed tap.
+            let shortcut = self.mode == .local && self.receiving == 0 && self.settings.recordingShortcut
+                ? self.settings.shortcutSession : nil
+            return ListenerResult(running: running, recordingReady: ready, shortcutSession: shortcut)
+        }
+    }
+
     @discardableResult
     func configure(_ settings: Settings, listen: Bool, canPost: Bool, retry: Bool = true) -> Bool {
         onOwner {
-            if !self.testing { self.flush() }
-            if self.settings.keyboard && !settings.keyboard {
-                self.keyboard.releasePressedKeys(post: canPost && !self.testing)
-            }
-            if self.settings.gestures && (!settings.gestures
+            let changedApp = self.settings.frontmostPID != settings.frontmostPID
+            if self.settings.gestures && (changedApp || !listen || !settings.gestures
                 || self.settings.excludedFrontmostApp != settings.excludedFrontmostApp) {
-                self.gestures.cancel()
+                self.discardGestureWork()
             }
+            if changedApp || !listen || self.settings.reverseScroll && !settings.reverseScroll {
+                self.scroll.discardDeferred()
+            } else {
+                self.scroll.reconcileReplay()
+            }
+            if !self.testing { self.flush() }
+            let resetMouse = changedApp
+                || self.settings.mouseExcluded != settings.mouseExcluded
+                || self.settings.mouseRules?.revision != settings.mouseRules?.revision
+                || settings.mouseRecording !== self.settings.mouseRecording
+            self.releaseMappings(mouse: resetMouse || !listen, keys: self.settings.keyboard && !settings.keyboard,
+                                 post: canPost || self.appliedCanPost)
+            self.appliedCanPost = canPost
+            if self.settings.mouseRecording !== settings.mouseRecording { self.settings.mouseRecording?.finish() }
+            if self.mode != .local || self.receiving != 0 || settings.recordingShortcut { settings.mouseRecording?.finish() }
+            if !canPost && !self.testing { self.abandonDrain() }
+            self.draining = !listen && canPost && self.needsDrain
+            if self.draining { self.scheduleDrainCheck() }
             if self.settings.reverseScroll && !settings.reverseScroll { self.scroll.forgetSenders() }
-            if !listen || !canPost || settings.recordingShortcut { self.cancelCue() }
+            if !listen || !canPost || settings.recordingShortcut || settings.mouseRecording != nil { self.cancelCue() }
             self.settings = settings
             self.keyboard.rules = settings.rules
             self.gestures.actions = settings.gestureActions
             self.gestures.bypassFrontmost = settings.excludedFrontmostApp
             self.gestures.showOverlay = settings.showOverlay
             if !self.testing { self.flush() }
+            #if KVM_TESTS
+            if self.testing { return listen && self.simulatedTapRunning }
+            #else
             guard !self.testing else { return false }
-            if !listen {
+            #endif
+            if !listen && !self.draining {
                 self.returnLocal()
                 self.delivered = Presses()
+                self.extraDelivered.removeAll()
                 return self.tap.setEnabled(false)
             }
             if self.tap.isRunning { return true }
             guard retry else { return false }
-            self.resync()
-            return self.tap.setEnabled(true)
+            guard self.tap.setEnabled(true) else { self.abandonDrain(); return false }
+            self.resync(recovering: false)
+            return true
         }
     }
 
-    func cancelGesture() {
-        onOwner {
-            self.gestures.cancel()
+    private func discardGestureWork() {
+        gestures.discardDeferred()
+        gesturePulses.removeAll(keepingCapacity: true)
+        gestures.cancel()
+    }
+
+    func cancelGesture(frontmostChanged: Bool = false) {
+        gestures.invalidateClicks()
+        if frontmostChanged { scroll.invalidateReplay() }
+        onOwnerAsync {
+            self.discardGestureWork()
+            if frontmostChanged { self.scroll.discardDeferred() }
             if !self.testing { self.flush() }
         }
     }
@@ -419,7 +577,10 @@ final class InputRouter {
             guard self.mode == .local, self.testing || self.tap.isRunning else { return false }
             self.cancelCue()
             if !self.testing { self.flush() }
-            self.keyboard.releasePressedKeys(post: !self.testing)
+            self.settings.mouseRecording?.finish()
+            self.gestures.invalidateClicks()
+            self.scroll.discardDeferred()
+            self.releaseMappings(mouse: true, keys: true, post: true)
             self.gestures.cancel()
             self.releaseDelivered()
             self.quarantine.include(self.physical)
@@ -463,7 +624,11 @@ final class InputRouter {
             self.cancelCue()
             if !self.testing { self.flush() }
             self.returnLocal()
-            self.keyboard.releasePressedKeys(post: canPost && !self.testing)
+            self.interrupt()
+            self.gestures.invalidateClicks()
+            self.scroll.discardDeferred()
+            self.releaseMappings(mouse: true, keys: true, post: canPost || self.appliedCanPost)
+            self.appliedCanPost = false
             self.gestures.cancel()
             if !self.testing {
                 self.flush()
@@ -475,33 +640,83 @@ final class InputRouter {
     // All event decisions, including the physical-key ledger, execute on the
     // capture thread. Tests feed constructed events without installing a tap.
     func route(_ event: CGEvent, type: CGEventType) -> CGEvent? {
-        if SyntheticEvent.contains(event) { return event }
+        let epoch = bufferEpoch
+        if !testing && (inspecting(epoch) || settings.mouseRecording?.finished == false) && IsSecureEventInputEnabled() {
+            interrupt()
+        }
+        let sample = inspecting(epoch) ? InputSample(event, type: type, app: settings.frontmost) : nil
+        decision = .pass
+        defer {
+            if var sample, inspecting(epoch) {
+                sample.decision = decision
+                inspection.append(sample)
+            }
+            decision = .pass
+        }
+        if SyntheticEvent.contains(event) { decision = .marked; return event }
+        if let session = settings.mouseRecording, !session.finished,
+           DispatchTime.now().uptimeNanoseconds >= session.deadline {
+            session.finish()
+        }
         lastFlags = event.flags
         let edge = physicalEdge(event, type: type)
         if mode.lease != nil && !captureAllowed.load(ordering: .acquiring) { returnLocal() }
         if let edge, edge.state != 2 { physical[edge.index] = edge.state == 1 }
         if receiving != 0 && mode == .local { observePhysical(event, type: type, edge: edge) }
         if let pass = reservedRoute(event, type: type, edge: edge) {
+            if type == .keyDown && edge?.index == 53 { settings.mouseRecording?.finish() }
+            decision = .hotkey
             if let edge, edge.state == 0 { quarantine[edge.index] = false }
             return pass ? event : nil
         }
+        if let edge, edge.index == 53, type == .keyDown || type == .keyUp {
+            if edge.state == 1, let session = settings.mouseRecording, !session.finished {
+                cancellingEscape = true
+                session.finish()
+            }
+            if cancellingEscape {
+                if edge.state == 0 { finishEscape() }
+                decision = .cancelled
+                return nil
+            }
+        }
+        if type == .otherMouseDown || type == .otherMouseUp || type == .otherMouseDragged {
+            let number = Int(event.getIntegerValueField(.mouseEventButtonNumber))
+            if number >= 5 && receiving != 0 && type == .otherMouseDown && mode == .local {
+                observePhysical(event, type: type, edge: Edge(index: 0, state: 1))
+            }
+            if mode != .local && !(2...4).contains(number) {
+                if type == .otherMouseDown, (5...Int(UInt32.max)).contains(number) { swallowed.insert(number) }
+                if type == .otherMouseUp { finishButton(number) }
+                decision = .unsupported
+                return nil
+            }
+        }
         if let button = draggedButton(event, type: type), quarantine[Self.mouseOffset + button] {
+            decision = .isolated
             return nil
         }
         if let edge {
             if quarantine[edge.index] {
-                if edge.state == 0 { quarantine[edge.index] = false }
+                decision = .isolated
+                if edge.state == 0 {
+                    quarantine[edge.index] = false
+                    if edge.index >= Self.mouseOffset { finishButton(edge.index - Self.mouseOffset) }
+                }
                 return nil
             }
         }
         switch mode {
         case .remote(_, let lease):
+            decision = .unsupported
             forward(event, type: type, edge: edge, lease: lease)
             return nil
         case .pending:
+            decision = .pending
             if edge != nil || type == .flagsChanged || type == .keyDown || type == .keyUp {
                 // The newly arrived key was never sent to the receiver.
                 mode = .local
+                decision = .pass
                 revoke()
             } else {
                 return nil
@@ -509,11 +724,12 @@ final class InputRouter {
         case .local: break
         }
 
-        if receiving == 0 && !settings.recordingShortcut && (switching.edgePeer != nil || !switching.routes.isEmpty) &&
+        if receiving == 0 && !settings.recordingShortcut && settings.mouseRecording?.finished != false &&
+            (switching.edgePeer != nil || !switching.routes.isEmpty) &&
             (type == .mouseMoved || draggedButton(event, type: type) != nil) {
             let delta = CGPoint(x: event.getDoubleValueField(.mouseEventDeltaX),
                                 y: event.getDoubleValueField(.mouseEventDeltaY))
-            let dragging = (0..<5).contains { physical[Self.mouseOffset + $0] }
+            let dragging = type == .otherMouseDragged || !extraDelivered.isEmpty || !mouseHeld.isEmpty || (0..<5).contains { physical[Self.mouseOffset + $0] }
             let seam = pressure.move(point: event.location, delta: delta, dragging: dragging,
                     at: event.timestamp / 1_000_000, topology: switching.topology, settings: switching.edge)
             if let seam {
@@ -532,24 +748,49 @@ final class InputRouter {
         var result: CGEvent? = event
         switch type {
         case .keyDown, .keyUp:
-            guard settings.keyboard else { break }
-            switch keyboard.route(event, type: type, recording: settings.recordingShortcut) {
-            case .keyboard(let output): result = output
-            case .media(let code, let down, let flags):
-                if media.count < 256 { media.append((code, down, flags)) }
-                result = nil
-            }
+            result = routeKey(event, type: type)
+        case .otherMouseDown, .otherMouseUp, .otherMouseDragged:
+            result = routeButton(event, type: type, button: Int(event.getIntegerValueField(.mouseEventButtonNumber)))
         case .scrollWheel where settings.reverseScroll:
+            let delta = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
             result = scroll.route(event)
+            if result == nil { decision = .scrollDeferred }
+            else if delta != event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) { decision = .reversed }
         case .rightMouseDown, .leftMouseDown:
-            if settings.gestures { result = gestures.route(event, type: type) }
+            if settings.gestures {
+                result = gestures.route(event, type: type)
+                if result == nil { decision = .tracking }
+                else if type == .rightMouseDown && settings.excludedFrontmostApp { decision = .excluded }
+            }
         case .rightMouseDragged, .rightMouseUp:
-            if settings.gestures || gestures.intercepting { result = gestures.route(event, type: type) }
+            if settings.gestures || gestures.intercepting {
+                result = gestures.route(event, type: type)
+                let completion = gestures.takeCompletion()
+                if result == nil && type == .rightMouseUp {
+                    if let steps = completion {
+                        let directions = steps.directions
+                        let action = gestures.actions[directions.map(\.rawValue).joined()]
+                        let shared = action.map { stageGesture($0.target) } == false
+                        if sample != nil {
+                            let label = action.map { "#\($0.index + 1) \($0.name) → \($0.output ?? $0.label)" } ?? ""
+                            let arrows = directions.map(\.arrow).joined()
+                            decision = steps.count == 0 ? .replay : (shared ? .sharedGesture(arrows, label) : .gesture(arrows, label))
+                        }
+                    } else { decision = .cancelled }
+                }
+            }
         default: break
         }
-        if let edge, edge.state != 2 {
+        if type == .otherMouseDown || type == .otherMouseUp {
+            let number = Int(event.getIntegerValueField(.mouseEventButtonNumber))
+            if (5...Int(UInt32.max)).contains(number) {
+                if type == .otherMouseDown && result === event { extraDelivered.insert(number) }
+                if type == .otherMouseUp { extraDelivered.remove(number) }
+            }
+        }
+        if let edge, edge.state != 2, type != .keyDown && type != .keyUp {
             if edge.state == 0 { delivered[edge.index] = false }
-            else if result != nil, edge.index >= Self.mouseOffset || keycode(event) == edge.index {
+            else if result === event {
                 delivered[edge.index] = true
             }
         }
@@ -602,6 +843,7 @@ final class InputRouter {
             let record = KeyArcKvmInput(generation: lease.generation, epoch: lease.epoch,
                                        tag: tag, flags: flags, a: a, b: b)
             let result = send(record)
+            decision = result == .accepted ? .submitted : .failed
             guard result != .accepted else { return true }
             quarantine.include(physical)
             pointer = PointerMotion()
@@ -666,34 +908,146 @@ final class InputRouter {
         }
     }
 
-    private func resync() {
-        var held = Presses()
-        for key in 0..<256 { held[key] = CGEventSource.keyState(.hidSystemState, key: CGKeyCode(key)) }
-        for button in 0..<5 {
-            if let code = CGMouseButton(rawValue: UInt32(button)) {
-                held[Self.mouseOffset + button] = CGEventSource.buttonState(.hidSystemState, button: code)
+    private var needsDrain: Bool { cancellingEscape || !swallowed.isEmpty }
+
+    private func finishDrainIfNeeded() {
+        guard draining && !needsDrain else { return }
+        draining = false
+        drained?()
+    }
+
+    private func finishEscape() {
+        cancellingEscape = false
+        quarantine[53] = false
+        finishDrainIfNeeded()
+    }
+
+    private func finishButton(_ button: Int) {
+        swallowed.remove(button)
+        isolatedHigh.remove(button)
+        if (0...4).contains(button) { quarantine[Self.mouseOffset + button] = false }
+        finishDrainIfNeeded()
+    }
+
+    private func abandonDrain() {
+        for button in swallowed { finishButton(button) }
+        if cancellingEscape { finishEscape() }
+    }
+
+    // While the last listener is waiting solely for releases, a missing up
+    // (e.g. during tap downtime) must not keep the tap alive indefinitely.
+    private func scheduleDrainCheck() {
+        guard !testing, !drainCheckPending, draining else { return }
+        drainCheckPending = true
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.tap.perform { [weak self] in
+                guard let self else { return }
+                self.drainCheckPending = false
+                guard self.draining else { return }
+                self.checkReleases(key: Self.keyDown, button: Self.buttonDown)
+                self.scheduleDrainCheck()
             }
         }
-        physical = held
-        for index in 0..<(Self.mouseOffset + 5) where !held[index] { quarantine[index] = false }
     }
+
+    private static func keyDown(_ number: Int) -> Bool {
+        CGEventSource.keyState(.hidSystemState, key: CGKeyCode(number))
+    }
+
+    private static func buttonDown(_ number: Int) -> Bool {
+        guard let code = CGMouseButton(rawValue: UInt32(number)) else { return false }
+        return CGEventSource.buttonState(.hidSystemState, button: code)
+    }
+
+    private func checkReleases(key: (Int) -> Bool, button: (Int) -> Bool) {
+        for number in swallowed where !button(number) { finishButton(number) }
+        if cancellingEscape && !key(53) { finishEscape() }
+    }
+
+    private func restorePhysicalState(installed: Bool) {
+        if installed { resync(recovering: true) }
+        else { abandonDrain() }
+    }
+
+    private func resync(recovering: Bool, key: (Int) -> Bool = InputRouter.keyDown,
+                        button: (Int) -> Bool = InputRouter.buttonDown) {
+        var held = Presses()
+        for index in 0..<256 { held[index] = key(index) }
+        for index in 0..<5 { held[Self.mouseOffset + index] = button(index) }
+        let beforeLoss = physical
+        physical = held
+        checkReleases(key: key, button: button)
+        if recovering {
+            // Only pre-loss presses were intercepted or balanced by recover().
+            // Anything newly held went to macOS while the tap was unavailable.
+            for index in 0..<(Self.mouseOffset + 5) {
+                quarantine[index] = held[index] && beforeLoss[index]
+                delivered[index] = held[index] && !beforeLoss[index]
+            }
+            isolatedHigh = swallowed.filter { $0 >= 5 }
+        } else {
+            // Before first install the OS already owns these physical keys.
+            delivered = held
+            quarantine = Presses()
+        }
+    }
+
+    #if KVM_TESTS
+    var testScroll: MouseScrollReverser { precondition(testing); return scroll }
+    var testGestures: MouseGestureController { precondition(testing); return gestures }
+    var simulatedTapRunning = false
+    var simulatedSender: UInt64?
+    func simulateOwnerWork(_ work: @escaping () -> Void) { tap.perform(work) }
+
+    func simulateGestureFlush() {
+        precondition(testing)
+        flushGesturePulses()
+    }
+
+    func simulateInstall(keys: Set<Int>, buttons: Set<Int> = []) {
+        precondition(testing)
+        resync(recovering: false, key: keys.contains, button: buttons.contains)
+    }
+
+    func simulateLoss(keys: Set<Int> = [], buttons: Set<Int>, restored: Bool = true) {
+        precondition(testing)
+        recover()
+        if restored { resync(recovering: true, key: keys.contains, button: buttons.contains) }
+        else { restorePhysicalState(installed: false) }
+    }
+    #endif
 
     private func recover() {
         // Drop unposted effects from the invalid tap generation. The mapped
         // keys already delivered are balanced by the following release.
+        // Pending ups may balance downs posted in an earlier flush.
+        for (code, down, flags) in media where !down && !testing {
+            MediaKey.post(code: code, isDown: false, flags: flags)
+        }
         media.removeAll(keepingCapacity: true)
         scroll.discardDeferred()
         gestures.discardDeferred()
+        gesturePulses.removeAll()
         returnLocal()
-        keyboard.releasePressedKeys(post: true)
+        interrupt()
+        releaseMappings(mouse: true, keys: true, post: true)
         gestures.cancel()
         releaseDelivered()
-        resync()
-        quarantine.include(physical)
         revoke()
     }
 
     private func releaseDelivered() {
+        for number in extraDelivered {
+            swallowed.insert(number)
+            if testing { testRelease?(Self.mouseOffset + number); continue }
+            guard let point = CGEvent(source: nil)?.location,
+                  let up = CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp,
+                                   mouseCursorPosition: point, mouseButton: .center) else { continue }
+            up.setIntegerValueField(.mouseEventButtonNumber, value: Int64(number))
+            SyntheticEvent.mark(up)
+            up.post(tap: .cgSessionEventTap)
+        }
+        extraDelivered.removeAll()
         for index in 0..<(Self.mouseOffset + 5) where delivered[index] {
             if testing {
                 testRelease?(index)
@@ -748,11 +1102,251 @@ final class InputRouter {
             revoked = false
             didRevoke()
         }
-        for (code, down, flags) in media {
-            MediaKey.post(code: code, isDown: down, flags: flags)
+        flushGesturePulses()
+        flushMedia()
+        scroll.flush { [weak self] work in self?.onOwnerAsync(work) }
+        gestures.flush()
+    }
+}
+
+// A recording object is never reused, including after a WebView reload where
+// the document's session counter may start at one again.
+final class MouseRecording {
+    let id: Int
+    let deadline: UInt64
+    private let ended = Atomic(false)
+    var finished: Bool { ended.load(ordering: .acquiring) }
+
+    // Main can cancel a queued installation without waiting for the tap.
+    func invalidate() { ended.store(true, ordering: .releasing) }
+    var completion: ((Int?, [String]) -> Void)?
+
+    init(id: Int, now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        self.id = id
+        deadline = now + 30_000_000_000
+    }
+
+    func finish(_ button: Int? = nil, flags: CGEventFlags = []) {
+        guard !ended.exchange(true, ordering: .acquiringAndReleasing) else { return }
+        completion?(button, button == nil ? [] : Modifiers.held(in: flags).sorted())
+    }
+}
+
+private extension InputRouter {
+    enum Destination: Hashable {
+        case key(Int), media(Int)
+    }
+
+    struct Hold {
+        let destination: Destination
+        let flags: CGEventFlags
+        let trace: RuleTrace?
+    }
+
+    func stageGesture(_ target: KeyRule.Target) -> Bool {
+        let hold: Hold
+        switch target {
+        case .key(let shortcut):
+            hold = Hold(destination: .key(Int(shortcut.key)), flags: Modifiers.replacing([], with: shortcut.modifiers), trace: nil)
+        case .media(let code):
+            hold = Hold(destination: .media(code), flags: [], trace: nil)
+        }
+        guard owners[hold.destination] == nil, !physicallyDelivered(hold.destination), gesturePulses.count < 64 else {
+            return false
+        }
+        gesturePulses.append(hold)
+        return true
+    }
+
+    // Pulse both edges together on the owner. Recheck ownership in case a
+    // physical or remapped down arrived between recognition and flush.
+    func flushGesturePulses() {
+        for hold in gesturePulses {
+            let down = change(hold, down: true)
+            let up = change(hold, down: false)
+            guard down && up else { continue }
+            if testing {
+                if case .key(let code) = hold.destination { testRelease?(code) }
+                continue
+            }
+            switch hold.destination {
+            case .key:
+                guard let press = emit(hold, down: true), let release = emit(hold, down: false) else { continue }
+                press.post(tap: .cgSessionEventTap)
+                release.post(tap: .cgSessionEventTap)
+            case .media:
+                _ = emit(hold, down: true)
+                _ = emit(hold, down: false)
+            }
+        }
+        gesturePulses.removeAll(keepingCapacity: true)
+    }
+
+    func physicallyDelivered(_ destination: Destination) -> Bool {
+        if case .key(let code) = destination, (0..<256).contains(code) { return delivered[code] }
+        return false
+    }
+
+    // Mapped sources share ownership with any unmodified key delivered to
+    // macOS. A physical key arriving second becomes the final owner too.
+    func change(_ hold: Hold, down: Bool) -> Bool {
+        let target = hold.destination
+        let count = owners[target] ?? 0
+        if down { owners[target] = count + 1 }
+        else if count > 1 { owners[target] = count - 1 }
+        else { owners.removeValue(forKey: target) }
+        return (down ? count == 0 : count == 1) && !physicallyDelivered(target)
+    }
+
+    func emit(_ hold: Hold, down: Bool) -> CGEvent? {
+        switch hold.destination {
+        case .key(let code):
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: down)
+            event?.flags = hold.flags
+            if let event { SyntheticEvent.mark(event) }
+            return event
+        case .media(let code):
+            if media.count >= 256 && !testing { flushMedia() }
+            if media.count < 256 { media.append((code, down, hold.flags)) }
+            return nil
+        }
+    }
+
+    func flushMedia() {
+        if !testing {
+            for (code, down, flags) in media {
+                MediaKey.post(code: code, isDown: down, flags: flags)
+            }
         }
         media.removeAll(keepingCapacity: true)
-        scroll.flush()
-        gestures.flush()
+    }
+
+    func releaseMappings(mouse: Bool, keys: Bool, post: Bool) {
+        func release(_ hold: Hold) {
+            guard change(hold, down: false), post else { return }
+            if testing {
+                if case .key(let code) = hold.destination { testRelease?(code) }
+            } else {
+                emit(hold, down: false)?.post(tap: .cgSessionEventTap)
+            }
+        }
+        if mouse {
+            for (button, hold) in mouseHeld {
+                swallowed.insert(button)
+                release(hold)
+            }
+            mouseHeld.removeAll()
+        }
+        if keys {
+            for (code, hold) in keyHeld {
+                if (0..<256).contains(code) { quarantine[code] = true }
+                release(hold)
+            }
+            keyHeld.removeAll()
+            keyboard.reset()
+        }
+    }
+
+    func routeKey(_ event: CGEvent, type: CGEventType) -> CGEvent? {
+        let code = keycode(event)
+        let down = type == .keyDown
+        let repeating = down && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let recording = settings.recordingShortcut || settings.mouseRecording?.finished == false
+        if recording { decision = .recording }
+        if settings.keyboard {
+            if down && !repeating && keyHeld[code] != nil { decision = .shared; return nil }
+            var matched: KeyRule?
+            let routed = keyboard.route(event, type: type, recording: recording) { matched = $0 }
+            if let rule = matched {
+                let hold: Hold
+                switch routed {
+                case .keyboard(let output):
+                    hold = Hold(destination: .key(keycode(output)), flags: output.flags, trace: rule.trace)
+                case .media(let code, _, let flags):
+                    hold = Hold(destination: .media(code), flags: flags, trace: rule.trace)
+                }
+                let deliver: Bool
+                if down && keyHeld[code] != nil {
+                    deliver = repeating
+                } else if down {
+                    keyHeld[code] = hold
+                    deliver = change(hold, down: true)
+                } else {
+                    guard let previous = keyHeld.removeValue(forKey: code) else { return nil }
+                    deliver = change(previous, down: false)
+                }
+                if let trace = rule.trace { decision = .rule(trace, shared: !deliver) }
+                guard deliver else { return nil }
+                if case .keyboard(let output) = routed { return output }
+                return emit(hold, down: down)
+            }
+        }
+        guard (0..<256).contains(code) else { return event }
+        if !repeating { delivered[code] = down }
+        if owners[.key(code)] != nil && !repeating {
+            decision = .shared
+            return nil
+        }
+        return event
+    }
+
+    func trustedButton(_ event: CGEvent) -> Bool {
+        if event.getIntegerValueField(.eventSourceUnixProcessID) == 0 { return true }
+        #if KVM_TESTS
+        if testing, let simulatedSender { return simulatedSender != 0 }
+        #endif
+        return MouseScrollReverser.senderID(event) != 0
+    }
+
+    func routeButton(_ event: CGEvent, type: CGEventType, button: Int) -> CGEvent? {
+        guard (2...Int(UInt32.max)).contains(button) else { return event }
+        if type == .otherMouseDragged {
+            if isolatedHigh.contains(button) { decision = .isolated; return nil }
+            // Preserve cursor deltas without exposing a drag whose down was consumed.
+            if mouseHeld[button] != nil || swallowed.contains(button) { event.type = .mouseMoved }
+            return event
+        }
+        if swallowed.contains(button) {
+            if type == .otherMouseUp { finishButton(button) }
+            decision = .isolated
+            return nil
+        }
+        if let hold = mouseHeld[button] {
+            let deliver = type == .otherMouseUp && change(hold, down: false)
+            if type == .otherMouseUp { mouseHeld.removeValue(forKey: button) }
+            if let trace = hold.trace { decision = .rule(trace, shared: !deliver) }
+            return deliver ? emit(hold, down: false) : nil
+        }
+        guard type == .otherMouseDown else { return event }
+        if let recording = settings.mouseRecording, !recording.finished {
+            swallowed.insert(button)
+            guard trustedButton(event) else {
+                decision = .isolated
+                return nil
+            }
+            recording.finish(button, flags: event.flags)
+            decision = .recording
+            return nil
+        }
+        guard receiving == 0, let document = settings.mouseRules, !settings.recordingShortcut else { return event }
+        if settings.mouseExcluded {
+            decision = .excluded
+            return event
+        }
+        let held = Modifiers.held(in: event.flags)
+        guard let rule = document.match(buttonNumber: button, held: held) else { return event }
+        let extra = rule.extraModifiers(in: held)
+        let hold: Hold
+        switch rule.target {
+        case .key(let key):
+            hold = Hold(destination: .key(Int(key.key)), flags: Modifiers.replacing([], with: extra.union(key.modifiers)),
+                        trace: rule.trace)
+        case .media(let code):
+            hold = Hold(destination: .media(code), flags: Modifiers.replacing([], with: extra), trace: rule.trace)
+        }
+        mouseHeld[button] = hold
+        let deliver = change(hold, down: true)
+        decision = .rule(rule.trace, shared: !deliver)
+        return deliver ? emit(hold, down: true) : nil
     }
 }

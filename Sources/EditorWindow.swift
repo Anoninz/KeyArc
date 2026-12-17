@@ -6,6 +6,12 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
     private let asset: URL
     private let webView: WKWebView
     private let handleRequest: ([String: Any], @escaping Reply) -> Void
+    var onDocumentEnd: (() -> Void)?
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        onDocumentEnd?()
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { onDocumentEnd?() }
+
     var onClose: (() -> Void)?
 
     init(

@@ -28,6 +28,8 @@ struct GestureAction {
     let target: KeyRule.Target
     let name: String
     let label: String
+    var index: Int = 0
+    var output: String? = nil
 
     var title: String {
         let key = L(label)
@@ -50,9 +52,14 @@ struct GestureDocument {
     let excludedApps: [String]
     let excludedBundleIDs: Set<String>
     let compiled: [String: GestureAction]
-    private let savedExcludedApps: [String]
-    private let allowScreenSharingGestures: Bool
+    let manualExcludedApps: [String]
+    let manualExcludedBundleIDs: Set<String>
+    let allowScreenSharingGestures: Bool
     private let hasCanonicalFormat: Bool
+
+    var defaultScreenSharingExclusion: Bool {
+        !allowScreenSharingGestures && !manualExcludedBundleIDs.contains(Self.screenSharingBundleID.lowercased())
+    }
 
     init(text: String?, keyMap: KeyMap) throws {
         self.text = text
@@ -87,7 +94,8 @@ struct GestureDocument {
             }
         }
         // Only explicit exclusions belong in the shared configuration file.
-        savedExcludedApps = normalizedExcluded
+        manualExcludedApps = normalizedExcluded
+        manualExcludedBundleIDs = excludedSet
         if !allowScreenSharingGestures, excludedSet.insert(Self.screenSharingBundleID.lowercased()).inserted {
             normalizedExcluded.append(Self.screenSharingBundleID)
         }
@@ -109,7 +117,8 @@ struct GestureDocument {
                 if entry.enabled ?? true {
                     let label = Self.outputLabel(output)
                     let name = entry.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    actions[entry.gesture] = GestureAction(target: target, name: name, label: label)
+                    actions[entry.gesture] = GestureAction(target: target, name: name, label: label, index: index,
+                                                          output: output.keyText ?? output.mediaName)
                 }
             } catch {
                 throw RuleError("第 \(index + 1) 条手势：\(error.localizedDescription)")
@@ -133,14 +142,14 @@ struct GestureDocument {
             guard entries.indices.contains(index) else { throw ConfigurationFileIssue.changed }
             updated[index].enabled = enabled ? nil : false
         }
-        return try replacing(entries: updated, excludedApps: savedExcludedApps,
+        return try replacing(entries: updated, excludedApps: manualExcludedApps,
                              allowScreenSharingGestures: allowScreenSharingGestures, keyMap: keyMap)
     }
 
     func importing(_ examples: GestureDocument, keyMap: KeyMap) throws -> GestureDocument {
         let existing = Set(entries.map(\.gesture))
         return try replacing(entries: entries + examples.entries.filter { !existing.contains($0.gesture) },
-                             excludedApps: savedExcludedApps,
+                             excludedApps: manualExcludedApps,
                              allowScreenSharingGestures: allowScreenSharingGestures, keyMap: keyMap)
     }
 
@@ -150,23 +159,34 @@ struct GestureDocument {
             throw RuleError("这个应用已在排除列表中。")
         }
         let allowsScreenSharing = allowScreenSharingGestures && bundleID.lowercased() != Self.screenSharingBundleID.lowercased()
-        return try replacing(entries: entries, excludedApps: savedExcludedApps + [bundleID],
+        return try replacing(entries: entries, excludedApps: manualExcludedApps + [bundleID],
                              allowScreenSharingGestures: allowsScreenSharing, keyMap: keyMap)
     }
 
     func removingExcludedApp(_ rawBundleID: String, keyMap: KeyMap) throws -> GestureDocument {
         let target = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard excludedBundleIDs.contains(target) else { throw ConfigurationFileIssue.changed }
-        let updated = savedExcludedApps.filter { $0.lowercased() != target }
+        let updated = manualExcludedApps.filter { $0.lowercased() != target }
         let allowsScreenSharing = allowScreenSharingGestures || target == Self.screenSharingBundleID.lowercased()
         return try replacing(entries: entries, excludedApps: updated,
                              allowScreenSharingGestures: allowsScreenSharing, keyMap: keyMap)
     }
 
+    func settingManualExclusion(_ rawBundleID: String, excluded: Bool, keyMap: KeyMap) throws -> GestureDocument {
+        let bundleID = try Self.normalizeBundleID(rawBundleID)
+        let id = bundleID.lowercased()
+        let hasManualEntry = manualExcludedBundleIDs.contains(id)
+        if excluded && hasManualEntry { throw RuleError("这个应用已在排除列表中。") }
+        if !excluded && !hasManualEntry { throw ConfigurationFileIssue.changed }
+        let updated = excluded ? manualExcludedApps + [bundleID] : manualExcludedApps.filter { $0.lowercased() != id }
+        return try replacing(entries: entries, excludedApps: updated,
+                             allowScreenSharingGestures: allowScreenSharingGestures, keyMap: keyMap)
+    }
+
     private func replacing(entries updatedEntries: [GestureDraft], excludedApps updatedExcluded: [String],
                            allowScreenSharingGestures allowsScreenSharing: Bool,
                            keyMap: KeyMap) throws -> GestureDocument {
-        guard !hasCanonicalFormat || updatedEntries != entries || updatedExcluded != savedExcludedApps
+        guard !hasCanonicalFormat || updatedEntries != entries || updatedExcluded != manualExcludedApps
                 || allowsScreenSharing != allowScreenSharingGestures else { return self }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -204,6 +224,8 @@ struct GestureSnapshot {
         ["path": url?.path ?? "", "ready": document != nil, "revision": document?.text ?? "",
          "entries": document?.entries.map(\.editorData) ?? [],
          "excludedApps": document?.excludedApps ?? [],
+         "manualExcludedApps": document?.manualExcludedApps ?? [],
+         "defaultScreenSharingExclusion": document?.defaultScreenSharingExclusion ?? false,
          "problem": L(problem?.message ?? ""), "canReset": problem?.canReset ?? false]
     }
 }
@@ -297,6 +319,13 @@ final class GestureStore {
                            completion: @escaping (Result<Void, Error>) -> Void) {
         modify(at: revision, completion: completion) { document, keyMap in
             try document.removingExcludedApp(bundleID, keyMap: keyMap)
+        }
+    }
+
+    func setManualExclusion(_ bundleID: String, excluded: Bool, at revision: DocumentRevision,
+                            completion: @escaping (Result<Void, Error>) -> Void) {
+        modify(at: revision, completion: completion) { document, keyMap in
+            try document.settingManualExclusion(bundleID, excluded: excluded, keyMap: keyMap)
         }
     }
 

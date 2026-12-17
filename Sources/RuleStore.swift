@@ -49,7 +49,10 @@ struct RuleDocument {
                 let from = try Shortcut(source, keyMap: keyMap)
                 let target = try output.compile(keyMap: keyMap)
                 let allowExtra = entry["allowExtraModifiers"] as? Bool ?? from.modifiers.isEmpty
-                result[from.key, default: []].append(KeyRule(from: from, to: target, allowExtra: allowExtra))
+                result[from.key, default: []].append(KeyRule(
+                    from: from, to: target, allowExtra: allowExtra,
+                    trace: RuleTrace(index: index, name: entry["name"] as? String, output: output)
+                ))
             } catch {
                 throw RuleError("第 \(index + 1) 条规则：\(error.localizedDescription)")
             }
@@ -117,15 +120,18 @@ final class RuleStore {
 
     private let queue: DispatchQueue
     let gestures: GestureStore
+    let mouseRules: MouseRuleStore
     private var snapshot: RuleSnapshot
     private var stream: FSEventStreamRef?
-    var onChange: ((RuleSnapshot, GestureSnapshot) -> Void)?
+    var onChange: ((RuleSnapshot, GestureSnapshot, MouseRuleSnapshot) -> Void)?
 
     init(snapshot: RuleSnapshot) {
         let queue = DispatchQueue(label: "local.keyarc.rules", qos: .userInitiated)
         self.queue = queue
         self.snapshot = snapshot
         gestures = GestureStore(queue: queue, rules: snapshot)
+        mouseRules = MouseRuleStore(queue: queue, keyMap: snapshot.keyMap)
+        mouseRules.didChange = { [weak self] in self?.publish() }
         gestures.didChange = { [weak self] in self?.publish() }
     }
 
@@ -214,7 +220,8 @@ final class RuleStore {
     private func loadCurrent(force: Bool = false) {
         let rulesChanged = loadRules(force: force)
         let gesturesChanged = gestures.load(rules: snapshot, force: force)
-        if force || rulesChanged || gesturesChanged { publish() }
+        let mouseRulesChanged = mouseRules.load(rules: snapshot, force: force)
+        if force || rulesChanged || gesturesChanged || mouseRulesChanged { publish() }
     }
 
     private func loadRules(force: Bool) -> Bool {
@@ -300,7 +307,8 @@ final class RuleStore {
     private func publish() {
         let state = snapshot
         let gestureState = gestures.snapshot
-        DispatchQueue.main.async { [weak self] in self?.onChange?(state, gestureState) }
+        let mouseState = mouseRules.snapshot
+        DispatchQueue.main.async { [weak self] in self?.onChange?(state, gestureState, mouseState) }
     }
 
     private func watchFolder() {

@@ -18,6 +18,7 @@ final class EventTap {
     private let mask: CGEventMask
     private let handle: Handler
     private let recover: () -> Void
+    private let restored: (Bool) -> Void
     private let pendingWork: () -> Void
     private let running = Atomic(false)
     private var port: CFMachPort?
@@ -26,11 +27,13 @@ final class EventTap {
     private var wanted = false
     private var lost = false
 
-    init(events: [CGEventType], recover: @escaping () -> Void, work: @escaping () -> Void,
+    init(events: [CGEventType], recover: @escaping () -> Void, restored: @escaping (Bool) -> Void = { _ in },
+         work: @escaping () -> Void,
          handle: @escaping Handler) {
         mask = events.reduce(0) { $0 | (1 << $1.rawValue) }
         self.handle = handle
         self.recover = recover
+        self.restored = restored
         pendingWork = work
         var context = CFRunLoopSourceContext()
         context.info = Unmanaged.passUnretained(self).toOpaque()
@@ -70,10 +73,12 @@ final class EventTap {
 
     var isRunning: Bool { running.load(ordering: .acquiring) }
 
-    var healthy: Bool {
+    var healthy: Bool { isRunning && !stalled }
+
+    var stalled: Bool {
         // Sample the pulse first so a concurrent tick cannot look like unsigned underflow.
         let pulse = state.pulse.load(ordering: .acquiring)
-        return isRunning && pulse != 0 && DispatchTime.now().uptimeNanoseconds &- pulse < 120_000_000
+        return pulse != 0 && DispatchTime.now().uptimeNanoseconds &- pulse >= 120_000_000
     }
 
     func perform(_ work: @escaping () -> Void) {
@@ -81,7 +86,24 @@ final class EventTap {
         CFRunLoopWakeUp(state.loop)
     }
 
-    // Called only from the host/control paths, never from an event callback.
+    // UI refreshes can race a stalled callback even immediately after a healthy
+    // pulse. Bound the wait and skip work which hasn't started by the deadline.
+    func syncIfReady<T>(_ work: @escaping () -> T) -> T? {
+        if CFRunLoopGetCurrent() === state.loop { return work() }
+        guard !stalled else { return nil }
+        let deadline = DispatchTime.now() + .milliseconds(16)
+        let finished = DispatchSemaphore(value: 0)
+        var result: T?
+        perform {
+            defer { finished.signal() }
+            guard DispatchTime.now() < deadline else { return }
+            result = work()
+        }
+        guard finished.wait(timeout: deadline) == .success else { return nil }
+        return result
+    }
+
+    // Only for non-UI control paths, teardown or work already on the owner.
     func sync<T>(_ work: @escaping () -> T) -> T {
         if CFRunLoopGetCurrent() === state.loop { return work() }
         let finished = DispatchSemaphore(value: 0)
@@ -143,7 +165,7 @@ final class EventTap {
             lost = false
             uninstall()
             recover()
-            if wanted { _ = install() }
+            restored(wanted && install())
         }
         pendingWork()
     }
