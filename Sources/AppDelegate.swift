@@ -179,6 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             forName: NSWorkspace.didActivateApplicationNotification, object: workspace, queue: .main
         ) { [weak self] notification in
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.kvm?.frontmostChanged(app)
             self?.runningApps.recordActivation(of: Self.runningAppCandidate(app))
             self?.inputRouter.cancelGesture(frontmostChanged: true)
             self?.refreshListeners(checkNaturalScroll: false)
@@ -196,7 +197,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 guard let self else { return }
                 self.setSession(active, source: source)
-                self.kvm?.setSessionActive(active, source: source)
                 if active { self.refreshListeners(retry: true) }
             }
             inputObservers.append((center, token))
@@ -335,7 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard kvm?.capturePanelOpen != true else { return false }
+        guard !terminating, kvm?.consumeCaptureReopen() != true else { return false }
         showDefaultEditor()
         return false
     }
@@ -371,6 +371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         guard store != nil else { return }
+        kvm?.returnLateActivation()
         refreshListeners()
         publishState()
     }
@@ -1434,6 +1435,7 @@ private extension AppDelegate {
     }
 
     func setSession(_ active: Bool, source: String) {
+        kvm?.setSessionActive(active, source: source)
         if active { inactiveSources.remove(source) }
         else {
             inactiveSources.insert(source)

@@ -77,7 +77,10 @@ final class KVMController {
     private var returnOverlay: KVMEdgeOverlay? // main thread
     private let cueToken = Atomic<UInt64>(0)
     private var showingReturnCue = false
-    var capturePanelOpen: Bool { captureWindow.isOpen } // main thread
+    // Main-thread AppKit callbacks. Never wait for the control queue here.
+    func consumeCaptureReopen() -> Bool { captureWindow.consumeReopen() }
+    func frontmostChanged(_ app: NSRunningApplication) { captureWindow.frontmostChanged(app) }
+    func returnLateActivation() { captureWindow.returnLateActivation() }
 
     private struct Settings: Decodable {
         struct Keys: Decodable {
@@ -652,6 +655,7 @@ final class KVMController {
 
     func setSessionActive(_ active: Bool, source: String) {
         if !active { invalidate() }
+        captureWindow.setSessionActive(active, source: source)
         queue.async { [self] in
             let wasActive = inactive.isEmpty
             if active { inactive.remove(source) } else { inactive.insert(source) }
@@ -1522,7 +1526,8 @@ final class KVMController {
                         guard let self, current() else { return }
                         self.invalidate()
                         self.queue.async {
-                            guard self.capture?.lease == lease else { return }
+                            guard self.capture?.actionID == action.action_id, self.capture?.lease == lease,
+                                  self.capture?.target == target else { return }
                             let remote = self.cursor.owner == .remote
                             self.revoke(reason: remote ? "lostAfterCapture" : "lostWhilePreparing")
                         }
@@ -1540,11 +1545,20 @@ final class KVMController {
                                report: CaptureWindow.Report, current: () -> Bool) {
         guard attempt["action"] as? UInt64 == action.action_id else { return }
         attempt["activation"] = report.activation
+        attempt["workspaceResult"] = report.workspaceResult
+        attempt["frontmost"] = report.frontmost
         attempt["active"] = report.active
         attempt["key"] = report.key
         attempt["foreground"] = report.result
-        guard acquiringAction?.action_id == action.action_id, let capture else { return }
-        guard report.result == "confirmed", report.active, report.key, current(), !stopping,
+        // The control queue watchdog may have already initiated rollback.
+        if attempt["reason"] as? String == "foregroundTimeout",
+           ["workspaceTimeout", "activationTimeout", "keyTimeout"].contains(report.result) {
+            attempt["reason"] = report.result
+        }
+        guard acquiringAction?.action_id == action.action_id, let capture,
+              capture.actionID == action.action_id, capture.target == attempt["target"] as? String,
+              capture.lease == .init(generation: action.generation, epoch: action.epoch) else { return }
+        guard report.result == "confirmed", report.active, report.key, report.frontmost, current(), !stopping,
               captureReady, KVMIPC.now() < capture.deadline else {
             revoke(reason: captureBlock ?? (report.result == "confirmed" ? "captureRevoked" : report.result))
             return
@@ -1602,42 +1616,132 @@ final class KVMController {
 struct ForegroundGate {
     enum Phase { case idle, activating, keying, verifying, confirmed, finished }
     enum Effect: Equatable { case none, activate, makeKey, verify, confirmed, failed(String), lost }
-    enum Event { case start, active, key, nextTurn, resign, cancel, timeout }
+    enum Event: Equatable {
+        case start, active, key, nextTurn, resign, cancel, timeout, blocked(String)
+        case opened(pid: pid_t?, error: Int?)
+    }
     private(set) var phase = Phase.idle
+    private(set) var workspaceResult = "notRequested"
 
-    mutating func step(_ event: Event, active: Bool, key: Bool, current: Bool = true) -> Effect {
+    static func sessionBlock(inactive: String?, secure: Bool, session: [String: Any]?, loginWindow: Bool) -> String? {
+        if let inactive { return inactive }
+        if secure { return "secureInput" }
+        guard !loginWindow, let session,
+              session[kCGSessionOnConsoleKey as String] as? Bool == true,
+              session[kCGSessionLoginDoneKey as String] as? Bool == true,
+              session[kCGSessionUserIDKey as String] as? uid_t == getuid()
+        else { return "inactiveSession" }
+        return nil
+    }
+
+    mutating func step(_ event: Event, active: Bool, key: Bool, current: Bool = true,
+                       frontmost: Bool = true) -> Effect {
         guard phase != .finished else { return .none }
         if phase == .confirmed {
             guard event == .resign || event == .cancel else { return .none }
             phase = .finished
             return event == .resign && current ? .lost : .none
         }
-        func failure(_ event: Event) -> String? {
-            if !current || event == .cancel { return "cancelled" }
-            if event == .timeout { return active ? "keyTimeout" : "activationTimeout" }
-            if event == .resign { return "lostWhilePreparing" }
-            return nil
-        }
-        if let reason = failure(event) {
+        if event == .timeout {
             phase = .finished
-            return .failed(reason)
+            if workspaceResult == "pending" { return .failed("workspaceTimeout") }
+            return .failed(!active ? "activationTimeout" : !key ? "keyTimeout" : "foregroundTimeout")
+        }
+        guard current, event != .cancel else { phase = .finished; return .failed("cancelled") }
+        if event == .resign { phase = .finished; return .failed("lostWhilePreparing") }
+        if case .blocked(let reason) = event { phase = .finished; return .failed(reason) }
+        if case .opened(let pid, let error) = event {
+            guard workspaceResult == "pending" else { return .none }
+            if let error {
+                workspaceResult = "error(\(error))"
+                phase = .finished
+                return .failed("workspaceError")
+            }
+            guard pid == getpid() else {
+                workspaceResult = pid == nil ? "missingProcess" : "differentProcess"
+                phase = .finished
+                return .failed("workspacePIDMismatch")
+            }
+            workspaceResult = "sameProcess"
+            // Completion may follow both AppKit notifications. Always verify
+            // on a fresh turn after the last prerequisite has arrived.
+            guard phase == .keying, active, key else { return .none }
+            phase = .verifying
+            return .verify
         }
         switch (phase, event) {
         case (.idle, .start):
             phase = active ? .keying : .activating
+            if !active { workspaceResult = "pending" }
             return active ? .makeKey : .activate
         case (.activating, .active) where active:
             phase = .keying
             return .makeKey
-        case (.keying, .key) where active && key:
+        case (.keying, .key) where active && key && workspaceResult != "pending":
             phase = .verifying
             return .verify
         case (.verifying, .nextTurn):
             guard active && key else { phase = .finished; return .failed("lostWhilePreparing") }
+            guard frontmost else { phase = .finished; return .failed("notFrontmost") }
             phase = .confirmed
             return .confirmed
         default: return .none
         }
+    }
+}
+
+// LaunchServices can deliver the reopen and activation after cancellation.
+// Only a background open needs to return focus. A newer panel supersedes the old
+// return, but each outstanding reopen still has its own one-shot guard.
+struct CaptureFocus {
+    // Only the verified sender can settle a self-open. An anonymous event
+    // may be unrelated, so it can spend only a short-lived fallback.
+    private var pendingSelf = 0
+    private var anonymousDeadlines: [UInt64] = []
+    private static let fallbackLimit = 32
+    private(set) var returnAction: UInt64?
+    private(set) var until: UInt64 = 0
+    private var becameActive = false
+
+    mutating func begin(_ id: UInt64, deadline: UInt64, now: UInt64) {
+        returnAction = id
+        becameActive = false
+        // Grace only for cleanup, never for admitting a capture.
+        until = deadline + 1500
+        if pendingSelf < Int.max { pendingSelf += 1 }
+        anonymousDeadlines.removeAll { $0 <= now }
+        if anonymousDeadlines.count == Self.fallbackLimit { anonymousDeadlines.removeFirst() }
+        anonymousDeadlines.append(until)
+    }
+
+    mutating func consumeReopen(now: UInt64, panelOpen: Bool, senderPID: pid_t?) -> Bool {
+        anonymousDeadlines.removeAll { $0 <= now }
+        if let senderPID, senderPID > 0 {
+            if senderPID == getpid(), pendingSelf > 0 {
+                pendingSelf -= 1
+                // Attribute to the oldest open first. Its fallback may have
+                // expired or been used already. Keep newer fallbacks intact.
+                if anonymousDeadlines.count > pendingSelf { anonymousDeadlines.removeFirst() }
+                return true
+            }
+        } else if !anonymousDeadlines.isEmpty {
+            anonymousDeadlines.removeFirst()
+            return true
+        }
+        if panelOpen { return true }
+        returnAction = nil
+        return false
+    }
+
+    mutating func activated() { becameActive = true }
+    mutating func relinquish() { returnAction = nil }
+
+    mutating func shouldReturn(_ id: UInt64, now: UInt64, ownsFocus: Bool, late: Bool) -> Bool {
+        guard returnAction == id else { return false }
+        if late && now >= until { returnAction = nil; return false }
+        if ownsFocus { returnAction = nil; return true }
+        if becameActive || late || now >= until { returnAction = nil }
+        return false
     }
 }
 
@@ -1646,13 +1750,16 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
     struct Report {
         let result: String
         let activation: String
+        let workspaceResult: String
         let active: Bool
         let key: Bool
+        let frontmost: Bool
     }
     private var window: Panel?
     private(set) var actionID: UInt64?
-    var isOpen: Bool { window != nil }
     private var prior: NSRunningApplication?
+    private var focus = CaptureFocus()
+    private var inactive = Set<String>()
     private var gate = ForegroundGate()
     private var activation = "notRequested"
     private var deadline: UInt64 = 0
@@ -1660,11 +1767,60 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
     private var report: ((Report) -> Void)?
     private var lost: (() -> Void)?
 
+    private var frontmost: Bool { NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() }
+
+    func setSessionActive(_ active: Bool, source: String) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if active { inactive.remove(source) }
+        else { inactive.insert(source); focus.relinquish(); prior = nil }
+    }
+
+    private var sessionBlock: String? {
+        return ForegroundGate.sessionBlock(inactive: inactive.first, secure: IsSecureEventInputEnabled(),
+            session: CGSessionCopyCurrentDictionary() as? [String: Any],
+            loginWindow: NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.loginwindow")
+    }
+
+    func consumeReopen() -> Bool {
+        let sender = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: keySenderPIDAttr)
+        return focus.consumeReopen(now: KVMIPC.now(), panelOpen: window != nil, senderPID: sender?.int32Value)
+    }
+
+    func frontmostChanged(_ app: NSRunningApplication) {
+        guard focus.returnAction != nil, app.processIdentifier != getpid(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+              app.processIdentifier != prior?.processIdentifier else { return }
+        // The user selected another app while LaunchServices was pending.
+        // If a delayed activation displaces it, return there, not to the old app.
+        prior = app
+        if window != nil { handle(.resign) }
+    }
+
+    func returnLateActivation() {
+        guard window == nil, let id = focus.returnAction else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.window == nil, self.focus.returnAction == id else { return }
+            self.restoreFocus(id, late: true)
+        }
+    }
+
+    private func restoreFocus(_ id: UInt64, late: Bool) {
+        guard focus.returnAction == id else { return }
+        let owns = NSApp.isActive && frontmost && (!late || NSApp.keyWindow == nil) && sessionBlock == nil
+        if focus.shouldReturn(id, now: KVMIPC.now(), ownsFocus: owns, late: late),
+           let prior, !prior.isTerminated, prior.processIdentifier != getpid() {
+            prior.activate(options: [])
+        }
+        if focus.returnAction == nil { prior = nil }
+    }
+
     func open(actionID: UInt64, until deadline: UInt64, current: @escaping () -> Bool,
               lost: @escaping () -> Void, report: @escaping (Report) -> Void) {
         dispatchPrecondition(condition: .onQueue(.main))
         guard window == nil, current(), KVMIPC.now() < deadline else {
-            report(Report(result: "cancelled", activation: "notRequested", active: NSApp.isActive, key: false))
+            report(Report(result: current() && KVMIPC.now() >= deadline ? "foregroundTimeout" : "cancelled",
+                          activation: "notRequested", workspaceResult: "notRequested", active: NSApp.isActive,
+                          key: false, frontmost: frontmost))
             return
         }
         self.actionID = actionID
@@ -1673,8 +1829,16 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
         self.lost = lost
         self.report = report
         gate = ForegroundGate()
-        activation = NSApp.isActive ? "alreadyActive" : "notRequested"
-        prior = NSWorkspace.shared.frontmostApplication
+        activation = "notRequested"
+        focus.relinquish()
+        prior = nil
+        if let reason = sessionBlock {
+            self.actionID = nil
+            finish(reason, active: NSApp.isActive, key: false)
+            self.current = nil
+            self.lost = nil
+            return
+        }
         let panel = Panel(contentRect: CGRect(x: 0, y: 0, width: 2, height: 2),
                           styleMask: [.borderless], backing: .buffered, defer: false)
         panel.level = .floating
@@ -1690,6 +1854,7 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(resigned),
                                                name: NSApplication.didResignActiveNotification, object: NSApp)
         panel.orderFront(nil)
+        if NSApp.isActive { activation = "alreadyActive" }
         handle(.start)
         let remaining = deadline - min(deadline, KVMIPC.now())
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(remaining))) {
@@ -1699,15 +1864,42 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    private func requestActivation(_ panel: Panel) {
+        let workspace = NSWorkspace.shared
+        guard KVMController.hasInputPermission() else { handle(.blocked("accessibility")); return }
+        guard let actionID, let app = workspace.frontmostApplication,
+              app.processIdentifier != getpid(), !app.isTerminated,
+              let url = NSRunningApplication.current.bundleURL,
+              url.standardizedFileURL == Bundle.main.bundleURL.standardizedFileURL,
+              url.pathExtension == "app" else { handle(.blocked("activationUnavailable")); return }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        cfg.createsNewApplicationInstance = false
+        cfg.allowsRunningApplicationSubstitution = false
+        cfg.promptsUserIfNeeded = false
+        cfg.addsToRecentItems = false
+        guard current?() == true, KVMIPC.now() < deadline else { handle(.cancel); return }
+        prior = app
+        focus.begin(actionID, deadline: deadline, now: KVMIPC.now())
+        activation = "NSWorkspace.openApplication"
+        workspace.openApplication(at: Bundle.main.bundleURL, configuration: cfg) { [weak self, weak panel] app, error in
+            DispatchQueue.main.async {
+                guard let self, let panel, self.window === panel, self.actionID == actionID else { return }
+                self.handle(.opened(pid: app?.processIdentifier, error: (error as NSError?)?.code))
+            }
+        }
+    }
+
     private func handle(_ event: ForegroundGate.Event) {
         guard let panel = window else { return }
         let active = NSApp.isActive
         let key = panel.isKeyWindow
         let expired = gate.phase != .confirmed && KVMIPC.now() >= deadline
-        switch gate.step(expired ? .timeout : event, active: active, key: key, current: current?() == true) {
-        case .activate:
-            activation = "NSApp.activate (void)"
-            NSApp.activate()
+        var input = expired ? ForegroundGate.Event.timeout : event
+        if !expired, event == .start || event == .active || event == .nextTurn,
+           let blocker = sessionBlock { input = .blocked(blocker) }
+        switch gate.step(input, active: active, key: key, current: current?() == true, frontmost: frontmost) {
+        case .activate: requestActivation(panel)
         case .makeKey:
             panel.makeKey()
             handle(.key)
@@ -1726,10 +1918,12 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
     private func finish(_ result: String, active: Bool, key: Bool) {
         let callback = report
         report = nil
-        callback?(Report(result: result, activation: activation, active: active, key: key))
+        let workspaceResult = activation == "notRequested" ? "notRequested" : gate.workspaceResult
+        callback?(Report(result: result, activation: activation, workspaceResult: workspaceResult,
+                         active: active, key: key, frontmost: frontmost))
     }
 
-    @objc private func activated() { handle(.active) }
+    @objc private func activated() { focus.activated(); handle(.active) }
     @objc private func resigned() { handle(.resign) }
     func windowDidBecomeKey(_ notification: Notification) {
         if notification.object as? Panel === window { handle(.key) }
@@ -1743,16 +1937,21 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
         self.actionID = nil
         NotificationCenter.default.removeObserver(self)
         handle(.cancel)
-        let restoreFocus = NSApp.isActive && panel.isKeyWindow
+        if let key = NSApp.keyWindow, key !== panel { focus.relinquish() }
         panel.delegate = nil
         panel.orderOut(nil)
         window = nil
         current = nil
         lost = nil
-        if restoreFocus, prior?.processIdentifier != NSRunningApplication.current.processIdentifier {
-            prior?.activate(options: [])
+        restoreFocus(actionID, late: false)
+        if focus.returnAction == actionID {
+            let remaining = focus.until - min(focus.until, KVMIPC.now())
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(remaining))) { [weak self] in
+                guard let self, self.window == nil, self.focus.returnAction == actionID else { return }
+                self.focus.relinquish()
+                self.prior = nil
+            }
         }
-        prior = nil
     }
 }
 

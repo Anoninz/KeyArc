@@ -19,6 +19,9 @@ enum KVMTests {
                   !UniversalControl.isMac(["platform": "windows", "name": "Mac mini"]),
                   "Discovery metadata takes priority over older peers’ names")
         print("PASS Universal Control transport and Mac peer detection")
+        try workspaceActivation()
+        try focusReturn()
+        try reopenOrdering()
         try cursor()
         try pointerSpeed()
         try pointerPreferences()
@@ -384,11 +387,159 @@ enum KVMTests {
         print("PASS Mac menu and Windows pointer speed, drag, fractions, lease reset, legacy and invalid settings")
     }
 
+    static func workspaceActivation() throws {
+        let opened = ForegroundGate.Event.opened(pid: getpid(), error: nil)
+        for completionFirst in [false, true] {
+            var gate = ForegroundGate()
+            try check(gate.step(.start, active: false, key: false) == .activate, "Background requests LaunchServices")
+            if completionFirst {
+                try check(gate.step(opened, active: true, key: true) == .none &&
+                          gate.step(.key, active: true, key: true) == .none,
+                          "Same PID and even key cannot replace didBecomeActive")
+            }
+            try check(gate.step(.active, active: true, key: false) == .makeKey,
+                      "Only an active notification requests key")
+            let key = gate.step(.key, active: true, key: true)
+            if completionFirst {
+                try check(key == .verify, "Key after completion schedules verification")
+            } else {
+                try check(key == .none && gate.step(.nextTurn, active: true, key: true) == .none &&
+                          gate.step(opened, active: true, key: true) == .verify,
+                          "An active key panel still waits for PID confirmation")
+            }
+            try check(gate.workspaceResult == "sameProcess" &&
+                      gate.step(opened, active: true, key: true) == .none &&
+                      gate.step(.nextTurn, active: true, key: true, frontmost: true) == .confirmed &&
+                      gate.step(.nextTurn, active: true, key: true) == .none,
+                      "Both orders require a fresh turn and confirm only once")
+        }
+        var fast = ForegroundGate()
+        try check(fast.step(.start, active: true, key: false) == .makeKey &&
+                  fast.workspaceResult == "notRequested" &&
+                  fast.step(.key, active: true, key: true) == .verify &&
+                  fast.step(.nextTurn, active: true, key: true, frontmost: false) == .failed("notFrontmost"),
+                  "The fast path skips LaunchServices and still checks frontmost ownership")
+        let invalid: [(ForegroundGate.Event, String)] = [
+            (.opened(pid: getpid(), error: -42), "workspaceError"),
+            (.opened(pid: nil, error: nil), "workspacePIDMismatch"),
+            (.opened(pid: getpid() + 1, error: nil), "workspacePIDMismatch"),
+            (.timeout, "workspaceTimeout"), (.cancel, "cancelled"), (.resign, "lostWhilePreparing"),
+            (.blocked("lock"), "lock"), (.blocked("secureInput"), "secureInput")
+        ]
+        for (event, reason) in invalid {
+            var gate = ForegroundGate()
+            _ = gate.step(.start, active: false, key: false)
+            _ = gate.step(.active, active: true, key: true)
+            try check(gate.step(event, active: true, key: true) == .failed(reason) &&
+                      gate.step(opened, active: true, key: true) == .none &&
+                      gate.step(.active, active: true, key: true) == .none, "No re-entry after " + reason)
+        }
+        var timeout = ForegroundGate()
+        _ = timeout.step(.start, active: false, key: false)
+        _ = timeout.step(opened, active: false, key: false)
+        try check(timeout.step(.timeout, active: false, key: false) == .failed("activationTimeout"),
+                  "Distinguish a successful open without activation from a pending completion")
+        let session: [String: Any] = [kCGSessionOnConsoleKey as String: true,
+            kCGSessionLoginDoneKey as String: true, kCGSessionUserIDKey as String: NSNumber(value: getuid())]
+        func block(_ value: [String: Any]?, _ inactive: String? = nil, secure: Bool = false,
+                   login: Bool = false) -> String? {
+            ForegroundGate.sessionBlock(inactive: inactive, secure: secure, session: value, loginWindow: login)
+        }
+        var switched = session
+        switched[kCGSessionOnConsoleKey as String] = false
+        try check(block(session) == nil && block(nil) == "inactiveSession" &&
+                  block(switched) == "inactiveSession" && block(session, login: true) == "inactiveSession" &&
+                  block(session, secure: true) == "secureInput" && block(session, "lock") == "lock",
+                  "Only the unlocked interactive console session can request foreground")
+        print("PASS workspace activation order, PID, error, timeout, real foreground and session safety")
+    }
+
+    static func focusReturn() throws {
+        var focus = CaptureFocus()
+        try check(!focus.consumeReopen(now: 0, panelOpen: false, senderPID: nil) &&
+                  !focus.consumeReopen(now: 0, panelOpen: false, senderPID: getpid()),
+                  "Without an outstanding request the ordinary reopen remains available")
+        focus.begin(1, deadline: 1300, now: 0)
+        try check(!focus.shouldReturn(1, now: 50, ownsFocus: false, late: false) &&
+                  focus.consumeReopen(now: 100, panelOpen: false, senderPID: nil) &&
+                  focus.shouldReturn(1, now: 101, ownsFocus: true, late: true) &&
+                  !focus.shouldReturn(1, now: 102, ownsFocus: true, late: true) &&
+                  !focus.consumeReopen(now: 103, panelOpen: false, senderPID: nil),
+                  "Cancelled self-open suppresses its delayed reopen and repays a late activation once")
+        focus.begin(2, deadline: 1400, now: 105)
+        focus.activated()
+        try check(focus.consumeReopen(now: 106, panelOpen: true, senderPID: nil) &&
+                  !focus.shouldReturn(2, now: 107, ownsFocus: false, late: false) && focus.returnAction == nil,
+                  "Manual switch to a third application cancels focus return")
+        focus.begin(3, deadline: 1500, now: 200)
+        focus.begin(4, deadline: 1600, now: 300)
+        try check(!focus.shouldReturn(3, now: 301, ownsFocus: true, late: true) &&
+                  focus.consumeReopen(now: 302, panelOpen: true, senderPID: getpid()) &&
+                  focus.consumeReopen(now: 303, panelOpen: false, senderPID: nil) &&
+                  focus.shouldReturn(4, now: 4000, ownsFocus: true, late: false),
+                  "Only the current action can restore focus after a long lease")
+        focus.begin(5, deadline: 5500, now: 4200)
+        try check(!focus.shouldReturn(5, now: 7200, ownsFocus: true, late: true) &&
+                  !focus.consumeReopen(now: 7200, panelOpen: false, senderPID: nil),
+                  "Missing reopen and delayed focus guards expire")
+        focus.begin(6, deadline: 8600, now: 7300)
+        focus.relinquish()
+        try check(!focus.shouldReturn(6, now: 7400, ownsFocus: true, late: true) &&
+                  focus.consumeReopen(now: 7500, panelOpen: false, senderPID: nil),
+                  "Lock revokes focus return but keeps the outstanding reopen guard")
+        focus = CaptureFocus()
+        focus.begin(7, deadline: 9000, now: 7800)
+        try check(focus.consumeReopen(now: 11000, panelOpen: false, senderPID: getpid()) &&
+                  !focus.consumeReopen(now: 11001, panelOpen: false, senderPID: getpid()),
+                  "A self-sent reopen delayed beyond the fallback window consumes exactly one ticket")
+        print("PASS one-shot reopen and focus return after cancellation, newer requests, user changes and lock")
+    }
+
+    static func reopenOrdering() throws {
+        let own = getpid()
+        let external = getppid()
+        var focus = CaptureFocus()
+        func begin(_ id: UInt64, at now: UInt64) {
+            focus.begin(id, deadline: now + 1300, now: now)
+            focus.relinquish() // Cancel before the reopen arrives.
+        }
+        func consume(_ pid: pid_t?, at now: UInt64, panel: Bool = false) -> Bool {
+            focus.consumeReopen(now: now, panelOpen: panel, senderPID: pid)
+        }
+
+        begin(1, at: 0)
+        begin(2, at: 3000)
+        try check(consume(own, at: 3100) && consume(own, at: 3150) && !consume(own, at: 3200) &&
+                  !consume(nil, at: 3250), "An expired fallback cannot erase the old self-open or expose the new one")
+
+        begin(3, at: 4000)
+        try check(!consume(external, at: 4050) && !consume(external, at: 6900),
+                  "User reopen passes both inside and outside the anonymous grace period")
+        begin(4, at: 7000)
+        try check(consume(external, at: 7010, panel: true) && !consume(external, at: 7020) &&
+                  consume(own, at: 7030) && consume(nil, at: 7040) && !consume(nil, at: 7050) &&
+                  consume(own, at: 7060) && !consume(own, at: 7070),
+                  "External events spend neither guard and the old self event leaves the newer fallback intact")
+
+        begin(5, at: 8000)
+        try check(consume(nil, at: 8010) && !consume(nil, at: 8020), "Anonymous fallback is one-shot")
+        begin(6, at: 8100)
+        try check(consume(own, at: 8110) && consume(0, at: 8120) && !consume(-1, at: 8130) &&
+                  consume(own, at: 12000) && !consume(own, at: 12001),
+                  "Anonymous or invalid senders cannot discharge a verified self-open")
+        for id in 1...100 { begin(UInt64(id), at: 13000) }
+        let anonymous = (1...100).filter { _ in consume(nil, at: 13001) }.count
+        try check(anonymous == 32 && (1...100).allSatisfy { _ in consume(own, at: 13002) } &&
+                  !consume(own, at: 13003), "Bound anonymous storage without losing verified self-open counts")
+        print("PASS overlapping reopen deadlines, external sender, anonymous fallback and delayed self events")
+    }
+
     static func cursor() throws {
         let fake = MockCursor()
         let cursor = CursorCoordinator(backend: fake)
         var gate = ForegroundGate()
         try check(gate.step(.start, active: false, key: false) == .activate &&
+                  gate.step(.opened(pid: getpid(), error: nil), active: false, key: false) == .none &&
                   gate.step(.key, active: false, key: true) == .none &&
                   gate.step(.active, active: true, key: false) == .makeKey &&
                   gate.step(.key, active: true, key: true) == .verify && fake.calls.isEmpty,
