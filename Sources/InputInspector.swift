@@ -41,7 +41,7 @@ enum InputDecision: Equatable {
         case .reversed: return english ? "Wheel reversed" : "滚轮已反转"
         case .shared: return english ? "Already held" : "目标已按住"
         case .rule(let rule, let held):
-            return "#\(rule.index + 1) \(rule.name) → \(rule.output)" + (held ? " · " + Self.shared.label(english) : "")
+            return "#\(rule.index + 1) \(rule.name) ⇒ \(rule.output)" + (held ? " · " + Self.shared.label(english) : "")
         case .sharedGesture(let steps, let action): return steps + " " + action + " · " + Self.shared.label(english)
         case .gesture(let steps, let action):
             return steps + " " + (action.isEmpty ? (english ? "No match" : "未命中") : action)
@@ -409,7 +409,7 @@ final class InspectorSession {
 enum InspectorHUDLayout {
     static let frame = NSRect(x: 0, y: 0, width: 372, height: 440)
     static let title = NSRect(x: 14, y: 11, width: 141, height: 19)
-    static let pin = NSRect(x: 157, y: 11, width: 109, height: 19)
+    static let autoClear = NSRect(x: 177, y: 7, width: 87, height: 26)
     static let controls = [272, 302, 332].map { NSRect(x: $0, y: 7, width: 26, height: 26) }
     static let card = NSRect(x: 12, y: 40, width: 348, height: 156)
     static let app = NSRect(x: 22, y: 49, width: 196, height: 20)
@@ -422,7 +422,6 @@ enum InspectorHUDLayout {
     static let source = NSRect(x: 22, y: 139, width: 328, height: 16)
     static let outcome = NSRect(x: 21, y: 161, width: 330, height: 26)
     static let recent = NSRect(x: 14, y: 202, width: 91, height: 17)
-    static let autoClear = NSRect(x: 109, y: 202, width: 87, height: 17)
     static let wheel = NSRect(x: 200, y: 202, width: 158, height: 17)
     static let rowHeight: CGFloat = 38
     static let scroll = NSRect(x: 12, y: 222, width: 348, height: 5 * rowHeight)
@@ -564,10 +563,13 @@ struct InspectorHUDEntry {
             let output = trace.isMedia ? (english ? trace.output : MediaKey.label(for: trace.output))
                 : trace.output.components(separatedBy: "+").map { Self.symbol($0, english: english) }.joined(separator: " ")
             let name = trace.name.isEmpty ? "" : " " + trace.name
-            action = "#\(trace.index + 1)\(name) → \(output)"
-            status = shared ? (english ? "Already held" : "目标已按住", .amber) : (english ? "Remapped" : "已改键", .green)
+            action = "#\(trace.index + 1)\(name) ⇒ \(output)"
+            if shared { action += " · " + InputDecision.shared.label(english) }
+            let released = sample.type == .keyUp || sample.type == .otherMouseUp
+            let label = released ? (english ? "Released" : "配对释放") : (english ? "Remapped" : "已改键")
+            status = (label, shared ? .amber : released ? .blue : .green)
             rowNumber = "#\(trace.index + 1)  "
-            shortAction = " → \(output)"
+            shortAction = " ⇒ \(output)"
         case .gesture(let path, let target):
             status = target.isEmpty ? (english ? "No match" : "未命中", .neutral) : (english ? "Gesture" : "手势命中", .green)
             shortAction = " · " + path
@@ -604,7 +606,6 @@ struct InspectorHUDEntry {
 
 struct InspectorHUDControls {
     let title: String
-    let pin: String
     let pauseSymbol: String
     let labels: [String]
     let paused: Bool
@@ -613,7 +614,6 @@ struct InspectorHUDControls {
 
     init(phase: InspectorSession.Phase, english: Bool) {
         title = english ? "KeyArc Input Inspector" : "KeyArc 输入检测"
-        pin = english ? "Pinned · No focus" : "置顶不抢焦点"
         paused = phase == .paused || phase == .interrupted
         pauseSymbol = paused ? "play.fill" : "pause.fill"
         labels = [paused ? (english ? "Resume" : "继续") : (english ? "Pause" : "暂停"),
@@ -740,7 +740,6 @@ final class InspectorHUDView: NSVisualEffectView {
     let closeButton: NSButton = Button()
     let autoClear: NSButton = Button()
     private let title = label(Layout.title, 12.5, .semibold)
-    private let pin = Pill(Layout.pin, size: 10.5)
     private let app = Pill(Layout.app)
     private let status = Pill(Layout.status)
     private let icon = NSImageView(frame: Layout.icon)
@@ -792,7 +791,7 @@ final class InspectorHUDView: NSVisualEffectView {
         list.frame.size = Layout.documentSize(0)
         scroll.documentView = list
         rows = (0..<20).map { Row(in: list, index: $0) }
-        for view in [shade, card, result, wheelBackground, title, pin, app, status, icon, headline, edge,
+        for view in [shade, card, result, wheelBackground, title, app, status, icon, headline, edge,
                      raw, mods, source, outcome, recent, wheel, scroll, hint] { addSubview(view) }
         for (button, rect) in zip([pause, clear, closeButton], Layout.controls) {
             button.frame = rect
@@ -818,8 +817,6 @@ final class InspectorHUDView: NSVisualEffectView {
         let controls = InspectorHUDControls(phase: phase, english: english)
         title.font = .systemFont(ofSize: english ? 11.5 : 12.5, weight: .semibold)
         title.stringValue = controls.title
-        pin.text.font = .systemFont(ofSize: english ? 9.75 : 10.5, weight: .semibold)
-        pin.show(controls.pin, .blue, right: false)
         let symbols = [controls.pauseSymbol, "trash", "xmark"]
         for (index, button) in [pause, clear, closeButton].enumerated() {
             let symbol = symbols[index], text = controls.labels[index]

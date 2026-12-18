@@ -108,6 +108,10 @@ enum SharingMenu {
 }
 
 struct MenuBarStatus {
+    static func opensMenu(for event: NSEvent.EventType?, modifiers: NSEvent.ModifierFlags) -> Bool {
+        event == .rightMouseUp || (event == .leftMouseUp && modifiers.contains(.control))
+    }
+
     let keyboardActive: Bool
     let scrollActive: Bool
     let gesturesActive: Bool

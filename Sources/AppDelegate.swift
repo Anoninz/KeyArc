@@ -46,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case gestures = "mouseGesturesEnabled"
     }
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let statusMenu = NSMenu()
     private lazy var mouseButtonsItem = item("", action: #selector(toggleMouseFeature))
     private lazy var inspectorItem = item("", action: #selector(toggleInspector))
     private var inspector: InputInspector?
@@ -93,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var mouseGestureState: RemappingState = .paused
     private var permissionGranted = false
     private var authorizationRequested = false
+    private weak var editorVisibleBeforeAuthorization: EditorWindow?
     private var statusTimer: Timer?
     private var stateSerial = 0
     private static let updateInterval: TimeInterval = 24 * 60 * 60
@@ -229,16 +231,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         kvm?.start()
         for toggle in toggleItems { toggle.view = MenuToggleRow(toggle) }
 
-        let menu = NSMenu()
-        menu.delegate = self
-        menu.autoenablesItems = false
+        statusMenu.delegate = self
+        statusMenu.autoenablesItems = false
         reverseScrollItem.representedObject = MouseFeature.scroll.rawValue
         mouseGesturesItem.representedObject = MouseFeature.gestures.rawValue
         mouseButtonsItem.representedObject = MouseFeature.buttons.rawValue
         var items = [mouseButtonsItem, reverseScrollItem, mouseGesturesItem, .separator(), keyboardItem, inspectorItem, .separator()]
         if build.deviceSharing { items += [sharingMenuItem, .separator()] }
         items += [loginItem, settingsItem, updateItem, quitItem]
-        items.forEach(menu.addItem)
+        items.forEach(statusMenu.addItem)
 
         // The app menu supplies the same shortcuts while the settings window has focus.
         let mainMenu = NSMenu()
@@ -251,8 +252,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mainMenu.addItem(appMenuItem)
         NSApp.mainMenu = mainMenu
 
-        statusItem.button?.imagePosition = .imageOnly
-        statusItem.menu = menu
+        if let button = statusItem.button {
+            button.imagePosition = .imageOnly
+            button.target = self
+            button.action = #selector(handleStatusItemClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
         statusItem.isVisible = preferences.object(forKey: "showInMenuBar") as? Bool ?? true
 
         refreshListeners()
@@ -397,6 +402,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func showSettings() { showEditor(on: .settings) }
 
+    @objc private func handleStatusItemClick(_ button: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if MenuBarStatus.opensMenu(for: event?.type, modifiers: event?.modifierFlags ?? []) {
+            // A permanently attached NSStatusItem menu would intercept the primary click.
+            button.highlight(true)
+            defer { button.highlight(false) }
+            let bottom = button.isFlipped ? button.bounds.maxY : button.bounds.minY
+            statusMenu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: bottom), in: button)
+        } else {
+            showDefaultEditor()
+        }
+    }
+
     private func showDefaultEditor() {
         if editor != nil {
             showEditor(on: editorPage)
@@ -432,6 +450,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.onDocumentEnd = { [weak self] in self?.resetRecording() }
             window.onClose = { [weak self] in
                 self?.kvm?.setCaptureEditor(nil)
+                self?.editorVisibleBeforeAuthorization = nil
                 self?.resetRecording()
                 self?.editor = nil
                 self?.refreshListeners()
@@ -446,6 +465,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshListeners()
         editor?.updateState(editorState())
         NSApp.activate(ignoringOtherApps: true)
+        if let window = editor?.window, window.isMiniaturized { window.deminiaturize(nil) }
         editor?.showWindow(nil)
         editor?.window?.makeKeyAndOrderFront(nil)
     }
@@ -1040,6 +1060,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func requestInputPermission() {
         guard !hasInputPermission() else { return }
         authorizationRequested = true
+        if editor?.window?.isVisible == true { editorVisibleBeforeAuthorization = editor }
         if #available(macOS 27.3, *) {
             _ = CGRequestPostEventAccess()
         } else {
@@ -1068,6 +1089,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let oldNaturalScroll = systemNaturalScroll
         if checkNaturalScroll { systemNaturalScroll = SystemNaturalScroll.read() ?? systemNaturalScroll }
         permissionGranted = hasInputPermission()
+        if permissionGranted, let visibleEditor = editorVisibleBeforeAuthorization {
+            editorVisibleBeforeAuthorization = nil
+            visibleEditor.restoreAfterAuthorization()
+        }
         if !permissionGranted { inspector?.suspend() }
         let keyboard = rules.hasRules && wantsRemapping
         let gesturesAvailable = wantsMouseGestures

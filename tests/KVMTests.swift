@@ -14,12 +14,17 @@ enum KVMTests {
             try inputInspector()
             return
         }
+        if CommandLine.arguments.dropFirst().first == "--macos-window" {
+            try macOSWindow()
+            return
+        }
         try topology()
         try arrangedTopology()
         try savedRouting()
         try deviceControls()
         try pairingPrompt()
         try editorCloseReadiness()
+        try macOSWindow()
         try check(UniversalControl.matches("UniversalControl") && !UniversalControl.matches("USB") &&
                   !UniversalControl.matches(nil), "Only Universal Control HID transport signals active input")
         try check(UniversalControl.isMac(["platform": "macos", "name": "Desk"]) &&
@@ -59,6 +64,30 @@ enum KVMTests {
 
     static func check(_ test: @autoclosure () -> Bool, _ message: String) throws {
         guard test() else { throw Failure(message: message) }
+    }
+
+    static func macOSWindow() throws {
+        let wide = NSRect(x: -1920, y: 40, width: 1920, height: 1000)
+        let frame = EditorWindow.initialFrame(in: wide)
+        try check(frame == NSRect(x: -1450, y: 190, width: 980, height: 700),
+                  "The editor centers at target size in the visible area of a secondary display")
+        let short = NSRect(x: 0, y: -620, width: 1400, height: 620)
+        let shortFrame = EditorWindow.initialFrame(in: short)
+        try check(shortFrame.width == 980 && shortFrame.height == short.height * 0.85 &&
+                  shortFrame.midX == short.midX && shortFrame.midY == short.midY,
+                  "The height cap applies independently of the width")
+        let compact = NSRect(x: 80, y: 50, width: 900, height: 600)
+        try check(EditorWindow.initialFrame(in: compact) == NSRect(x: 147.5, y: 95, width: 765, height: 510),
+                  "A compact screen caps both axes at 85 percent and keeps the window centered")
+        print("PASS centered editor frame and independent 85 percent display caps")
+
+        try check(MenuBarStatus.opensMenu(for: .rightMouseUp, modifiers: []) &&
+                  MenuBarStatus.opensMenu(for: .leftMouseUp, modifiers: [.control, .shift]) &&
+                  !MenuBarStatus.opensMenu(for: .leftMouseUp, modifiers: []) &&
+                  !MenuBarStatus.opensMenu(for: .leftMouseUp, modifiers: .option) &&
+                  !MenuBarStatus.opensMenu(for: nil, modifiers: .control),
+                  "Right and Control-left click open the menu while primary and keyboard actions open the editor")
+        print("PASS menu bar click routing")
     }
 
     static func pairingPrompt() throws {
@@ -1969,8 +1998,11 @@ extension KVMTests {
         try check((340...380).contains(Layout.frame.width) && Layout.frame.height <= 450 &&
                   Layout.controls.count == 3 && Layout.controls.allSatisfy { $0.width >= 24 && $0.height >= 24 },
                   "Compact borderless HUD with three click targets")
-        try slots([Layout.title, Layout.pin, Layout.card, Layout.recent, Layout.autoClear, Layout.wheel, Layout.scroll, Layout.hint]
+        try slots([Layout.title, Layout.card, Layout.recent, Layout.autoClear, Layout.wheel, Layout.scroll, Layout.hint]
                   + Layout.controls, in: Layout.frame)
+        try check(Layout.controls.allSatisfy { $0.midY == Layout.autoClear.midY } &&
+                  Layout.autoClear.maxY < Layout.card.minY &&
+                  Layout.controls[0].minX - Layout.autoClear.maxX >= 8, "Auto-clear aligns with the toolbar")
         try slots([Layout.app, Layout.status, Layout.icon, Layout.headline, Layout.edge,
                    Layout.raw, Layout.modifiers, Layout.source, Layout.outcome], in: Layout.card)
         let row = CGRect(x: 0, y: 0, width: Layout.documentSize(20).width, height: Layout.rowHeight)
@@ -1990,7 +2022,7 @@ extension KVMTests {
             try check(zh.labels == [active ? "暂停" : "继续", "清空历史", "关闭"] &&
                       en.labels == [active ? "Pause" : "Resume", "Clear history", "Close"] &&
                       en.pauseSymbol == (active ? "pause.fill" : "play.fill") && en.paused != active &&
-                      zh.title == "KeyArc 输入检测" && zh.pin == "置顶不抢焦点" && en.pin.contains("No focus"),
+                      zh.title == "KeyArc 输入检测" && en.title == "KeyArc Input Inspector",
                       "Bilingual first-click controls and native/web state agree")
         }
         let event = CGEvent(keyboardEventSource: nil, virtualKey: 123, keyDown: true)!
@@ -2028,8 +2060,27 @@ extension KVMTests {
         button.decision = .rule(RuleTrace(index: 2, name: "浏览器后退", output: .key("cmd+[")), shared: false)
         let shown = entry(button)
         try check(shown.headline == "Mouse Button 4" && shown.raw.contains("buttonNumber=3") &&
-                  shown.badge == "已改键" && shown.tone == .green && shown.outcome == "#3 浏览器后退 → ⌘ [" &&
-                  shown.rowBadge.hasPrefix("#3") && entry(button, true).rowBadge == "#3  Remapped → ⌘ [", "Plan C side-button example")
+                  shown.badge == "已改键" && shown.tone == .green && shown.outcome == "#3 浏览器后退 ⇒ ⌘ [" &&
+                  shown.rowBadge.hasPrefix("#3") && entry(button, true).rowBadge == "#3  Remapped ⇒ ⌘ [", "Side-button remap")
+        let trace = RuleTrace(index: 1, name: "查看右侧桌面", output: .key("ctrl+right"))
+        for (down, up, event): (CGEventType, CGEventType, CGEvent) in [
+            (.keyDown, .keyUp, event), (.otherMouseDown, .otherMouseUp, mouse)
+        ] {
+            var pressed = InputSample(event, type: down, app: "Test")!
+            var released = InputSample(event, type: up, app: "Test")!
+            pressed.decision = .rule(trace, shared: false)
+            released.decision = pressed.decision
+            try check(entry(pressed).badge == "已改键" && entry(pressed, true).badge == "Remapped" &&
+                      entry(released).badge == "配对释放" && entry(released, true).rowBadge == "#2  Released ⇒ ⌃ →" &&
+                      entry(released).outcome == "#2 查看右侧桌面 ⇒ ⌃ →" && entry(released).edge == "↑ 抬起" &&
+                      entry(released).raw.contains("flags=0x") && entry(released).modifiers.hasPrefix("mods="),
+                      "Only a paired release gets the release badge and the arrow key stays distinct")
+            released.decision = .rule(trace, shared: true)
+            try check(entry(released, true).badge == "Released" && entry(released, true).outcome.hasSuffix("Already held"),
+                      "A shared destination remains held even after this source releases")
+        }
+        try check(InputDecision.rule(trace, shared: false).label(false) == "#2 查看右侧桌面 ⇒ ctrl+right",
+                  "The plain rule label also uses the double-line arrow")
         button.decision = .rule(RuleTrace(index: 7, name: "long\n" + String(repeating: "n", count: 180),
                                           output: .media("PLAY")), shared: false)
         try check(!entry(button).outcome.contains("\n") && entry(button).outcome.hasSuffix("播放 / 暂停") &&
@@ -2232,11 +2283,22 @@ extension KVMTests {
         for english in [false, true] {
             hud.configure(phase: .closed, english: english)
             let frame = control.frame
+            try check(control.cell.map { $0.cellSize.width <= frame.width && $0.cellSize.height <= frame.height } == true,
+                      "The entire bilingual checkbox fits its toolbar slot")
             let checkbox = NSPoint(x: frame.minX + 7, y: frame.midY)
             let label = NSPoint(x: frame.minX + 30, y: frame.midY)
             let title = NSPoint(x: InspectorHUDLayout.title.midX, y: InspectorHUDLayout.title.midY)
             try check(hud.hitTest(hud.convert(title, to: hud.superview)) === hud,
                       "Decorative HUD text still drags the panel")
+            for button in [hud.pause, hud.clear, hud.closeButton] {
+                let center = NSPoint(x: button.frame.midX, y: button.frame.midY)
+                try check(hud.hitTest(hud.convert(center, to: hud.superview)) === button,
+                          "Every toolbar button accepts clicks")
+            }
+            let scroll = NSPoint(x: InspectorHUDLayout.scroll.midX, y: InspectorHUDLayout.scroll.midY)
+            let scrollHit = hud.hitTest(hud.convert(scroll, to: hud.superview))
+            try check(scrollHit is NSScrollView || scrollHit?.enclosingScrollView != nil,
+                      "The scroll area still receives input")
             for (point, state): (NSPoint, NSControl.StateValue) in [(checkbox, .on), (label, .off)] {
                 let hit = hud.hitTest(hud.convert(point, to: hud.superview)) as? NSButton
                 try check(hit === control && control.acceptsFirstMouse(for: nil) && !control.needsPanelToBecomeKey,

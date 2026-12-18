@@ -20,6 +20,13 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
 
     var onClose: (() -> Void)?
 
+    static func initialFrame(in visibleFrame: NSRect) -> NSRect {
+        let width = min(980, visibleFrame.width * 0.85)
+        let height = min(700, visibleFrame.height * 0.85)
+        return NSRect(x: visibleFrame.midX - width / 2, y: visibleFrame.midY - height / 2,
+                      width: width, height: height)
+    }
+
     init(
         asset: URL,
         handleRequest: @escaping ([String: Any], @escaping Reply) -> Void
@@ -40,17 +47,22 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
             ))
         }
         webView = WKWebView(frame: .zero, configuration: configuration)
+        let pointer = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
+        let frame = Self.initialFrame(in: screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 900))
+        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 760, height: 596),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            contentRect: NSWindow.contentRect(forFrameRect: frame, styleMask: style),
+            styleMask: style,
             backing: .buffered, defer: false
         )
         super.init(window: window)
         window.title = "键芒"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
-        window.contentMinSize = NSSize(width: 450, height: 390)
-        window.center()
+        window.minSize = NSSize(width: min(450, frame.width), height: min(390, frame.height))
+        window.hidesOnDeactivate = false
+        window.setFrame(frame, display: false)
         window.delegate = self
 
         let content = NSView()
@@ -87,6 +99,12 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
 
     func cancelPendingClose() { closeGate.cancel() }
     func prepareToTerminate() { closeGate.terminate() }
+
+    func restoreAfterAuthorization() {
+        guard let window, !window.isVisible, !window.isMiniaturized else { return }
+        // Put the editor back without taking focus from System Settings.
+        window.order(.below, relativeTo: 0)
+    }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard sender === window else { return true }

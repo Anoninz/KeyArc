@@ -433,6 +433,10 @@
   .setting-copy .problem { color: var(--error); }
 
 
+  @media (min-width: 576px) {
+    [data-platform="macos"] body { grid-template-rows: minmax(0, 1fr); }
+    [data-platform="macos"] .sidebar { overflow-y: auto; }
+  }
   @media (max-width: 575px) {
     body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
     .sidebar { flex-direction: row; align-items: center; gap: 6px; padding: 6px 8px; border-inline-end: 0; border-bottom: 1px solid var(--separator); }
