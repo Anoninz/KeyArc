@@ -924,13 +924,30 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
   console.log("PASS Input Inspector navigation, capability gates, bilingual status, and native toggle synchronization");
 })().catch(error => { console.error(error); process.exitCode = 1; });
 
+{
+  const cases = [
+    [[], ""],
+    [["192.168.1.2"], "192.168.1.2"],
+    [["[fe80::1%6]:47823", "192.168.1.2:47823"], "192.168.1.2"],
+    [["::ffff:192.168.1.3"], "192.168.1.3"],
+    [["[fe80::1%6]:47823", "[::ffff:192.168.1.4]:47823"], "192.168.1.4"],
+    [["  [::FFFF:192.168.1.5%en0]:47823  "], "192.168.1.5"],
+    [["[2001:db8::2]:47823"], "2001:db8::2"],
+    [["fe80::1%en0"], "fe80::1%en0"],
+    [["2001:db8::1234"], "2001:db8::1234"],
+    [["[2001:db8::2]:47823", "999.168.1.2:47823"], "2001:db8::2"],
+  ];
+  for (const [addresses, expected] of cases) {
+    assert.equal(sharing.preferredAddress(addresses), expected, JSON.stringify(addresses));
+  }
+  console.log("PASS nearby address selection across IPv4, mapped IPv4, endpoint ports and IPv6 fallback");
+}
+
 (async () => {
   assert.doesNotMatch(page, /id="layout-(save|reset)"/);
   assert.match(page, /#role-hint, #kvm-safety-hint, #kvm-emergency-default \{ margin: 0; padding: 0 14px 12px; \}/);
   assert.match(page, /\[data-platform="windows"\] \.sidebar-status-list \{ display: grid; \}/);
   assert.match(page, /<details class="settings-card kvm-advanced">\s*<summary>手动添加（进阶）<\/summary>/);
-  assert.equal(sharing.preferredAddress(["[fe80::1%6]:47823", "192.168.1.2:47823"]), "192.168.1.2");
-  assert.equal(sharing.preferredAddress(["[2001:db8::2]:47823"]), "2001:db8::2");
   assert.equal(sharing.deviceEnabled({ outboundControl: false }), true);
   assert.equal(sharing.deviceEnabled({ enabled: false, outboundControl: true }), false);
 
@@ -948,7 +965,7 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
         pendingPair: { incoming: true, peerName: "Desk", address: "192.168.1.3", peerFingerprint: "AAAA", localFingerprint: "BBBB", direction: "inbound", id: "request" },
         devices: { trusted: { pc: { displayName: "Desk", outboundControl: false } },
           discovered: [{ id: "new", name: "New PC", role: "receiver",
-            addresses: ["[fe80::1%6]:47823", "192.168.1.2:47823"], leafSha256: "ABCDEF" }] },
+            addresses: ["[fe80::1%6]:47823", "[::ffff:192.168.1.2]:47823"], leafSha256: "ABCDEF" }] },
         deviceStates: { pc: { platform: "windows", active: true, session: "ready" } }
       },
     };
@@ -983,14 +1000,15 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
     assert.equal(row.enabled.checked, false);
     assert.equal(row.status.textContent, language === "en" ? "Disabled" : "已停用");
     const nearby = () => get("#kvm-discovered").children[0].children[0];
-    assert.match(nearby().children[1].textContent, /192\.168\.1\.2$/);
-    assert.doesNotMatch(nearby().children[1].textContent, /47823|fe80|ABCDEF/);
-    const details = () => nearby().children[2];
-    assert.match(details().children[1].textContent, /fe80.*47823[\s\S]*ABCDEF/);
+    const role = language === "en" ? "Receiver" : "受控端";
+    assert.equal(nearby().children[0].textContent, `New PC · ${role} · 192.168.1.2`);
+    const details = () => nearby().children[1];
+    assert.equal(details().children[1].textContent, "[fe80::1%6]:47823\n[::ffff:192.168.1.2]:47823\nUUID · new\nSHA-256 · ABCDEF");
     details().open = true;
     get("#kvm-endpoint").value = "my-host:47823";
     show({ kvm: { ...current.kvm, devices: { ...current.kvm.devices,
       discovered: [{ ...state.kvm.devices.discovered[0], addresses: ["[2001:db8::2]:47823"] }] } } });
+    assert.equal(nearby().children[0].textContent, `New PC · ${role} · 2001:db8::2`);
     assert.equal(details().open, true);
     assert.equal(get("#kvm-endpoint").value, "my-host:47823");
     show({ page: "mouse" });

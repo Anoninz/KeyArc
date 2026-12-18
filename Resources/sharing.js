@@ -158,13 +158,18 @@
   const deviceEnabled = (device) => Boolean(device) && device.enabled !== false;
 
   function preferredAddress(addresses) {
-    const ipv4 = /^(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$/;
+    const ipv4 = /^(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:%[\w.-]+)?$/;
+    let fallback = "";
     for (const address of addresses) {
-      const match = ipv4.exec(address);
-      if (match) return match[1];
+      const endpoint = address.trim();
+      const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(endpoint);
+      const host = bracketed?.[1] ?? endpoint;
+      const v4Host = host.replace(/^::ffff:/i, "");
+      const v4 = ipv4.exec(v4Host)?.[1];
+      if (v4 && v4.split(".").every(octet => Number(octet) <= 255)) return v4;
+      if (!fallback) fallback = host;
     }
-    const first = addresses[0] ?? "";
-    return /^\[(.+)\](?::\d+)?$/.exec(first)?.[1] ?? first;
+    return fallback;
   }
 
   function pointerLabel(kvm, id) {

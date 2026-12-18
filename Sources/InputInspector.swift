@@ -65,6 +65,7 @@ struct InputSample {
     let autorepeat: Bool
     var decision = InputDecision.pass
     var count = 1
+    let recordedAt = ProcessInfo.processInfo.systemUptime
     private var startsWheelGroup = false
 
     // Preserve a group boundary even if A → B → A all arrive in one tick.
@@ -174,7 +175,7 @@ enum InputOrigin {
 struct InspectionBuffer {
     private(set) var active = false
     private(set) var rows: [InputSample] = []
-    private var wheel: InputSample?
+    private(set) var wheel: InputSample?
     mutating func reset(active: Bool) {
         self.active = active
         wheel = nil
@@ -191,7 +192,9 @@ struct InspectionBuffer {
         if sample.autorepeat, let last = rows.last, last.type == sample.type, last.code == sample.code,
            last.app == sample.app, last.source == sample.source, last.flags == sample.flags,
            last.decision == sample.decision {
-            rows[rows.count - 1].count += sample.count
+            var combined = sample
+            combined.count += last.count
+            rows[rows.count - 1] = combined
             return
         }
         if rows.count == 20 { rows.removeFirst() }
@@ -201,6 +204,94 @@ struct InspectionBuffer {
         defer { rows = []; wheel = nil }
         if let wheel { rows.append(wheel) }
         return rows
+    }
+
+    mutating func removeRecorded(atOrBefore cutoff: TimeInterval) -> Bool {
+        let count = rows.count
+        rows.removeAll { $0.recordedAt <= cutoff }
+        if let wheel, wheel.recordedAt <= cutoff {
+            self.wheel = nil
+            return true
+        }
+        return rows.count != count
+    }
+}
+
+// Main-thread history. One timer wakes for the oldest visible entry.
+final class InspectorHistory {
+    private static let lifetime: TimeInterval = 3
+    private let now: () -> TimeInterval
+    private var buffer = InspectionBuffer()
+    private var running = false
+    private var deadline: TimeInterval?
+    private(set) var timer: Timer?
+    private(set) var autoClear = false
+    var expired: (() -> Void)?
+    var rows: [InputSample] { buffer.rows }
+    var wheel: InputSample? { buffer.wheel }
+
+    init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.now = now
+    }
+
+    deinit { timer?.invalidate() }
+
+    func setRunning(_ running: Bool) {
+        self.running = running
+        if running && !buffer.active { buffer.reset(active: true) }
+        updateExpiry()
+    }
+
+    func setAutoClear(_ enabled: Bool) {
+        autoClear = enabled
+        updateExpiry()
+    }
+
+    func append(_ samples: [InputSample]) {
+        guard running else { return }
+        let time = now()
+        let cutoff = time - Self.lifetime
+        if autoClear { _ = buffer.removeRecorded(atOrBefore: cutoff) }
+        for sample in samples where !autoClear || sample.recordedAt > cutoff {
+            buffer.append(sample)
+        }
+        scheduleExpiry(at: time)
+    }
+
+    func clear() {
+        cancelExpiry()
+        buffer.reset(active: running)
+    }
+
+    private func cancelExpiry() {
+        timer?.invalidate()
+        timer = nil
+        deadline = nil
+    }
+
+    private func updateExpiry() {
+        guard running && autoClear else { cancelExpiry(); return }
+        let time = now()
+        let changed = buffer.removeRecorded(atOrBefore: time - Self.lifetime)
+        scheduleExpiry(at: time)
+        if changed { expired?() }
+    }
+
+    private func scheduleExpiry(at time: TimeInterval) {
+        guard running && autoClear else { return }
+        let oldest = (rows.map(\.recordedAt) + (wheel.map { [$0.recordedAt] } ?? [])).min()
+        let next = oldest.map { $0 + Self.lifetime }
+        guard next != deadline else { return }
+        cancelExpiry()
+        guard let next else { return }
+        deadline = next
+        let expiry = Timer(timeInterval: max(0, next - time), repeats: false) { [weak self] timer in
+            guard let self, self.timer === timer else { return }
+            self.cancelExpiry()
+            self.updateExpiry()
+        }
+        timer = expiry
+        RunLoop.main.add(expiry, forMode: .common)
     }
 }
 
@@ -219,13 +310,17 @@ final class InspectorSession {
     }
 
     private let router: InputRouter
+    let history: InspectorHistory
     private(set) var phase = Phase.closed
     private(set) var epoch: UInt64 = 0
     private(set) var timer: Timer?
     var tick: (() -> Void)?
     var changed: ((Phase) -> Void)?
 
-    init(router: InputRouter) { self.router = router }
+    init(router: InputRouter, history: InspectorHistory = InspectorHistory()) {
+        self.router = router
+        self.history = history
+    }
 
     deinit {
         timer?.invalidate()
@@ -239,6 +334,8 @@ final class InspectorSession {
         if previous == .running || next == .running {
             epoch = router.inspect(next == .running)
         }
+        history.setRunning(next == .running)
+        if !next.needsWatch { history.clear() }
         if phase.needsWatch {
             if timer == nil {
                 let heartbeat = Timer(timeInterval: 0.08, repeats: true) { [weak self] timer in
@@ -269,23 +366,24 @@ final class InspectorSession {
         if phase.needsListener || phase == .waitingForVisibility { move(to: .paused) }
     }
 
-    func resume(visible: Bool, permitted: Bool) {
+    func resume(windowOpen: Bool, permitted: Bool) {
         guard phase == .paused || phase == .interrupted else { return }
-        guard visible && permitted else { suspend(); return }
+        guard windowOpen && permitted else { suspend(); return }
         move(to: .starting)
     }
 
-    func check(visible: Bool, permitted: Bool, listener: Bool? = nil) {
+    func check(windowOpen: Bool, occluded: Bool = false, permitted: Bool, listener: Bool? = nil) {
         guard phase.needsWatch else { return }
         guard permitted else { suspend(); return }
-        guard visible else {
-            // Initial occlusion is asynchronous. After capture has started,
-            // losing visibility clears everything and requires manual resume.
+        guard windowOpen else {
             if phase != .waitingForVisibility { suspend() }
             return
         }
         switch phase {
         case .waitingForVisibility:
+            // AppKit reports initial visibility asynchronously. Later occlusion
+            // also happens in Mission Control, across Spaces, or behind a window.
+            guard !occluded else { return }
             move(to: .starting)
         case .starting:
             // A short host refresh timeout is not a failed tap installation.
@@ -299,6 +397,7 @@ final class InspectorSession {
     }
 
     func resetBuffer() {
+        history.clear()
         guard phase == .running else { return }
         guard router.inspecting(epoch) else { suspend(); return }
         epoch = router.inspect(true)
@@ -322,8 +421,9 @@ enum InspectorHUDLayout {
     static let modifiers = NSRect(x: 22, y: 122, width: 328, height: 16)
     static let source = NSRect(x: 22, y: 139, width: 328, height: 16)
     static let outcome = NSRect(x: 21, y: 161, width: 330, height: 26)
-    static let recent = NSRect(x: 14, y: 202, width: 101, height: 17)
-    static let wheel = NSRect(x: 119, y: 202, width: 239, height: 17)
+    static let recent = NSRect(x: 14, y: 202, width: 91, height: 17)
+    static let autoClear = NSRect(x: 109, y: 202, width: 87, height: 17)
+    static let wheel = NSRect(x: 200, y: 202, width: 158, height: 17)
     static let rowHeight: CGFloat = 38
     static let scroll = NSRect(x: 12, y: 222, width: 348, height: 5 * rowHeight)
     static let hint = NSRect(x: 14, y: 418, width: 344, height: 16)
@@ -559,7 +659,7 @@ final class InspectorHUDView: NSVisualEffectView {
         guard let hit = super.hitTest(point) else { return nil }
         // Text and decorative layers shouldn't eat drags on an inactive panel.
         if hit === scroll || hit.isDescendant(of: scroll) { return hit }
-        for button in [pause, clear, closeButton] where hit === button || hit.isDescendant(of: button) {
+        for button in [pause, clear, closeButton, autoClear] where hit === button || hit.isDescendant(of: button) {
             return button
         }
         return self
@@ -638,6 +738,7 @@ final class InspectorHUDView: NSVisualEffectView {
     let pause: NSButton = Button()
     let clear: NSButton = Button()
     let closeButton: NSButton = Button()
+    let autoClear: NSButton = Button()
     private let title = label(Layout.title, 12.5, .semibold)
     private let pin = Pill(Layout.pin, size: 10.5)
     private let app = Pill(Layout.app)
@@ -703,6 +804,12 @@ final class InspectorHUDView: NSVisualEffectView {
             Self.tint(button, Self.light, radius: 13)
             addSubview(button)
         }
+        autoClear.frame = Layout.autoClear
+        autoClear.setButtonType(.switch)
+        autoClear.controlSize = .small
+        autoClear.font = .systemFont(ofSize: 11)
+        autoClear.refusesFirstResponder = true
+        addSubview(autoClear)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -721,6 +828,8 @@ final class InspectorHUDView: NSVisualEffectView {
             button.toolTip = text
             button.setAccessibilityLabel(text)
         }
+        autoClear.title = english ? "Auto-clear" : "自动清除"
+        autoClear.toolTip = english ? "Remove events after 3 seconds" : "输入事件在 3 秒后移除"
         hint.stringValue = english ? "≈ HID inference · PID path · ANSI positions · No input text"
             : "≈ HID 推断 · PID 路径核对 · ANSI 键位 · 不读取输入文本"
     }
@@ -780,9 +889,8 @@ final class InputInspector: NSObject, NSWindowDelegate {
                               backing: .buffered, defer: true)
     private let hud = InspectorHUDView()
     private let router: InputRouter
-    private var wheelSample: InputSample?
-    private var history = InspectionBuffer()
     private let session: InspectorSession
+    private var history: InspectorHistory { session.history }
     private var reading = false
     private var resolving = false
     private struct Lookup: Hashable {
@@ -798,12 +906,18 @@ final class InputInspector: NSObject, NSWindowDelegate {
     var changed: ((_ listenerChanged: Bool, _ stateChanged: Bool) -> Void)?
     var permitted: () -> Bool = { false }
 
+    #if KVM_TESTS
+    var testHUD: InspectorHUDView { hud }
+    var testAutoClearEnabled: Bool { history.autoClear }
+    #endif
+
     init(router: InputRouter) {
         self.router = router
         session = InspectorSession(router: router)
         super.init()
         session.tick = { [weak self] in self?.tick() }
         session.changed = { [weak self] previous in self?.phaseChanged(from: previous) }
+        history.expired = { [weak self] in self?.render() }
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
         panel.isRestorable = false
@@ -818,10 +932,11 @@ final class InputInspector: NSObject, NSWindowDelegate {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.contentView = hud
-        for button in [hud.pause, hud.clear, hud.closeButton] { button.target = self }
+        for button in [hud.pause, hud.clear, hud.closeButton, hud.autoClear] { button.target = self }
         hud.pause.action = #selector(togglePause)
         hud.clear.action = #selector(clearRows)
         hud.closeButton.action = #selector(close)
+        hud.autoClear.action = #selector(toggleAutoClear)
         panel.center()
     }
 
@@ -830,9 +945,8 @@ final class InputInspector: NSObject, NSWindowDelegate {
         panel.setFrame(InspectorHUDLayout.clamped(panel.frame, to: frame), display: true)
     }
 
-    private var visible: Bool {
-        panel.isVisible && !panel.isMiniaturized && panel.alphaValue > 0
-            && panel.occlusionState.contains(.visible) && !NSApp.isHidden
+    private var windowOpen: Bool {
+        panel.isVisible && !panel.isMiniaturized && panel.alphaValue > 0 && !NSApp.isHidden
     }
 
     func open() {
@@ -863,7 +977,8 @@ final class InputInspector: NSObject, NSWindowDelegate {
 
     private func checkVisibility(listener: Bool? = nil) {
         guard session.phase.needsWatch else { return }
-        session.check(visible: visible, permitted: permitted(), listener: listener)
+        session.check(windowOpen: windowOpen, occluded: !panel.occlusionState.contains(.visible),
+                      permitted: permitted(), listener: listener)
     }
 
     private func phaseChanged(from previous: InspectorSession.Phase) {
@@ -871,9 +986,9 @@ final class InputInspector: NSObject, NSWindowDelegate {
         reading = false
         resolving = false
         if !phase.needsWatch {
-            eraseHistory()
+            clearDetails()
+            render()
         }
-        if running && !history.active { history.reset(active: true) }
         if enabled { refreshLanguage() }
         // The host can synchronously report the listener result here.
         changed?(previous.needsListener != phase.needsListener, previous.webState != phase.webState)
@@ -888,11 +1003,16 @@ final class InputInspector: NSObject, NSWindowDelegate {
 
     @objc private func togglePause() {
         if session.phase == .paused || session.phase == .interrupted {
-            session.resume(visible: visible, permitted: permitted())
+            session.resume(windowOpen: windowOpen, permitted: permitted())
         } else {
             checkVisibility()
             session.pause()
         }
+    }
+
+    @objc private func toggleAutoClear() {
+        checkVisibility()
+        history.setAutoClear(hud.autoClear.state == .on)
     }
 
     @objc private func clearRows() {
@@ -900,15 +1020,13 @@ final class InputInspector: NSObject, NSWindowDelegate {
         session.resetBuffer()
         reading = false
         resolving = false
-        eraseHistory()
+        clearDetails()
+        render()
     }
 
-    private func eraseHistory() {
+    private func clearDetails() {
         origins.removeAll()
-        history.reset(active: running)
-        wheelSample = nil
         hud.showApp("")
-        render()
     }
 
     private func tick() {
@@ -929,14 +1047,7 @@ final class InputInspector: NSObject, NSWindowDelegate {
         let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? "—"
         hud.showApp(app)
         guard !batch.isEmpty else { return }
-        for var sample in batch {
-            if sample.type == .scrollWheel {
-                sample.combineWheel(after: wheelSample)
-                wheelSample = sample
-                continue
-            }
-            history.append(sample)
-        }
+        history.append(batch)
         render()
         resolveOrigins()
     }
@@ -945,7 +1056,7 @@ final class InputInspector: NSObject, NSWindowDelegate {
     // are captured by the asynchronous resolver. Discard stale generations.
     private func resolveOrigins() {
         guard !resolving, running else { return }
-        let all = history.rows + (wheelSample.map { [$0] } ?? [])
+        let all = history.rows + (history.wheel.map { [$0] } ?? [])
         let missing = Set(all.map { Lookup(source: $0.source, keyboard: $0.keyboard) })
             .filter { origins[$0] == nil }
         guard !missing.isEmpty else { return }
@@ -971,7 +1082,7 @@ final class InputInspector: NSObject, NSWindowDelegate {
             let lookup = Lookup(source: sample.source, keyboard: sample.keyboard)
             return InspectorHUDEntry(sample, detail: origins[lookup], english: english)
         }
-        hud.show(history.rows.reversed().map(entry), wheelSample: wheelSample.map(entry),
+        hud.show(history.rows.reversed().map(entry), wheelSample: history.wheel.map(entry),
                  phase: session.phase, english: english)
     }
 }

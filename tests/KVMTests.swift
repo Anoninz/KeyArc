@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
@@ -8,6 +9,10 @@ enum KVMTests {
         if CommandLine.arguments.dropFirst().first == "cli" {
             let directory = URL(fileURLWithPath: CommandLine.arguments[2])
             exit(KVMIPC.cli(Array(CommandLine.arguments.dropFirst(3)), directory: directory))
+        }
+        if CommandLine.arguments.dropFirst().first == "--input-inspector" {
+            try inputInspector()
+            return
         }
         try topology()
         try arrangedTopology()
@@ -33,9 +38,7 @@ enum KVMTests {
         try hotkeys()
         try extraButtons()
         try recoveryAndOwnership()
-        try inspectorHUD()
-        try inspectorLifecycle()
-        try stalledInspection()
+        try inputInspector()
         try recordingAcknowledgement()
         try shortcutAndPermissionTimeouts()
         try replayCancellation()
@@ -1943,6 +1946,14 @@ extension KVMTests {
         print("PASS untrusted recording isolation, mapped Escape cancellation and emergency priority")
     }
 
+    static func inputInspector() throws {
+        try inspectorHUD()
+        try inspectorAutoClearControl()
+        try inspectorLifecycle()
+        try inspectorAutoClear()
+        try stalledInspection()
+    }
+
     static func inspectorHUD() throws {
         // Same slots and presentation data used by the native HUD. No NSWindow,
         // input listener, system text conversion or real sender lookup.
@@ -1958,7 +1969,7 @@ extension KVMTests {
         try check((340...380).contains(Layout.frame.width) && Layout.frame.height <= 450 &&
                   Layout.controls.count == 3 && Layout.controls.allSatisfy { $0.width >= 24 && $0.height >= 24 },
                   "Compact borderless HUD with three click targets")
-        try slots([Layout.title, Layout.pin, Layout.card, Layout.recent, Layout.wheel, Layout.scroll, Layout.hint]
+        try slots([Layout.title, Layout.pin, Layout.card, Layout.recent, Layout.autoClear, Layout.wheel, Layout.scroll, Layout.hint]
                   + Layout.controls, in: Layout.frame)
         try slots([Layout.app, Layout.status, Layout.icon, Layout.headline, Layout.edge,
                    Layout.raw, Layout.modifiers, Layout.source, Layout.outcome], in: Layout.card)
@@ -2073,15 +2084,15 @@ extension KVMTests {
                 _ = router.route(event, type: event.type)
             }
         }
-        func checkPanel(_ visible: Bool = true, permitted: Bool = true, listener: Bool? = nil) {
-            session.check(visible: visible, permitted: permitted, listener: listener)
+        func checkPanel(_ windowOpen: Bool = true, occluded: Bool = false, permitted: Bool = true, listener: Bool? = nil) {
+            session.check(windowOpen: windowOpen, occluded: occluded, permitted: permitted, listener: listener)
         }
         try check(session.phase.webState == off && session.timer == nil, "Closed by default")
         session.open()
         let first = session.timer!
         for _ in 0..<12 {
             session.open()
-            checkPanel(false)
+            checkPanel(occluded: true)
             first.fire()
             sample()
         }
@@ -2107,16 +2118,25 @@ extension KVMTests {
         sample()
         try check(session.phase == .paused && session.timer === first && router.samples() == nil,
                   "Pause stops sampling and keeps one privacy watch")
-        session.resume(visible: true, permitted: true)
+        session.resume(windowOpen: true, permitted: true)
         checkPanel(listener: true)
         sample()
-        checkPanel(false)
+        session.history.append(router.samples() ?? [])
+        let resumed = session.epoch
+        for occluded in [true, false, true, false] {
+            checkPanel(occluded: occluded, listener: true)
+            try check(session.phase == .running && session.epoch == resumed && session.history.rows.count == 2,
+                      "Mission Control, Space changes and transient cover preserve capture and history")
+        }
+        sample()
+        try check(router.samples()?.count == 2, "Input still arrives after transient occlusion")
+        checkPanel(false, occluded: true)
         checkPanel(listener: true)
         try check(states == [pending, active, paused, pending, active, paused] &&
                   listenerChanges == [true, false, true, false] && session.phase == .interrupted &&
-                  !first.isValid && session.timer == nil && router.samples() == nil,
-                  "Occlusion clears capture, leaves the panel open and requires manual resume")
-        print("PASS inspector delayed visibility, listener acknowledgement, stable foreground, pause, clear and occlusion")
+                  !first.isValid && session.timer == nil && router.samples() == nil && session.history.rows.isEmpty,
+                  "A genuinely hidden window clears capture and requires manual resume")
+        print("PASS inspector initial visibility, listener acknowledgement, manual pause, clear and transient occlusion")
 
         session.close()
         session.open()
@@ -2157,6 +2177,7 @@ extension KVMTests {
                 checkPanel()
                 checkPanel(listener: cause != "failure")
                 sample()
+                session.history.append(router.samples() ?? [])
             }
             switch cause {
             case "permission", "opening": checkPanel(permitted: false)
@@ -2166,11 +2187,11 @@ extension KVMTests {
             default: break
             }
             checkPanel(listener: true)
-            session.resume(visible: true, permitted: false)
-            session.resume(visible: false, permitted: true)
+            session.resume(windowOpen: true, permitted: false)
+            session.resume(windowOpen: false, permitted: true)
             try check(session.phase == .interrupted && session.phase.webState == paused &&
-                      session.timer == nil && router.samples() == nil, "Fail closed on \(cause)")
-            session.resume(visible: true, permitted: true)
+                      session.timer == nil && router.samples() == nil && session.history.rows.isEmpty, "Fail closed on \(cause)")
+            session.resume(windowOpen: true, permitted: true)
             checkPanel(listener: true)
             try check(session.phase == .running && router.samples()?.isEmpty == true, "Safe manual recovery after \(cause)")
             session.close()
@@ -2181,7 +2202,7 @@ extension KVMTests {
         let owner = InputRouter()
         let waiting = InspectorSession(router: owner)
         waiting.open()
-        waiting.check(visible: true, permitted: true)
+        waiting.check(windowOpen: true, permitted: true)
         let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
         defer { resume.signal() }
         Thread.sleep(forTimeInterval: 0.04)
@@ -2191,15 +2212,116 @@ extension KVMTests {
         }
         try check(entered.wait(timeout: .now() + 1) == .success, "Owner stalled during listener setup")
         let applied = owner.configureFromHost(.init(), listen: false, canPost: false, retry: false)
-        waiting.check(visible: true, permitted: true, listener: applied?.running)
+        waiting.check(windowOpen: true, permitted: true, listener: applied?.running)
         try check(applied == nil && waiting.phase == .starting && waiting.epoch == 0,
                   "Short configuration timeout leaves the panel pending without capture")
         Thread.sleep(forTimeInterval: 0.14)
-        waiting.check(visible: true, permitted: true)
-        waiting.check(visible: true, permitted: true, listener: true)
+        waiting.check(windowOpen: true, permitted: true)
+        waiting.check(windowOpen: true, permitted: true, listener: true)
         try check(waiting.phase == .interrupted && waiting.timer == nil && waiting.epoch == 0,
                   "Missed heartbeat stops startup and prevents late recovery")
         print("PASS inspector short owner timeout versus missed heartbeat")
+    }
+
+    static func inspectorAutoClearControl() throws {
+        // Exercise the actual target-action connection without ordering the HUD on screen.
+        _ = NSApplication.shared
+        let inspector = InputInspector(router: InputRouter(testing: true))
+        let hud = inspector.testHUD
+        let control = hud.autoClear
+        for english in [false, true] {
+            hud.configure(phase: .closed, english: english)
+            let frame = control.frame
+            let checkbox = NSPoint(x: frame.minX + 7, y: frame.midY)
+            let label = NSPoint(x: frame.minX + 30, y: frame.midY)
+            let title = NSPoint(x: InspectorHUDLayout.title.midX, y: InspectorHUDLayout.title.midY)
+            try check(hud.hitTest(hud.convert(title, to: hud.superview)) === hud,
+                      "Decorative HUD text still drags the panel")
+            for (point, state): (NSPoint, NSControl.StateValue) in [(checkbox, .on), (label, .off)] {
+                let hit = hud.hitTest(hud.convert(point, to: hud.superview)) as? NSButton
+                try check(hit === control && control.acceptsFirstMouse(for: nil) && !control.needsPanelToBecomeKey,
+                          "Both checkbox and label receive the first click on an inactive HUD")
+                hit?.performClick(nil)
+                try check(control.state == state && inspector.testAutoClearEnabled == (state == .on),
+                          "The switch action updates the inspector history setting")
+            }
+        }
+        print("PASS inspector bilingual auto-clear checkbox and label hit testing and target-action")
+    }
+
+    static func inspectorAutoClear() throws {
+        let key = InputSample(received: .keyDown, code: 3, flags: [], app: "Test",
+                              autorepeat: false, decision: .pass)
+        let wheel = InputSample(received: .scrollWheel, code: 0, flags: [], app: "Test",
+                                autorepeat: false, decision: .pass)
+        var now = wheel.recordedAt + 1
+        let history = InspectorHistory(now: { now })
+        let session = InspectorSession(router: InputRouter(testing: true), history: history)
+        var updates = 0
+        history.expired = { updates += 1 }
+
+        session.open()
+        session.check(windowOpen: true, permitted: true)
+        session.check(windowOpen: true, permitted: true, listener: true)
+        history.append(Array(repeating: key, count: 25) + [wheel])
+        try check(history.rows.count == 20 && history.wheel != nil && history.timer == nil,
+                  "Auto-clear defaults off and keeps the 20-row limit")
+        history.setAutoClear(true)
+        try check(history.rows.count == 20 && updates == 0, "Enabling keeps entries younger than three seconds")
+        let first = history.timer!
+        now = key.recordedAt + 2.99
+        first.fire()
+        try check(history.rows.count == 20 && updates == 0, "An early wake never removes a fresh entry")
+        now = key.recordedAt + 3
+        history.timer!.fire()
+        try check(history.rows.isEmpty && updates == 1, "Each row expires at three seconds from capture")
+        if let remaining = history.timer {
+            now = wheel.recordedAt + 3
+            remaining.fire()
+        }
+        try check(history.wheel == nil && history.timer == nil, "The wheel badge expires and empty history stops scheduling")
+
+        func addFreshRow() {
+            let sample = InputSample(received: .keyDown, code: 3, flags: [], app: "Test",
+                                     autorepeat: false, decision: .pass)
+            now = sample.recordedAt
+            history.append([sample])
+        }
+        addFreshRow()
+        let beforePause = history.timer!
+        session.pause()
+        now += 4
+        beforePause.fire()
+        try check(!beforePause.isValid && history.timer == nil && history.rows.count == 1,
+                  "Manual pause freezes history even after expiry")
+        session.resume(windowOpen: true, permitted: true)
+        session.check(windowOpen: true, permitted: true, listener: true)
+        try check(history.rows.isEmpty && history.timer == nil, "Resume applies elapsed deadlines")
+
+        addFreshRow()
+        let beforeToggle = history.timer!
+        history.setAutoClear(false)
+        now += 4
+        beforeToggle.fire()
+        try check(!beforeToggle.isValid && history.rows.count == 1 && history.timer == nil,
+                  "Disabling auto-clear preserves existing events")
+        history.setAutoClear(true)
+        try check(history.rows.isEmpty && history.timer == nil, "Enabling again prunes only already expired events")
+
+        addFreshRow()
+        let beforeClear = history.timer!
+        session.resetBuffer()
+        try check(history.rows.isEmpty && !beforeClear.isValid && history.timer == nil,
+                  "Clear removes history and cancels the expiry")
+        addFreshRow()
+        let beforeClose = history.timer!, heartbeat = session.timer!, before = updates
+        session.close()
+        beforeClose.fire()
+        heartbeat.fire()
+        try check(history.rows.isEmpty && history.wheel == nil && history.timer == nil && session.timer == nil &&
+                  !beforeClose.isValid && !heartbeat.isValid && updates == before,
+                  "Closing leaves no expiry, heartbeat or late refresh")
+        print("PASS inspector three-second auto-clear, 20-row limit, pause, disable, clear and close")
     }
 
     static func stalledInspection() throws {

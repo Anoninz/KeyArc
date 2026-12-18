@@ -493,6 +493,7 @@
   #sharing-page { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
   #sharing-page .setting-row { min-height: 49px; padding: 10px 14px; gap: 10px; flex-wrap: wrap; }
   #sharing-page .setting-copy { flex: 1 1 10em; }
+  #kvm-discovered .field-title { overflow-wrap: anywhere; }
   #sharing-page .controls { min-width: 0; }
   #sharing-page :is(input:not([type]), select) { min-width: 0; width: auto; max-width: 100%; }
   #sharing-page input:not([type]) { flex: 1 1 8em; border: 1px solid var(--separator); background: var(--subtle); border-radius: 7px; padding: 6px 9px; }
@@ -2830,7 +2831,7 @@
     return hint;
   }
 
-  function kvmDeviceRow(label, detail) {
+  function kvmDeviceRow(label) {
     const card = document.createElement("div");
     card.className = "settings-card setting-row";
     const copy = document.createElement("div");
@@ -2838,10 +2839,7 @@
     const name = document.createElement("div");
     name.className = "field-title";
     name.textContent = label;
-    const info = document.createElement("p");
-    info.className = "hint path";
-    info.textContent = detail;
-    copy.append(name, info);
+    copy.append(name);
     card.append(copy);
     return { card, copy };
   }
@@ -3289,7 +3287,7 @@
       if (known[device.id]) continue;
       const addresses = device.addresses ?? [];
       const preferred = sharing.preferredAddress(addresses);
-      const row = kvmDeviceRow(device.name, [t(roles[device.role] ?? "主控端"), preferred].filter(Boolean).join(" · "));
+      const row = kvmDeviceRow([device.name, t(roles[device.role] ?? "主控端"), preferred].filter(Boolean).join(" · "));
       const details = document.createElement("details");
       details.className = "paired-details";
       details.open = expanded.has(device.id);
