@@ -589,6 +589,11 @@ impl Engine {
         if connection.ready_since.is_none() {
             return Err(Failure::Protocol);
         }
+        if matches!(message, Message::Input(Input::MouseWheel { .. }))
+            && !connection.supports(wire::MOUSE_WHEEL)
+        {
+            return Err(Failure::Protocol);
+        }
         match message {
             Message::ReadyState {
                 state, screen_gen, ..

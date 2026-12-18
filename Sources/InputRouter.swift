@@ -160,6 +160,79 @@ final class InputRouter {
     }
 
     private var receiving: UInt64 = 0
+    // A physical takeover can land on a target the receiver has already
+    // pressed. Publish only the currently delivered owners before yielding.
+    // The control queue never waits on the tap or trusts an injected echo.
+    private let localLow = Atomic<UInt64>(0)
+    private let localHigh = Atomic<UInt64>(0)
+    private let localAux = Atomic<UInt64>(0)
+
+    // Core can end reception before the injector is allowed to post its
+    // final Ups. Keep publishing *local* owners without reviving that lease.
+    private let pendingRelease = Atomic(false)
+    // Only the owner changes this epoch. Odd means this installation's
+    // physical snapshot has been published. Reinstall fences old leases.
+    private let ownerEpoch = Atomic<UInt64>(0)
+    var receiverReleasePending: Bool { pendingRelease.load(ordering: .acquiring) }
+    var receiverListener: UInt64? {
+        let epoch = ownerEpoch.load(ordering: .acquiring)
+        guard epoch & 1 == 1, isRunning, !stalled else { return nil }
+        return ownerEpoch.load(ordering: .acquiring) == epoch ? epoch : nil
+    }
+    var receiverOwnersReady: Bool { receiverListener != nil }
+    private func invalidateOwners() {
+        ownerEpoch.store(ownerEpoch.load(ordering: .relaxed) & ~1, ordering: .releasing)
+    }
+    // The control queue can consume the first packet before observeReceiver
+    // reaches this loop. Publish for the entire sharing interval, including
+    // between leases, and only then advertise this installation as ready.
+    private var sharingOwners = false
+    private var trackingOwners: Bool { sharingOwners || receiving != 0 || receiverReleasePending }
+
+    private func markOwnersReady() {
+        ownerEpoch.store((ownerEpoch.load(ordering: .relaxed) &+ 2) | 1, ordering: .releasing)
+    }
+
+    var receiverReleaseChanged: (() -> Void)?
+
+    func setReceiverReleasePending(_ value: Bool) {
+        guard pendingRelease.exchange(value, ordering: .acquiringAndReleasing) != value else { return }
+        onOwnerAsync {
+            self.publishOwners()
+            self.receiverReleaseChanged?()
+        }
+    }
+
+    private func publishOwners(clear: Bool = false) {
+        let tracking = !clear && trackingOwners
+        var active = tracking ? delivered : Presses()
+        if tracking {
+            for destination in owners.keys {
+                switch destination {
+                case .key(let code) where (0..<128).contains(code): active[code] = true
+                case .media(let code) where (0..<32).contains(code): active[288 + code] = true
+                default: break
+                }
+            }
+        }
+        localLow.store(active.bits[0], ordering: .releasing)
+        localHigh.store(active.bits[1], ordering: .releasing)
+        localAux.store(active.bits[4], ordering: .releasing)
+    }
+
+    func ownsKey(_ code: UInt16) -> Bool {
+        guard code < 128 else { return false }
+        let bank = code < 64 ? localLow.load(ordering: .acquiring) : localHigh.load(ordering: .acquiring)
+        return bank & (1 << (code % 64)) != 0
+    }
+
+    func ownsButton(_ number: UInt32) -> Bool {
+        number < 5 && localAux.load(ordering: .acquiring) & (1 << number) != 0
+    }
+
+    func ownsMedia(_ code: Int) -> Bool {
+        (0..<32).contains(code) && localAux.load(ordering: .acquiring) & (1 << (32 + code)) != 0
+    }
     private var motion = LocalMotion()
     private var pendingYield: UInt64?
     private var yieldSent = false
@@ -173,6 +246,7 @@ final class InputRouter {
                 if !self.testing { self.flushMedia() }
             }
             self.receiving = generation
+            self.publishOwners()
             self.motion = LocalMotion()
             if generation != 0 { self.pressure = KVMEdgePressure() }
             self.didYield = onYield
@@ -187,7 +261,7 @@ final class InputRouter {
         let movement = type == .mouseMoved || draggedButton(event, type: type) != nil
         guard edge?.state == 1 || (movement && motion.add(event)) else { return }
         pendingYield = receiving
-        if testing { flushYield() } else { tap.signalWork() }
+        if !testing { tap.signalWork() }
     }
 
     private let captureAllowed = Atomic(false)
@@ -343,6 +417,24 @@ final class InputRouter {
         epoch & 1 == 1 && inspectionEpoch.load(ordering: .acquiring) == epoch
     }
 
+    // Bound outstanding cross-queue observations independently of the history.
+    // A pause, clear, or reopen fences both queued and in-progress decisions.
+    private let receiverSlots = DispatchSemaphore(value: 32)
+    var receiverInspection: UInt64? {
+        let epoch = inspectionEpoch.load(ordering: .acquiring)
+        return epoch & 1 == 1 ? epoch : nil
+    }
+
+    func observeInjection(_ sample: InputSample, epoch: UInt64) {
+        guard inspecting(epoch), receiverSlots.wait(timeout: .now()) == .success else { return }
+        onOwnerAsync {
+            defer { self.receiverSlots.signal() }
+            guard self.bufferEpoch == epoch, self.inspecting(epoch) else { return }
+            if !self.testing && IsSecureEventInputEnabled() { self.interrupt(); return }
+            self.inspection.append(sample)
+        }
+    }
+
     func afterOwner(_ work: @escaping () -> Void) {
         onOwnerAsync { DispatchQueue.main.async(execute: work) }
     }
@@ -433,9 +525,19 @@ final class InputRouter {
         _ = Self.modifiers
     }
 
-    var isRunning: Bool { !testing && tap.isRunning }
+    var isRunning: Bool {
+        #if KVM_TESTS
+        if testing { return simulatedTapRunning }
+        #endif
+        return !testing && tap.isRunning
+    }
     var healthy: Bool { testing || tap.healthy }
-    var stalled: Bool { !testing && tap.stalled }
+    var stalled: Bool {
+        #if KVM_TESTS
+        if testing { return simulatedStall }
+        #endif
+        return !testing && tap.stalled
+    }
     var scrollAvailable: Bool { scroll.available }
 
     private func onOwner<T>(_ work: @escaping () -> T) -> T {
@@ -443,6 +545,9 @@ final class InputRouter {
     }
 
     private func onOwnerAsync(_ work: @escaping () -> Void) {
+        #if KVM_TESTS
+        if testing && simulateAsyncOwner { tap.perform(work); return }
+        #endif
         if testing { work() } else { tap.perform(work) }
     }
 
@@ -477,10 +582,37 @@ final class InputRouter {
         let shortcutSession: ShortcutRecording?
     }
 
+    func needsSharingListener(enabled: Bool) -> Bool { enabled || receiverReleasePending }
+
+    // Both periodic and explicit refreshes go through this host policy.
+    // Local-only builds retain their existing manual retry behavior.
+    func refreshFromHost(_ next: Settings, localListener: Bool, sharingEnabled: Bool, permission: Bool,
+                         listenerFailed: Bool, retry: Bool = false) -> ListenerResult? {
+        let sharing = needsSharingListener(enabled: sharingEnabled)
+        return configureFromHost(next, listen: permission && (localListener || sharing), canPost: permission,
+                                 retry: sharing || retry || !listenerFailed || isRunning, sharing: sharing)
+    }
+
+    // Only the input owner records attempts, including failed immediate
+    // recovery after tap loss. A skipped host request cannot consume a retry.
+    private var nextSharingInstall: UInt64 = 0
+    private var installClock: UInt64 {
+        #if KVM_TESTS
+        if let simulatedTime { return simulatedTime }
+        #endif
+        return DispatchTime.now().uptimeNanoseconds
+    }
+
+    private func installationFailed() {
+        nextSharingInstall = installClock &+ 1_000_000_000
+        abandonDrain()
+    }
+
     // Main-thread requests are serialized by the input owner. An expired
     // request never acknowledges a session just because another feature
     // already has the tap running.
-    func configureFromHost(_ next: Settings, listen: Bool, canPost: Bool, retry: Bool) -> ListenerResult? {
+    func configureFromHost(_ next: Settings, listen: Bool, canPost: Bool, retry: Bool,
+                           sharing: Bool = false) -> ListenerResult? {
         // Fence in-flight queries on main even if the input loop is already
         // stalled. The owner discards its staged work before flushing below.
         let changedApp = requestedFrontmost != next.frontmostPID
@@ -488,7 +620,7 @@ final class InputRouter {
         if changedApp || !listen || !next.gestures || next.excludedFrontmostApp { gestures.invalidateClicks() }
         if changedApp || !listen || !next.reverseScroll { scroll.invalidateReplay() }
         return tap.syncIfReady {
-            let running = self.configure(next, listen: listen, canPost: canPost, retry: retry)
+            let running = self.configure(next, listen: listen, canPost: canPost, retry: retry, sharing: sharing)
             let ready: Bool
             if let session = next.mouseRecording {
                 ready = running && listen && canPost && self.settings.mouseRecording === session
@@ -504,8 +636,15 @@ final class InputRouter {
     }
 
     @discardableResult
-    func configure(_ settings: Settings, listen: Bool, canPost: Bool, retry: Bool = true) -> Bool {
+    func configure(_ settings: Settings, listen: Bool, canPost: Bool, retry: Bool = true,
+                   sharing: Bool = false) -> Bool {
         onOwner {
+            let publishForSharing = listen && canPost && (sharing || self.receiverReleasePending)
+            let sharingChanged = self.sharingOwners != publishForSharing
+            if sharingChanged {
+                self.invalidateOwners()
+                self.sharingOwners = publishForSharing
+            }
             let changedApp = self.settings.frontmostPID != settings.frontmostPID
             if self.settings.gestures && (changedApp || !listen || !settings.gestures
                 || self.settings.excludedFrontmostApp != settings.excludedFrontmostApp) {
@@ -523,6 +662,7 @@ final class InputRouter {
                 || settings.mouseRecording !== self.settings.mouseRecording
             self.releaseMappings(mouse: resetMouse || !listen, keys: self.settings.keyboard && !settings.keyboard,
                                  post: canPost || self.appliedCanPost)
+            if sharingChanged || self.trackingOwners { self.publishOwners() }
             self.appliedCanPost = canPost
             if self.settings.mouseRecording !== settings.mouseRecording { self.settings.mouseRecording?.finish() }
             if self.mode != .local || self.receiving != 0 || settings.recordingShortcut { settings.mouseRecording?.finish() }
@@ -538,19 +678,37 @@ final class InputRouter {
             self.gestures.showOverlay = settings.showOverlay
             if !self.testing { self.flush() }
             #if KVM_TESTS
-            if self.testing { return listen && self.simulatedTapRunning }
+            if self.testing && self.simulatedInstall == nil { return listen && self.simulatedTapRunning }
             #else
             guard !self.testing else { return false }
             #endif
             if !listen && !self.draining {
+                self.invalidateOwners()
+                if !canPost { self.nextSharingInstall = 0 }
                 self.returnLocal()
                 self.delivered = Presses()
                 self.extraDelivered.removeAll()
+                #if KVM_TESTS
+                if self.testing { self.simulatedTapRunning = false; return false }
+                #endif
                 return self.tap.setEnabled(false)
             }
-            if self.tap.isRunning { return true }
-            guard retry else { return false }
-            guard self.tap.setEnabled(true) else { self.abandonDrain(); return false }
+            if self.isRunning {
+                // A local rule may already own an output on this running tap.
+                if sharingChanged && publishForSharing { self.markOwnersReady() }
+                return true
+            }
+            guard retry, !sharing || self.installClock >= self.nextSharingInstall else { return false }
+            self.invalidateOwners()
+            #if KVM_TESTS
+            if self.testing {
+                guard let snapshot = self.simulatedInstall?() else { self.installationFailed(); return false }
+                self.simulatedTapRunning = true
+                self.resync(recovering: false, key: snapshot.keys.contains, button: snapshot.buttons.contains)
+                return true
+            }
+            #endif
+            guard self.tap.setEnabled(true) else { self.installationFailed(); return false }
             self.resync(recovering: false)
             return true
         }
@@ -574,7 +732,7 @@ final class InputRouter {
 
     func prepare(_ lease: Lease) -> Bool {
         onOwner {
-            guard self.mode == .local, self.testing || self.tap.isRunning else { return false }
+            guard self.mode == .local, !self.receiverReleasePending, self.testing || self.tap.isRunning else { return false }
             self.cancelCue()
             if !self.testing { self.flush() }
             self.settings.mouseRecording?.finish()
@@ -583,6 +741,7 @@ final class InputRouter {
             self.releaseMappings(mouse: true, keys: true, post: true)
             self.gestures.cancel()
             self.releaseDelivered()
+            if self.trackingOwners { self.publishOwners() }
             self.quarantine.include(self.physical)
             self.wheelX = 0
             self.wheelY = 0
@@ -621,6 +780,7 @@ final class InputRouter {
 
     func stop(canPost: Bool) {
         onOwner {
+            self.invalidateOwners()
             self.cancelCue()
             if !self.testing { self.flush() }
             self.returnLocal()
@@ -629,6 +789,8 @@ final class InputRouter {
             self.scroll.discardDeferred()
             self.releaseMappings(mouse: true, keys: true, post: canPost || self.appliedCanPost)
             self.appliedCanPost = false
+            if self.trackingOwners { self.publishOwners(clear: true) }
+            self.sharingOwners = false
             self.gestures.cancel()
             if !self.testing {
                 self.flush()
@@ -644,6 +806,11 @@ final class InputRouter {
         if !testing && (inspecting(epoch) || settings.mouseRecording?.finished == false) && IsSecureEventInputEnabled() {
             interrupt()
         }
+        // A marker can only bypass routing. It never authorizes a receiver
+        // action, records a draft, or replaces the original KVM decision.
+        let synthetic = SyntheticEvent.kind(event)
+        if synthetic == .kvmInjected || (synthetic == .localSynthetic &&
+            event.getIntegerValueField(.eventSourceUserData) == SyntheticEvent.receiverSyntheticTag) { return event }
         let sample = inspecting(epoch) ? InputSample(event, type: type, app: settings.frontmost) : nil
         decision = .pass
         defer {
@@ -653,7 +820,7 @@ final class InputRouter {
             }
             decision = .pass
         }
-        if SyntheticEvent.contains(event) { decision = .marked; return event }
+        if synthetic == .localSynthetic { decision = .marked; return event }
         if let session = settings.mouseRecording, !session.finished,
            DispatchTime.now().uptimeNanoseconds >= session.deadline {
             session.finish()
@@ -662,6 +829,12 @@ final class InputRouter {
         let edge = physicalEdge(event, type: type)
         if mode.lease != nil && !captureAllowed.load(ordering: .acquiring) { returnLocal() }
         if let edge, edge.state != 2 { physical[edge.index] = edge.state == 1 }
+        defer {
+            // Higher buttons have no protocol edge but can own mapped outputs.
+            let ownershipEdge = edge.map { $0.state != 2 } ?? (type == .otherMouseDown || type == .otherMouseUp)
+            if ownershipEdge && trackingOwners { publishOwners() }
+            if testing && receiving != 0 { flushYield() }
+        }
         if receiving != 0 && mode == .local { observePhysical(event, type: type, edge: edge) }
         if let pass = reservedRoute(event, type: type, edge: edge) {
             if type == .keyDown && edge?.index == 53 { settings.mouseRecording?.finish() }
@@ -890,10 +1063,11 @@ final class InputRouter {
             }
             // Quartz horizontal deltas are left-positive; the wire is right-positive.
             let x = wheel(.scrollWheelEventDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2, sign: -1, remainder: &wheelX)
-            let flip = settings.naturalScroll == true && (!continuous || scroll.isKnownMouse(event))
+            let mouse = !continuous || scroll.isKnownMouse(event)
+            let flip = settings.naturalScroll == true && mouse
             let y = wheel(.scrollWheelEventDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1,
                           sign: flip ? -1 : 1, remainder: &wheelY)
-            if x != 0 || y != 0 { _ = enqueue(4, 0, x, y) }
+            if x != 0 || y != 0 { _ = enqueue(4, mouse ? 1 : 0, x, y) }
         default: break
         }
     }
@@ -966,7 +1140,7 @@ final class InputRouter {
 
     private func restorePhysicalState(installed: Bool) {
         if installed { resync(recovering: true) }
-        else { abandonDrain() }
+        else { installationFailed() }
     }
 
     private func resync(recovering: Bool, key: (Int) -> Bool = InputRouter.keyDown,
@@ -990,12 +1164,22 @@ final class InputRouter {
             delivered = held
             quarantine = Presses()
         }
+        // A release may have become pending during recovery. Keep its snapshot
+        // live until the host retires this listener, just as on initial install.
+        sharingOwners = sharingOwners || receiverReleasePending
+        if trackingOwners { publishOwners() }
+        nextSharingInstall = 0
+        if sharingOwners { markOwnersReady() }
     }
 
     #if KVM_TESTS
     var testScroll: MouseScrollReverser { precondition(testing); return scroll }
     var testGestures: MouseGestureController { precondition(testing); return gestures }
+    var simulateAsyncOwner = false
     var simulatedTapRunning = false
+    var simulatedStall = false
+    var simulatedTime: UInt64?
+    var simulatedInstall: (() -> (keys: Set<Int>, buttons: Set<Int>)?)?
     var simulatedSender: UInt64?
     func simulateOwnerWork(_ work: @escaping () -> Void) { tap.perform(work) }
 
@@ -1006,18 +1190,22 @@ final class InputRouter {
 
     func simulateInstall(keys: Set<Int>, buttons: Set<Int> = []) {
         precondition(testing)
+        simulatedTapRunning = true
         resync(recovering: false, key: keys.contains, button: buttons.contains)
     }
 
     func simulateLoss(keys: Set<Int> = [], buttons: Set<Int>, restored: Bool = true) {
         precondition(testing)
+        simulatedTapRunning = false
         recover()
+        simulatedTapRunning = restored
         if restored { resync(recovering: true, key: keys.contains, button: buttons.contains) }
         else { restorePhysicalState(installed: false) }
     }
     #endif
 
     private func recover() {
+        invalidateOwners()
         // Drop unposted effects from the invalid tap generation. The mapped
         // keys already delivered are balanced by the following release.
         // Pending ups may balance downs posted in an earlier flush.
@@ -1033,6 +1221,7 @@ final class InputRouter {
         releaseMappings(mouse: true, keys: true, post: true)
         gestures.cancel()
         releaseDelivered()
+        if trackingOwners { publishOwners() }
         revoke()
     }
 

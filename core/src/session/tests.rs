@@ -599,6 +599,148 @@ fn check_lease(controller: &mut TestMachine, receiver: &mut TestMachine, request
 }
 
 #[test]
+fn wheel_provenance_is_negotiated_without_changing_axes_or_release_debt() {
+    for (sender_support, receiver_support) in [(true, true), (true, false), (false, true)] {
+        let mut sender = TestMachine::new(Role::Controller);
+        let mut receiver = TestMachine::new(Role::Receiver);
+        if !sender_support {
+            sender.engine.extensions &= !wire::MOUSE_WHEEL;
+        }
+        if !receiver_support {
+            receiver.engine.extensions &= !wire::MOUSE_WHEEL;
+        }
+        pair_roles(&mut sender, &mut receiver);
+        let negotiated = sender_support && receiver_support;
+        for machine in [&sender, &receiver] {
+            let link = machine
+                .engine
+                .links
+                .iter()
+                .find(|link| link.ready_since.is_some())
+                .unwrap();
+            assert_eq!(link.supports(wire::MOUSE_WHEEL), negotiated);
+        }
+
+        test_switch(&mut sender, receiver.id, 3);
+        pump_until(&mut sender, &mut receiver, |left, right| {
+            left.complete(3) == Some(Outcome::Ok) && right.engine.receiving_generation() != 0
+        });
+        let Snapshot {
+            input: InputMode::Remote { epoch, .. },
+            generation,
+            ..
+        } = sender.engine.snapshot()
+        else {
+            panic!("missing active lease");
+        };
+        let key = |action| Input::Key {
+            page: wire::HID_KEYBOARD,
+            usage: 0xe0,
+            action,
+        };
+        let button = |down| Input::Button { button: 4, down };
+        let mouse = Input::MouseWheel { x: -23, y: 120 };
+        let unknown = Input::Wheel { x: 120, y: -17 };
+        for input in [key(wire::KeyAction::Down), mouse, button(true), unknown] {
+            sender
+                .engine
+                .accept_input(generation, epoch, input, Instant::now());
+        }
+        pump_until(&mut sender, &mut receiver, |_, right| {
+            right.injected.len() >= 4
+        });
+        assert_eq!(
+            receiver.injected,
+            [
+                key(wire::KeyAction::Down),
+                if negotiated {
+                    mouse
+                } else {
+                    Input::Wheel { x: -23, y: 120 }
+                },
+                button(true),
+                unknown
+            ]
+        );
+
+        sender.engine.emergency_return(Instant::now());
+        pump_until(&mut sender, &mut receiver, |left, right| {
+            left.engine.input_mode() == InputMode::Local
+                && right.engine.input_mode() == InputMode::Local
+                && !right.engine.release_pending()
+        });
+        assert_eq!(receiver.released, [button(false), key(wire::KeyAction::Up)]);
+    }
+}
+
+#[test]
+fn unnegotiated_mouse_wheel_is_a_protocol_error_and_releases_held_keys() {
+    let mut sender = TestMachine::new(Role::Controller);
+    let mut receiver = TestMachine::new(Role::Receiver);
+    sender.engine.extensions &= !wire::MOUSE_WHEEL;
+    pair_roles(&mut sender, &mut receiver);
+    test_switch(&mut sender, receiver.id, 3);
+    pump_until(&mut sender, &mut receiver, |left, right| {
+        left.complete(3) == Some(Outcome::Ok) && right.engine.receiving_generation() != 0
+    });
+    let Snapshot {
+        input: InputMode::Remote { epoch, .. },
+        generation,
+        ..
+    } = sender.engine.snapshot()
+    else {
+        panic!("missing active lease");
+    };
+    let key = |action| Input::Key {
+        page: wire::HID_KEYBOARD,
+        usage: 0x04,
+        action,
+    };
+    sender.engine.accept_input(
+        generation,
+        epoch,
+        key(wire::KeyAction::Down),
+        Instant::now(),
+    );
+    pump_until(&mut sender, &mut receiver, |_, right| {
+        right.injected == [key(wire::KeyAction::Down)]
+    });
+    let index = receiver
+        .engine
+        .links
+        .iter()
+        .position(|link| link.ready_since.is_some())
+        .unwrap();
+    let mut link = receiver.engine.links.remove(index);
+    let mouse = Message::Input(Input::MouseWheel { x: 0, y: 120 });
+    assert_eq!(
+        receiver
+            .engine
+            .receive_session(&mut link, epoch, mouse.clone(), Instant::now()),
+        Err(Failure::Protocol)
+    );
+    receiver.engine.links.insert(index, link);
+
+    // Bypass the sender's negotiated downgrade to simulate a malformed peer.
+    sender
+        .engine
+        .links
+        .iter()
+        .find(|link| link.ready_since.is_some())
+        .unwrap()
+        .transport
+        .send(epoch, mouse)
+        .unwrap();
+    pump_until(&mut sender, &mut receiver, |left, right| {
+        left.engine.input_mode() == InputMode::Local
+            && right.engine.input_mode() == InputMode::Local
+            && !right.engine.release_pending()
+    });
+    assert_eq!(receiver.injected, [key(wire::KeyAction::Down)]);
+    assert_eq!(receiver.released, [key(wire::KeyAction::Up)]);
+}
+
+#[test]
 fn stalled_click_revokes_only_lease_and_recovers_on_the_same_tls_connection() {
     let (mut mac, mut win) = pair_and_ready();
     let conn = win

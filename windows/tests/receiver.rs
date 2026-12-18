@@ -6,7 +6,10 @@ use keyarc_core::{
     session::{Command, Engine, Event, InputMode, PlatformAction, PlatformResult, SessionState},
     wire::{HID_KEYBOARD, Input, KeyAction},
 };
-use keyarc_windows::injector::{Backend, Geometry, Injector, Journal, Packet, Press, Rect};
+use keyarc_windows::injector::{
+    Backend, Geometry, Injector, Journal, Packet, Press, ReceiverLease, Rect, SendGuard,
+};
+use keyarc_windows::local::{Bindings, chord};
 use std::{
     cell::RefCell,
     collections::BTreeSet,
@@ -30,12 +33,20 @@ impl Journal for MemoryJournal {
 }
 
 #[derive(Clone)]
-struct FakeDesktop(Rc<RefCell<DesktopState>>);
+struct FakeDesktop(
+    Rc<RefCell<DesktopState>>,
+    Rc<keyarc_windows::injector::Handoffs>,
+);
 
 struct DesktopState {
     sent: Vec<Packet>,
+    origins: Vec<bool>,
+    reserved: Option<(u16, u8)>,
+    app: &'static str,
+    reject_at: Option<usize>,
     available: bool,
     physical: Option<Press>,
+    takeover_at_check: Option<Press>,
     reject_next: bool,
     writes: MemoryJournal,
 }
@@ -57,19 +68,34 @@ const GEOMETRY: Geometry = Geometry {
 
 impl FakeDesktop {
     fn new(writes: MemoryJournal) -> Self {
-        Self(Rc::new(RefCell::new(DesktopState {
-            sent: Vec::new(),
-            available: true,
-            physical: None,
-            reject_next: false,
-            writes,
-        })))
+        Self(
+            Rc::new(RefCell::new(DesktopState {
+                sent: Vec::new(),
+                origins: vec![],
+                reserved: None,
+                app: "test.exe",
+                reject_at: None,
+                available: true,
+                physical: None,
+                takeover_at_check: None,
+                reject_next: false,
+                writes,
+            })),
+            Rc::default(),
+        )
     }
 }
 
 impl Backend for FakeDesktop {
+    fn handoffs(&self) -> &keyarc_windows::injector::Handoffs {
+        &self.1
+    }
     fn desktop_available(&self) -> bool {
-        self.0.borrow().available
+        let mut state = self.0.borrow_mut();
+        if let Some(key) = state.takeover_at_check.take() {
+            self.1.delivered(key);
+        }
+        state.available
     }
     fn geometry(&self) -> Option<Geometry> {
         Some(GEOMETRY)
@@ -80,22 +106,34 @@ impl Backend for FakeDesktop {
     fn already_down(&self, press: Press) -> bool {
         self.0.borrow().physical == Some(press)
     }
-    fn send(&mut self, packet: Packet) -> bool {
-        let mut state = self.0.borrow_mut();
-        if matches!(
-            packet,
-            Packet::Key { up: false, .. } | Packet::Button { down: true, .. }
-        ) {
-            assert!(
-                !state.writes.load().unwrap().is_empty(),
-                "A down must be journaled before it reaches the OS"
-            );
-        }
-        if std::mem::take(&mut state.reject_next) {
-            return false;
-        }
-        state.sent.push(packet);
-        true
+    fn gesture_context(&self, bindings: &Bindings) -> Option<(usize, u32)> {
+        let app = self.0.borrow().app;
+        (!bindings.excluded(app)).then_some((app.as_ptr() as usize, 96))
+    }
+    fn reserved(&self, key: u16, mods: u8, _masked: u8) -> bool {
+        self.0.borrow().reserved == Some((key, mods))
+    }
+    fn send_tagged(&mut self, packet: Packet, local: bool, guard: SendGuard) -> bool {
+        guard.submit(&self.1, || {
+            let mut state = self.0.borrow_mut();
+            state.origins.push(local);
+            if matches!(
+                packet,
+                Packet::Key { up: false, .. }
+                    | Packet::Media { up: false, .. }
+                    | Packet::Button { down: true, .. }
+            ) {
+                assert!(
+                    !state.writes.load().unwrap().is_empty(),
+                    "A down must be journaled before it reaches the OS"
+                );
+            }
+            if std::mem::take(&mut state.reject_next) || state.reject_at == Some(state.sent.len()) {
+                return false;
+            }
+            state.sent.push(packet);
+            true
+        })
     }
 }
 
@@ -608,4 +646,770 @@ fn return_edge_keeps_pressure_while_crossing_onto_adjacent_display() {
     assert_eq!(edge.sample(sample(10, 8, -2, 0), &config), None);
     assert_eq!(edge.sample(sample(8, 8, 0, 10), &config), None);
     assert!(edge.sample(sample(-5, 1, 6, 20), &config).is_some());
+}
+
+fn settings(rules: &[(&str, &str)]) -> Bindings {
+    Bindings {
+        rules: rules
+            .iter()
+            .map(|(from, to)| (chord(from).unwrap(), false, chord(to).unwrap()))
+            .collect(),
+        gestures: vec![("R".into(), chord("ctrl+w").unwrap(), "close".into())],
+        excluded: vec!["game.exe".into()],
+        reverse: true,
+        ..Default::default()
+    }
+}
+
+type Driver = Injector<FakeDesktop, MemoryJournal>;
+
+fn driver(rules: &[(&str, &str)]) -> (Driver, FakeDesktop, MemoryJournal) {
+    let j = MemoryJournal::default();
+    let d = FakeDesktop::new(j.clone());
+    let mut i = Injector::new(d.clone(), j.clone()).unwrap();
+    i.set_bindings(settings(rules).into());
+    (i, d, j)
+}
+
+fn packet(hid: u16, up: bool) -> Packet {
+    Packet::Key {
+        scan: keyarc_core::input::hid_to_windows(hid).unwrap(),
+        up,
+    }
+}
+fn play(i: &mut Driver, inputs: &[Input]) {
+    for &input in inputs {
+        assert!(i.apply(PlatformAction::Inject(input), 1));
+    }
+}
+
+#[test]
+fn remote_keys_keep_down_mapping_and_do_not_reenter_or_leak_between_instances() {
+    use KeyAction::*;
+    let (mut a, d, j) = driver(&[("a", "ctrl+w"), ("ctrl+w", "q")]);
+    let (mut b, other, _) = driver(&[]);
+    play(&mut a, &[key(4, Down)]);
+    play(&mut b, &[key(4, Down), key(4, Up)]);
+    assert_eq!(other.0.borrow().sent, [packet(4, false), packet(4, true)]);
+    assert_eq!(
+        j.load().unwrap(),
+        BTreeSet::from([Press::Key(224), Press::Key(26)])
+    );
+    a.set_bindings(settings(&[("a", "q")]).into());
+    play(
+        &mut a,
+        &[key(4, Repeat), key(4, Up), key(4, Down), key(4, Up)],
+    );
+    assert_eq!(
+        d.0.borrow().sent,
+        [
+            packet(224, false),
+            packet(26, false),
+            packet(26, false),
+            packet(26, true),
+            packet(224, true),
+            packet(20, false),
+            packet(20, true)
+        ]
+    );
+    assert!(d.0.borrow().origins.iter().all(|local| *local));
+    assert!(j.load().unwrap().is_empty());
+}
+
+#[test]
+fn blocked_shortcuts_and_unissued_modifiers_never_acquire_ownership() {
+    use KeyAction::*;
+    for blocked in [false, true] {
+        let (mut i, d, j) = driver(&[("a", "ctrl+w"), ("b", "ctrl+q")]);
+        if blocked {
+            d.0.borrow_mut().reserved = Some((26, 1));
+        }
+        play(&mut i, &[key(26, Down), key(4, Down), key(26, Up)]);
+        assert_eq!(d.0.borrow().sent.len(), if blocked { 2 } else { 1 });
+        play(&mut i, &[key(5, Down), key(5, Up)]);
+        let expected = [
+            packet(224, false),
+            packet(20, false),
+            packet(20, true),
+            packet(224, true),
+        ];
+        assert!(d.0.borrow().sent.ends_with(&expected));
+        play(&mut i, &[key(4, Up)]);
+        assert_eq!(d.0.borrow().sent.len(), 6);
+        assert!(j.load().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn shared_output_and_modifiers_survive_either_source_order() {
+    use KeyAction::*;
+    for (first, second) in [(4, 5), (5, 4)] {
+        let (mut i, d, j) = driver(&[("a", "ctrl+w"), ("b", "ctrl+w")]);
+        play(
+            &mut i,
+            &[
+                key(4, Down),
+                key(5, Down),
+                key(224, Down),
+                key(first, Up),
+                key(224, Up),
+            ],
+        );
+        assert_eq!(d.0.borrow().sent, [packet(224, false), packet(26, false)]);
+        play(&mut i, &[key(second, Up)]);
+        assert_eq!(
+            d.0.borrow().sent,
+            [
+                packet(224, false),
+                packet(26, false),
+                packet(26, true),
+                packet(224, true)
+            ]
+        );
+        assert!(j.load().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn raw_modifier_is_temporarily_masked_only_for_its_own_rule() {
+    use KeyAction::*;
+    let (mut i, d, j) = driver(&[("rightCtrl+a", "b")]);
+    play(
+        &mut i,
+        &[key(228, Down), key(4, Down), key(4, Up), key(228, Up)],
+    );
+    assert_eq!(
+        d.0.borrow().sent,
+        [
+            packet(228, false),
+            packet(228, true),
+            packet(5, false),
+            packet(228, false),
+            packet(5, true),
+            packet(228, true)
+        ]
+    );
+    assert_eq!(d.0.borrow().origins, [false, true, true, true, true, false]);
+    assert!(j.load().unwrap().is_empty());
+}
+
+#[test]
+fn only_confirmed_mouse_vertical_is_reversed() {
+    let (mut i, d, _) = driver(&[]);
+    play(
+        &mut i,
+        &[
+            Input::Wheel { x: 20, y: 120 },
+            Input::MouseWheel { x: -40, y: 17 },
+        ],
+    );
+    i.set_bindings(Bindings::default().into());
+    play(&mut i, &[Input::MouseWheel { x: 0, y: -3 }]);
+    assert_eq!(
+        d.0.borrow().sent,
+        [
+            Packet::Vertical(120),
+            Packet::Horizontal(20),
+            Packet::Vertical(-17),
+            Packet::Horizontal(-40),
+            Packet::Vertical(-3)
+        ]
+    );
+    assert_eq!(d.0.borrow().origins, [false, false, true, false, false]);
+}
+
+const RIGHT: Input = Input::Button {
+    button: 2,
+    down: true,
+};
+const UP: Input = Input::Button {
+    button: 2,
+    down: false,
+};
+const MOVE: Input = Input::Move { dx: 32, dy: 0 };
+
+#[test]
+fn right_click_gesture_exclusion_and_teardown_are_distinct() {
+    let (mut i, d, j) = driver(&[]);
+    play(&mut i, &[RIGHT, MOVE, UP]);
+    let motion = Packet::Move { dx: 32, dy: 0 };
+    assert_eq!(
+        d.0.borrow().sent,
+        [
+            motion,
+            packet(224, false),
+            packet(26, false),
+            packet(26, true),
+            packet(224, true)
+        ]
+    );
+    let click = [
+        Packet::Button {
+            button: 2,
+            down: true,
+        },
+        Packet::Button {
+            button: 2,
+            down: false,
+        },
+    ];
+    play(&mut i, &[RIGHT, UP]);
+    assert!(d.0.borrow().sent.ends_with(&click));
+    d.0.borrow_mut().app = r"C:\Apps\Game.exe";
+    play(&mut i, &[RIGHT, MOVE, UP]);
+    assert!(d.0.borrow().sent.ends_with(&[click[0], motion, click[1]]));
+    assert_eq!(
+        &d.0.borrow().origins[5..],
+        [true, true, false, false, false]
+    );
+    d.0.borrow_mut().app = "test.exe";
+    play(&mut i, &[RIGHT]);
+    d.0.borrow_mut().app = "other.exe";
+    play(&mut i, &[UP, RIGHT]);
+    i.set_bindings(settings(&[("a", "b")]).into());
+    play(&mut i, &[UP, RIGHT]);
+    assert!(i.apply(PlatformAction::Release(UP), 1));
+    play(&mut i, &[UP]);
+    assert_eq!(d.0.borrow().sent.len(), 10);
+    assert!(j.load().unwrap().is_empty());
+}
+
+#[test]
+fn partial_send_lock_recovery_and_revoke_clear_real_targets_once() {
+    use KeyAction::*;
+    let (mut i, d, j) = driver(&[("a", "ctrl+w")]);
+    d.0.borrow_mut().reject_at = Some(1);
+    assert!(!i.apply(PlatformAction::Inject(key(4, Down)), 1));
+    assert_eq!(
+        j.load().unwrap(),
+        BTreeSet::from([Press::Key(224), Press::Key(26)])
+    );
+    d.0.borrow_mut().available = false;
+    assert!(!i.clear_all());
+    d.0.borrow_mut().reject_at = None;
+    d.0.borrow_mut().available = true;
+    assert!(i.clear_all());
+    assert!(i.clear_all());
+    play(&mut i, &[key(4, Repeat), key(4, Up)]);
+    assert_eq!(
+        d.0.borrow().sent,
+        [packet(224, false), packet(26, true), packet(224, true)]
+    );
+    assert!(j.load().unwrap().is_empty());
+    play(&mut i, &[key(4, Down)]);
+    assert!(i.apply(PlatformAction::Release(key(4, Up)), 1));
+    assert_eq!(d.0.borrow().sent.len(), 7);
+    assert!(j.load().unwrap().is_empty());
+}
+
+#[test]
+fn journal_accepts_only_supported_media_and_balances_them() {
+    for vk in [0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb3] {
+        let code = 256 + vk;
+        assert_eq!(Press::from_code(code), Some(Press::Key(code)));
+        let (mut i, d, j) = driver(&[]);
+        let mut b = settings(&[("a", "b")]);
+        b.rules[0].2.key = code;
+        i.set_bindings(b.into());
+        play(&mut i, &[key(4, KeyAction::Down)]);
+        assert_eq!(j.load().unwrap(), BTreeSet::from([Press::Key(code)]));
+        assert!(i.clear_all());
+        assert_eq!(
+            d.0.borrow().sent,
+            [
+                Packet::Media { vk, up: false },
+                Packet::Media { vk, up: true }
+            ]
+        );
+    }
+    assert_eq!(Press::from_code(0x1b2), None);
+}
+
+#[test]
+fn only_current_ordered_receiver_tickets_can_inject_or_release() {
+    use keyarc_core::session::Ticket;
+    let mut lease = ReceiverLease::default();
+    let prepare = PlatformAction::PrepareReceiver {
+        edge: 4,
+        position: 0,
+        screen_gen: 1,
+    };
+    let inject = PlatformAction::Inject(RIGHT);
+    let release = PlatformAction::Release(UP);
+    let t = |generation, epoch, action_id| Ticket {
+        generation,
+        epoch,
+        action_id,
+    };
+    assert!(lease.accept(t(3, 1, 1), &prepare, false));
+    assert!(!lease.accept(t(3, 2, 2), &inject, true));
+    assert!(!lease.accept(t(3, 1, 2), &inject, false));
+    assert!(lease.accept(t(3, 1, 2), &inject, true));
+    assert!(!lease.accept(t(3, 1, 2), &inject, true));
+    assert!(lease.accept(t(3, 1, 3), &release, false));
+    assert!(!lease.accept(t(3, 1, 4), &inject, true));
+    assert!(lease.accept(t(4, 2, 5), &prepare, false));
+    assert!(!lease.accept(t(3, 1, 6), &release, false));
+    assert!(lease.accept(t(4, 2, 7), &inject, true));
+}
+
+#[test]
+fn pending_right_never_arms_an_edge_or_clicks_after_takeover() {
+    let (mut i, d, j) = driver(&[]);
+    assert!(i.apply(
+        PlatformAction::PrepareReceiver {
+            edge: 4,
+            position: 0,
+            screen_gen: 1
+        },
+        1
+    ));
+    let mut edge = Config::default().edge;
+    edge.enabled = true;
+    edge.resistance = false;
+    play(&mut i, &[RIGHT]);
+    let movement = Input::Move { dx: -50, dy: 0 };
+    assert_eq!(
+        i.apply_with_edge(PlatformAction::Inject(movement), 1, 10, &edge),
+        (true, None)
+    );
+    assert!(i.return_cue(&edge).is_none());
+    assert!(i.clear_all());
+    play(&mut i, &[UP]);
+    assert_eq!(d.0.borrow().sent, [Packet::Move { dx: -50, dy: 0 }]);
+    assert!(j.load().unwrap().is_empty());
+}
+
+#[test]
+fn plain_kvm_and_gesture_emergency_targets_never_reach_the_backend() {
+    use KeyAction::*;
+    let (mut i, d, j) = driver(&[]);
+    d.0.borrow_mut().reserved = Some((26, 1));
+    play(
+        &mut i,
+        &[
+            key(224, Down),
+            key(26, Down),
+            key(26, Repeat),
+            key(26, Up),
+            key(224, Up),
+            RIGHT,
+            MOVE,
+            UP,
+        ],
+    );
+    assert_eq!(
+        d.0.borrow().sent,
+        [
+            packet(224, false),
+            packet(224, true),
+            Packet::Move { dx: 32, dy: 0 }
+        ]
+    );
+    assert!(j.load().unwrap().is_empty());
+}
+
+#[test]
+fn consumed_ctrl_shared_with_another_mapping_is_masked_on_down_and_repeat() {
+    use KeyAction::*;
+    for reserved_mods in [0, 1] {
+        let (mut i, d, j) = driver(&[("a", "ctrl+b"), ("ctrl+x", "w")]);
+        d.0.borrow_mut().reserved = Some((26, reserved_mods));
+        play(
+            &mut i,
+            &[key(4, Down), key(224, Down), key(27, Down), key(27, Repeat)],
+        );
+        let mut expected = vec![packet(224, false), packet(5, false)];
+        if reserved_mods == 1 {
+            for _ in 0..2 {
+                expected.extend([packet(224, true), packet(26, false), packet(224, false)]);
+            }
+        }
+        assert_eq!(d.0.borrow().sent, expected);
+        assert!(j.load().unwrap().contains(&Press::Key(224)));
+        play(&mut i, &[key(27, Up), key(224, Up)]);
+        if reserved_mods == 1 {
+            expected.push(packet(26, true));
+        }
+        assert_eq!(d.0.borrow().sent, expected);
+        play(&mut i, &[key(4, Up)]);
+        expected.extend([packet(5, true), packet(224, true)]);
+        assert_eq!(d.0.borrow().sent, expected);
+        assert!(j.load().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn shared_w_without_ctrl_never_repeats_as_a_bare_w() {
+    use KeyAction::*;
+    let (mut i, d, j) = driver(&[("a", "ctrl+w")]);
+    play(&mut i, &[key(26, Down), key(4, Down), key(26, Up)]);
+    i.set_bindings(settings(&[]).into());
+    play(&mut i, &[key(4, Repeat), key(4, Repeat), key(4, Up)]);
+    assert_eq!(d.0.borrow().sent, [packet(26, false), packet(26, true)]);
+    assert!(j.load().unwrap().is_empty());
+}
+
+#[test]
+fn physical_takeover_inherits_only_its_own_output_and_only_for_this_debt() {
+    use KeyAction::*;
+    for late in [false, true] {
+        let (mut i, d, j) = driver(&[("a", "ctrl+b")]);
+        play(&mut i, &[key(4, Down)]);
+        if late {
+            // B is visited first. Simulate a local B down inside desktop_available.
+            d.0.borrow_mut().takeover_at_check = Some(Press::Key(5));
+        } else {
+            d.1.delivered(Press::Key(224));
+        }
+        assert!(i.clear_all());
+        assert!(i.clear_all());
+        assert_eq!(
+            d.0.borrow().sent,
+            [
+                packet(224, false),
+                packet(5, false),
+                packet(if late { 224 } else { 5 }, true)
+            ]
+        );
+        assert!(!d.1.watching());
+        assert!(j.load().unwrap().is_empty());
+        play(&mut i, &[key(4, Down), key(4, Up)]);
+        assert!(
+            d.0.borrow()
+                .sent
+                .ends_with(&[packet(5, true), packet(224, true)])
+        );
+    }
+}
+
+#[test]
+fn pending_local_mapping_only_inherits_delivered_targets() {
+    use KeyAction::*;
+    use keyarc_windows::local::{Effect, Remapper};
+    let (mut i, d, j) = driver(&[("a", "ctrl+b")]);
+    play(&mut i, &[key(4, Down), key(27, Down)]);
+    let mut local = Remapper::default();
+    assert!(local.key(
+        &settings(&[("x", "ctrl+b")]),
+        27,
+        false,
+        false,
+        &[false; 256]
+    ));
+    for effect in &local.out {
+        if let Effect::Key(key, true) = effect {
+            d.1.queue(Press::Key(*key));
+        }
+    }
+    assert!(!i.clear_all());
+    // X is suppressed locally. Its remote output must still be released.
+    assert_eq!(d.0.borrow().sent.last(), Some(&packet(27, true)));
+    assert_eq!(
+        j.load().unwrap(),
+        BTreeSet::from([Press::Key(5), Press::Key(224)])
+    );
+    d.1.complete(Press::Key(224), true);
+    d.1.complete(Press::Key(5), false);
+    assert!(i.clear_all());
+    assert_eq!(
+        d.0.borrow().sent,
+        [
+            packet(224, false),
+            packet(5, false),
+            packet(27, false),
+            packet(27, true),
+            packet(5, true)
+        ]
+    );
+    assert!(j.load().unwrap().is_empty());
+}
+
+#[test]
+fn retry_after_lock_or_rejected_up_respects_later_raw_takeover() {
+    use KeyAction::*;
+    let (mut i, d, j) = driver(&[]);
+    play(
+        &mut i,
+        &[
+            key(4, Down),
+            Input::Button {
+                button: 1,
+                down: true,
+            },
+        ],
+    );
+    d.0.borrow_mut().reject_next = true;
+    assert!(!i.clear_all());
+    assert_eq!(j.load().unwrap(), BTreeSet::from([Press::Button(1)]));
+    d.0.borrow_mut().available = false;
+    assert!(!i.clear_all());
+    d.1.delivered(Press::Button(1));
+    assert!(i.clear_all());
+    d.0.borrow_mut().available = true;
+    assert!(i.clear_all());
+    assert_eq!(
+        d.0.borrow().sent,
+        [
+            packet(4, false),
+            Packet::Button {
+                button: 1,
+                down: true
+            },
+            packet(4, true)
+        ]
+    );
+    assert!(j.load().unwrap().is_empty());
+}
+
+#[test]
+fn temporary_mask_must_abort_instead_of_releasing_a_transferred_modifier() {
+    use KeyAction::*;
+    let (mut i, d, j) = driver(&[("ctrl+x", "w")]);
+    play(&mut i, &[key(224, Down)]);
+    d.0.borrow_mut().takeover_at_check = Some(Press::Key(224));
+    assert!(!i.apply(PlatformAction::Inject(key(27, Down)), 1));
+    assert!(j.load().unwrap().contains(&Press::Key(224)));
+    assert!(i.clear_all());
+    assert_eq!(d.0.borrow().sent, [packet(224, false)]);
+    assert!(j.load().unwrap().is_empty());
+}
+
+#[test]
+fn generic_modifiers_mask_both_sides_regardless_of_source_order() {
+    use KeyAction::*;
+    for (index, group) in ["ctrl", "shift", "alt", "cmd"].into_iter().enumerate() {
+        for mapped_right in [false, true] {
+            let left = 224 + index as u16;
+            let right = left + 4;
+            let (side, source) = if mapped_right {
+                ("right", left)
+            } else {
+                ("left", right)
+            };
+            for source_first in [false, true] {
+                let (mut i, d, j) = driver(&[]);
+                let mut b = settings(&[
+                    ("a", &format!("{side}{group}+b")),
+                    (&format!("{group}+x"), "w"),
+                ]);
+                b.rules[0].1 = true;
+                i.set_bindings(b.into());
+                let order = if source_first {
+                    [source, 4]
+                } else {
+                    [4, source]
+                };
+                play(&mut i, &[key(order[0], Down), key(order[1], Down)]);
+                let before = d.0.borrow().sent.len();
+                play(&mut i, &[key(27, Down), key(27, Repeat)]);
+                let sequence = [
+                    packet(left, true),
+                    packet(right, true),
+                    packet(26, false),
+                    packet(left, false),
+                    packet(right, false),
+                ];
+                assert_eq!(&d.0.borrow().sent[before..], [sequence, sequence].concat());
+                play(&mut i, &[key(27, Up), key(order[0], Up), key(order[1], Up)]);
+                assert!(j.load().unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_side_and_extra_modifiers_preserve_unconsumed_keys() {
+    use KeyAction::*;
+    for (from, masked, remaining) in [("rightCtrl+x", vec![228], 3), ("ctrl+x", vec![224, 228], 2)]
+    {
+        let (mut i, d, j) = driver(&[]);
+        let mut b = settings(&[("a", "ctrl+b"), (from, "w")]);
+        b.rules[1].1 = true;
+        i.set_bindings(b.into());
+        play(&mut i, &[key(4, Down), key(228, Down), key(225, Down)]);
+        let before = d.0.borrow().sent.len();
+        d.0.borrow_mut().reserved = Some((26, remaining));
+        play(&mut i, &[key(27, Down), key(27, Up)]);
+        assert_eq!(d.0.borrow().sent.len(), before);
+        d.0.borrow_mut().reserved = None;
+        play(&mut i, &[key(27, Down)]);
+        let mut expected: Vec<_> = masked.iter().map(|&k| packet(k, true)).collect();
+        expected.push(packet(26, false));
+        expected.extend(masked.iter().map(|&k| packet(k, false)));
+        assert_eq!(&d.0.borrow().sent[before..], expected);
+        d.0.borrow_mut().reserved = Some((26, remaining));
+        play(&mut i, &[key(27, Repeat)]);
+        assert_eq!(&d.0.borrow().sent[before..], expected);
+        assert!(i.clear_all());
+        assert!(j.load().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn matched_group_survives_source_release_without_matching_on_mapped_ctrl_alone() {
+    use KeyAction::*;
+    let (mut i, d, j) = driver(&[("a", "ctrl+b"), ("ctrl+x", "w")]);
+    play(&mut i, &[key(4, Down), key(27, Down), key(27, Up)]);
+    assert!(
+        d.0.borrow()
+            .sent
+            .ends_with(&[packet(27, false), packet(27, true)])
+    );
+    play(
+        &mut i,
+        &[key(228, Down), key(27, Down), key(228, Up), key(27, Repeat)],
+    );
+    assert!(d.0.borrow().sent.ends_with(&[
+        packet(224, true),
+        packet(26, false),
+        packet(224, false)
+    ]));
+    play(&mut i, &[key(27, Up), key(4, Up)]);
+    assert!(j.load().unwrap().is_empty());
+}
+
+fn held_right() -> (Driver, FakeDesktop, MemoryJournal) {
+    let (mut i, d, j) = driver(&[]);
+    play(
+        &mut i,
+        &[key(224, KeyAction::Down), RIGHT, key(224, KeyAction::Up)],
+    );
+    assert_eq!(j.load().unwrap(), BTreeSet::from([Press::Button(2)]));
+    d.1.queue(Press::Button(2));
+    (i, d, j)
+}
+
+#[test]
+fn failed_click_up_blocks_remote_cleanup_until_only_up_is_retried() {
+    let (mut i, d, j) = held_right();
+    let mut attempts = vec![];
+    d.1.replay_right_click(|down| {
+        assert!(!i.clear_all());
+        attempts.push(down);
+        down
+    });
+    assert!(!i.clear_all());
+    d.1.queue(Press::Button(2));
+    d.1.replay_right_click(|_| panic!("overlapping click replayed"));
+    d.1.retry_right_up(|| {
+        attempts.push(false);
+        false
+    });
+    assert!(!i.clear_all());
+    assert_eq!(j.load().unwrap(), BTreeSet::from([Press::Button(2)]));
+    d.1.retry_right_up(|| {
+        assert!(!i.clear_all());
+        d.1.retry_right_up(|| panic!("reentrant retry"));
+        attempts.push(false);
+        true
+    });
+    d.1.retry_right_up(|| panic!("repeated successful up"));
+    assert_eq!(attempts, [true, false, false, false]);
+    assert!(i.clear_all());
+    assert!(i.clear_all());
+    assert_eq!(d.0.borrow().sent.len(), 3);
+    assert!(j.load().unwrap().is_empty());
+    assert!(!d.1.watching());
+}
+
+#[test]
+fn failed_click_down_leaves_remote_release_and_complete_click_settles_it_once() {
+    for down_ok in [false, true] {
+        let (mut i, d, j) = held_right();
+        let mut attempts = vec![];
+        d.1.replay_right_click(|down| {
+            attempts.push(down);
+            down_ok
+        });
+        d.1.retry_right_up(|| panic!("unexpected up debt"));
+        assert!(i.clear_all());
+        assert!(i.clear_all());
+        if down_ok {
+            assert_eq!(attempts, [true, false]);
+            assert_eq!(d.0.borrow().sent.len(), 3);
+        } else {
+            assert_eq!(attempts, [true]);
+            assert_eq!(d.0.borrow().sent.len(), 4);
+            assert_eq!(
+                d.0.borrow().sent.last(),
+                Some(&Packet::Button {
+                    button: 2,
+                    down: false
+                })
+            );
+        }
+        assert!(j.load().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn physical_right_inherits_failed_replay_without_stale_up() {
+    let (mut i, d, j) = held_right();
+    d.1.replay_right_click(|down| down);
+    let right = Press::Button(2);
+    d.1.queue(right);
+    d.1.retry_right_up(|| panic!("physical right still pending"));
+    d.1.complete(right, true);
+    d.1.retry_right_up(|| panic!("must not release a newer local right"));
+    assert!(i.clear_all());
+    assert_eq!(d.0.borrow().sent.len(), 3);
+    assert!(j.load().unwrap().is_empty());
+}
+
+#[test]
+fn mixed_groups_keep_the_output_side_and_restore_only_still_held_modifiers() {
+    use KeyAction::*;
+    let (mut i, d, j) = driver(&[("a", "ctrl+rightShift+b"), ("ctrl+shift+x", "leftCtrl+w")]);
+    play(&mut i, &[key(4, Down), key(228, Down), key(225, Down)]);
+    let before = d.0.borrow().sent.len();
+    play(&mut i, &[key(27, Down)]);
+    assert_eq!(
+        &d.0.borrow().sent[before..],
+        [
+            packet(225, true),
+            packet(228, true),
+            packet(229, true),
+            packet(26, false),
+            packet(225, false),
+            packet(228, false),
+            packet(229, false)
+        ]
+    );
+    play(&mut i, &[key(4, Up), key(225, Up), key(27, Repeat)]);
+    assert!(d.0.borrow().sent.ends_with(&[
+        packet(228, true),
+        packet(26, false),
+        packet(228, false)
+    ]));
+    play(&mut i, &[key(27, Up), key(228, Up)]);
+    assert!(
+        d.0.borrow()
+            .sent
+            .ends_with(&[packet(26, true), packet(224, true), packet(228, true)])
+    );
+    assert!(j.load().unwrap().is_empty());
+}
+
+#[test]
+fn local_click_up_debt_outlives_router_without_a_remote_watch() {
+    let h = keyarc_windows::injector::Handoffs::new();
+    let mut attempts = vec![];
+    h.queue(Press::Button(2));
+    h.replay_right_click(|down| {
+        attempts.push(down);
+        down
+    });
+    assert!(!h.watching());
+    h.retry_right_up(|| {
+        attempts.push(false);
+        true
+    });
+    h.retry_right_up(|| panic!("up already released"));
+    h.queue(Press::Button(2));
+    h.replay_right_click(|down| {
+        attempts.push(down);
+        true
+    });
+    assert_eq!(attempts, [true, false, false, true, false]);
 }

@@ -230,3 +230,36 @@ fn click_turns_reversal_and_high_dpi() {
         assert_eq!(s.path(), path)
     }
 }
+
+#[test]
+fn both_output_markers_are_isolated_and_wheel_provenance_needs_raw_correlation() {
+    use keyarc_core::wire::Input;
+    use keyarc_windows::capture_model::{
+        EXTRA_INFO, LOCAL_SYNTHETIC, PendingWheel, accepts_event, physical_raw,
+    };
+    assert_ne!(EXTRA_INFO, LOCAL_SYNTHETIC);
+    let mut w = PendingWheel {
+        generation: 4,
+        time: 100,
+        delta: -17,
+        horizontal: false,
+        extra: 0,
+    };
+    for marker in [EXTRA_INFO, LOCAL_SYNTHETIC] {
+        assert!(!accepts_event(0, 16, marker));
+        assert!(!physical_raw(2, marker as u32));
+        assert!(!w.matches(101, -17, false, 2, marker as u32));
+    }
+    assert!(!accepts_event(16, 16, 0));
+    assert_eq!(w.input(false), Input::Wheel { x: 0, y: -17 });
+    assert_eq!(w.input(true), Input::MouseWheel { x: 0, y: -17 });
+    assert!(w.matches(125, -17, false, 2, 0));
+    assert!(!w.matches(126, -17, false, 2, 0));
+    assert!(!w.matches(99, -17, false, 2, 0));
+    assert!(!w.matches(100, -17, false, 0, 0));
+    assert!(!w.matches(100, -17, true, 2, 0));
+    assert!(!w.matches(100, 17, false, 2, 0));
+    assert!(!w.matches(100, -17, false, 2, 0xff515701));
+    w.extra = 0xff515701;
+    assert!(!w.matches(101, -17, false, 2, 0));
+}

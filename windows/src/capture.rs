@@ -7,9 +7,9 @@ use keyarc_core::{
 };
 use keyarc_windows::{
     capture_model::{
-        CaptureRoute, LocalMotion, Monitor, accepts_event, physical_key, physical_raw,
+        CaptureRoute, LocalMotion, Monitor, PendingWheel, accepts_event, physical_key, physical_raw,
     },
-    injector::Rect,
+    injector::{Handoffs, Press, Rect},
 };
 use std::{
     cell::RefCell,
@@ -50,6 +50,49 @@ fn shortcut(key: &keyarc_core::config::Hotkey) -> (u16, u32) {
     )
 }
 
+// RegisterHotKey produces an untagged WM_HOTKEY on some Windows versions.
+// Reserve the actual translated VK (including keyboard-layout aliases) at SendInput.
+static RESERVED: AtomicU64 = AtomicU64::new(0);
+
+pub fn reserved(usage: u16, mods: u8, masked: u8) -> bool {
+    let packed = RESERVED.load(Ordering::Acquire);
+    let Some(scan) = hid_to_windows(usage) else {
+        return false;
+    };
+    let vk = unsafe {
+        MapVirtualKeyW(
+            u32::from(scan.make) | if scan.is_extended { 0xe000 } else { 0 },
+            MAPVK_VSC_TO_VK_EX,
+        )
+    };
+    if vk == 0 || packed as u32 != vk {
+        return false;
+    }
+    let mut target = 0;
+    let mut actual = 0;
+    for (index, (mask, l, r)) in [
+        (MOD_CONTROL, VK_LCONTROL, VK_RCONTROL),
+        (MOD_SHIFT, VK_LSHIFT, VK_RSHIFT),
+        (MOD_ALT, VK_LMENU, VK_RMENU),
+        (MOD_WIN, VK_LWIN, VK_RWIN),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if (mods | (mods >> 4)) & (1 << index) != 0 {
+            target |= mask;
+        }
+        if unsafe {
+            masked & (1 << index) == 0 && GetAsyncKeyState(l.into()) < 0
+                || masked & (16 << index) == 0 && GetAsyncKeyState(r.into()) < 0
+        } {
+            actual |= mask;
+        }
+    }
+    let reserved = (packed >> 32) as u32;
+    [target, actual, target | actual].contains(&reserved)
+}
+
 /// Registers a global emergency hotkey without touching the input hooks.
 pub fn register_hotkey(window: HWND, id: i32, key: &keyarc_core::config::Hotkey) -> bool {
     let (hid, mods) = shortcut(key);
@@ -59,6 +102,7 @@ pub fn register_hotkey(window: HWND, id: i32, key: &keyarc_core::config::Hotkey)
             MAPVK_VSC_TO_VK_EX,
         )
     });
+    RESERVED.store((u64::from(mods) << 32) | u64::from(vk), Ordering::Release);
     vk != 0 && unsafe { RegisterHotKey(window, id, mods | MOD_NOREPEAT, vk) } != 0
 }
 
@@ -294,6 +338,7 @@ impl Drop for Capture {
 }
 
 struct Hooks {
+    wheel: Option<PendingWheel>,
     router: crate::routing::Router,
     control: bool,
     shared: Arc<Shared>,
@@ -310,9 +355,19 @@ struct Hooks {
 }
 
 impl Hooks {
+    fn flush_wheel(&mut self, confirmed: bool) {
+        if let Some(w) = self.wheel.take()
+            && w.generation == self.shared.capture.generation()
+        {
+            self.shared
+                .push(Record::Input(w.generation, w.input(confirmed)));
+        }
+    }
+
     fn update_mode(&mut self) -> u64 {
         let generation = self.shared.capture.generation();
         if generation != self.generation {
+            self.wheel = None;
             self.router.cancel();
             self.isolated_keys = self.keys;
             self.isolated_buttons = self.buttons;
@@ -323,6 +378,7 @@ impl Hooks {
 
     fn key(&mut self, usage: u16, up: bool) -> bool {
         let generation = self.update_mode();
+        self.flush_wheel(false);
         let index = usize::from(usage);
         let old = self.keys[index];
         self.keys[index] = !up;
@@ -439,6 +495,11 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                 })
             });
+            if data.flags & LLKHF_UP == 0 {
+                let output =
+                    physical_output(data.scanCode, data.flags & LLKHF_EXTENDED != 0, data.vkCode);
+                return finish_down(code, wparam, lparam, blocked, output);
+            }
             if blocked {
                 return 1;
             }
@@ -453,6 +514,19 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
         if accepts_event(data.flags, LLMHF_INJECTED, data.dwExtraInfo) {
             let high = (data.mouseData >> 16) as u16;
             let msg = wparam as u32;
+            let button = match msg {
+                WM_LBUTTONDOWN => Some((1, true)),
+                WM_LBUTTONUP => Some((1, false)),
+                WM_RBUTTONDOWN => Some((2, true)),
+                WM_RBUTTONUP => Some((2, false)),
+                WM_MBUTTONDOWN => Some((3, true)),
+                WM_MBUTTONUP => Some((3, false)),
+                WM_XBUTTONDOWN | WM_XBUTTONUP if high == 1 || high == 2 => {
+                    Some((high as u8 + 3, msg == WM_XBUTTONDOWN))
+                }
+                _ => None,
+            };
+
             let blocked = HOOKS.with(|cell| {
                 let Ok(mut state) = cell.try_borrow_mut() else {
                     return false;
@@ -476,35 +550,26 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                             return true;
                         }
                     }
-                    let button = match msg {
-                        WM_LBUTTONDOWN => Some((1, true)),
-                        WM_LBUTTONUP => Some((1, false)),
-                        WM_RBUTTONDOWN => Some((2, true)),
-                        WM_RBUTTONUP => Some((2, false)),
-                        WM_MBUTTONDOWN => Some((3, true)),
-                        WM_MBUTTONUP => Some((3, false)),
-                        WM_XBUTTONDOWN | WM_XBUTTONUP if high == 1 || high == 2 => {
-                            Some((high as u8 + 3, msg == WM_XBUTTONDOWN))
-                        }
-                        _ => None,
-                    };
                     if let Some((id, down)) = button {
+                        hooks.flush_wheel(false);
                         return hooks.button(id, down);
                     }
                     if generation != 0 && matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
-                        let units = i32::from(high as i16);
-                        let (x, y) = if msg == WM_MOUSEHWHEEL {
-                            (units, 0)
-                        } else {
-                            (0, units)
-                        };
-                        hooks
-                            .shared
-                            .push(Record::Input(generation, Input::Wheel { x, y }));
+                        hooks.flush_wheel(false);
+                        hooks.wheel = Some(PendingWheel {
+                            generation,
+                            time: data.time,
+                            delta: high as i16,
+                            horizontal: msg == WM_MOUSEHWHEEL,
+                            extra: data.dwExtraInfo,
+                        });
                     }
                     generation != 0
                 })
             });
+            if let Some((button, true)) = button {
+                return finish_down(code, wparam, lparam, blocked, Some(Press::Button(button)));
+            }
             if blocked {
                 return 1;
             }
@@ -515,9 +580,51 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 
 // Raw Input allows one window per device class per process. In Both mode
 // the capture thread keeps the mouse registration and observes it in place.
+pub static HANDOFFS: Handoffs = Handoffs::new();
+static KEY_HOOK: AtomicBool = AtomicBool::new(false);
+static MOUSE_HOOK: AtomicBool = AtomicBool::new(false);
+
+fn physical_output(scan: u32, extended: bool, vk: u32) -> Option<Press> {
+    match vk {
+        0xad..=0xb1 | 0xb3 => Some(Press::Key(256 + vk as u16)),
+        _ => physical_key(scan, extended).map(Press::Key),
+    }
+}
+
+// Only a pass-through down accepted by downstream hooks owns the raw target.
+// A blocked mapping has already reserved its queued outputs in Router::key.
+fn finish_down(code: i32, wp: WPARAM, lp: LPARAM, blocked: bool, output: Option<Press>) -> LRESULT {
+    let result = if blocked {
+        1
+    } else {
+        if let Some(key) = output {
+            HANDOFFS.queue(key);
+        }
+        let result = unsafe { CallNextHookEx(ptr::null_mut(), code, wp, lp) };
+        if let Some(key) = output {
+            HANDOFFS.complete(key, result == 0);
+        }
+        result
+    };
+    physical_takeover();
+    result
+}
+
 static RECEIVING: AtomicU64 = AtomicU64::new(0);
 static YIELD_REQUEST: AtomicU64 = AtomicU64::new(0);
 thread_local! { static MOTION: RefCell<LocalMotion> = RefCell::new(LocalMotion::default()); }
+
+pub fn receiving(generation: u64) -> bool {
+    generation != 0 && RECEIVING.load(Ordering::Acquire) == generation && !yielded(generation)
+}
+
+// A local rule may consume the hardware down before WM_INPUT is delivered.
+fn physical_takeover() {
+    let generation = RECEIVING.load(Ordering::Acquire);
+    if generation != 0 {
+        YIELD_REQUEST.fetch_max(generation, Ordering::Release);
+    }
+}
 
 pub fn yielded(generation: u64) -> bool {
     generation != 0 && generation == YIELD_REQUEST.load(Ordering::Acquire)
@@ -547,7 +654,8 @@ impl ReceiverObserver {
     }
 
     pub fn sync(&mut self, window: HWND, generation: u64, has_worker: bool) -> bool {
-        let count = if generation == 0 {
+        // Keep Raw coverage through failed release retries, even after lease revocation.
+        let count = if generation == 0 && (window.is_null() || !HANDOFFS.watching()) {
             0
         } else if has_worker {
             1
@@ -609,16 +717,28 @@ pub fn read_raw(lparam: LPARAM) -> Option<RAWINPUT> {
 
 pub fn observe_raw(raw: &RAWINPUT) -> bool {
     let generation = RECEIVING.load(Ordering::Acquire);
-    if generation == 0 {
+    if generation == 0 && !HANDOFFS.watching() {
         return false;
     }
     let device = raw.header.hDevice as usize;
     let physical = match raw.header.dwType {
         RIM_TYPEKEYBOARD => {
             let key = unsafe { raw.data.keyboard };
-            physical_raw(device, key.ExtraInformation)
-                && key.VKey != 255
-                && u32::from(key.Flags) & RI_KEY_BREAK == 0
+            let flags = u32::from(key.Flags);
+            if !physical_raw(device, key.ExtraInformation)
+                || key.VKey == 255
+                || flags & RI_KEY_BREAK != 0
+                || KEY_HOOK.load(Ordering::Acquire)
+            {
+                return generation != 0;
+            }
+            if flags & RI_KEY_E1 == 0
+                && let Some(output) =
+                    physical_output(key.MakeCode.into(), flags & RI_KEY_E0 != 0, key.VKey.into())
+            {
+                HANDOFFS.delivered(output);
+            }
+            true
         }
         RIM_TYPEMOUSE => {
             let mouse = unsafe { raw.data.mouse };
@@ -626,19 +746,32 @@ pub fn observe_raw(raw: &RAWINPUT) -> bool {
                 return true;
             }
             let buttons = u32::from(unsafe { mouse.Anonymous.Anonymous.usButtonFlags });
-            let down = RI_MOUSE_BUTTON_1_DOWN
-                | RI_MOUSE_BUTTON_2_DOWN
-                | RI_MOUSE_BUTTON_3_DOWN
-                | RI_MOUSE_BUTTON_4_DOWN
-                | RI_MOUSE_BUTTON_5_DOWN;
-            buttons & down != 0 || local_motion(generation, device, mouse)
+            let mut down = false;
+            if !MOUSE_HOOK.load(Ordering::Acquire) {
+                for (index, flag) in [
+                    RI_MOUSE_BUTTON_1_DOWN,
+                    RI_MOUSE_BUTTON_2_DOWN,
+                    RI_MOUSE_BUTTON_3_DOWN,
+                    RI_MOUSE_BUTTON_4_DOWN,
+                    RI_MOUSE_BUTTON_5_DOWN,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if buttons & flag != 0 {
+                        HANDOFFS.delivered(Press::Button(index as u8 + 1));
+                        down = true;
+                    }
+                }
+            }
+            down || generation != 0 && local_motion(generation, device, mouse)
         }
         _ => false,
     };
-    if physical {
+    if physical && generation != 0 {
         YIELD_REQUEST.fetch_max(generation, Ordering::Release);
     }
-    true
+    generation != 0
 }
 
 fn local_motion(generation: u64, device: usize, mouse: RAWMOUSE) -> bool {
@@ -705,28 +838,45 @@ unsafe extern "system" fn input_window(
         && raw.header.dwType == RIM_TYPEMOUSE
     {
         let data = unsafe { raw.data.mouse };
-        if physical_raw(raw.header.hDevice as usize, data.ulExtraInformation)
-            && unsafe { data.Anonymous.Anonymous.usButtonFlags } as u32 & RI_MOUSE_WHEEL != 0
-        {
+        let device = raw.header.hDevice as usize;
+        if !physical_raw(device, data.ulExtraInformation) {
+            return unsafe { DefWindowProcW(window, msg, wparam, lparam) };
+        }
+        let buttons = unsafe { data.Anonymous.Anonymous };
+        let axes = u32::from(buttons.usButtonFlags) & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL);
+        if matches!(axes, RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) {
+            let delta = buttons.usButtonData as i16;
+            let time = unsafe { GetMessageTime() } as u32;
             HOOKS.with_borrow_mut(|state| {
                 if let Some(h) = state {
-                    h.router.raw(
-                        unsafe { data.Anonymous.Anonymous.usButtonData } as i16,
-                        unsafe { GetMessageTime() } as u32,
-                    )
+                    if h.update_mode() == 0 {
+                        if axes == RI_MOUSE_WHEEL {
+                            h.router.raw(delta, time)
+                        }
+                    } else if data.usFlags & MOUSE_MOVE_ABSOLUTE == 0
+                        && h.wheel.as_ref().is_some_and(|w| {
+                            w.matches(
+                                time,
+                                delta,
+                                axes == RI_MOUSE_HWHEEL,
+                                device,
+                                data.ulExtraInformation,
+                            )
+                        })
+                    {
+                        h.flush_wheel(true);
+                    }
                 }
             });
         }
-        if data.usFlags & MOUSE_MOVE_ABSOLUTE == 0
-            && data.ulExtraInformation as usize != keyarc_windows::capture_model::EXTRA_INFO
-            && (data.lLastX != 0 || data.lLastY != 0)
-        {
+        if data.usFlags & MOUSE_MOVE_ABSOLUTE == 0 && (data.lLastX != 0 || data.lLastY != 0) {
             HOOKS.with_borrow_mut(|state| {
                 if let Some(hooks) = state.as_mut() {
                     let generation = hooks.update_mode();
                     if !hooks.control {
                         return;
                     }
+                    hooks.flush_wheel(false);
                     let (dx, dy) = (data.lLastX, data.lLastY);
                     hooks.shared.push(if generation == 0 {
                         Record::Motion(dx, dy)
@@ -787,6 +937,7 @@ fn run(
             .map(|vk| GetAsyncKeyState(i32::from(vk)) < 0);
         HOOKS.with_borrow_mut(|slot| {
             *slot = Some(Hooks {
+                wheel: None,
                 router: crate::routing::Router::new(local),
                 control,
                 shared: shared.clone(),
@@ -827,6 +978,8 @@ fn run(
             && (!want_key || !key_hook.is_null())
             && (!want_mouse || !mouse_hook.is_null())
         {
+            KEY_HOOK.store(want_key, Ordering::Release);
+            MOUSE_HOOK.store(want_mouse, Ordering::Release);
             shared.ready.store(true, Ordering::Release);
             while !shared.stop.load(Ordering::Acquire) {
                 let mut msg = MSG::default();
@@ -839,6 +992,13 @@ fn run(
                 HOOKS.with_borrow_mut(|state| {
                     if let Some(h) = state {
                         h.update_mode();
+                        if h.wheel.as_ref().is_some_and(|w| {
+                            windows_sys::Win32::System::SystemInformation::GetTickCount()
+                                .wrapping_sub(w.time)
+                                >= 25
+                        }) {
+                            h.flush_wheel(false);
+                        }
                         h.router.drain()
                     }
                 });
@@ -855,6 +1015,8 @@ fn run(
                 thread::sleep(Duration::from_millis(2));
             }
         }
+        KEY_HOOK.store(false, Ordering::Release);
+        MOUSE_HOOK.store(false, Ordering::Release);
         shared.ready.store(false, Ordering::Release);
         let _ = shared.release();
         if !key_hook.is_null() {

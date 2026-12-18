@@ -44,6 +44,9 @@ enum KVMTests {
         try ipc(URL(fileURLWithPath: CommandLine.arguments[1]))
         try editorActions()
         try receiver()
+        try receiverRules()
+        try receiverListenerRecovery()
+        try receiverFirstPacket()
     }
 
     struct Failure: Error { let message: String }
@@ -837,17 +840,21 @@ enum KVMTests {
                 injector.systemNaturalScroll = natural
                 injector.reverseMouseScroll = reverse
                 let expected: Int64 = natural == reverse ? -1 : 1
-                try check(inject(4, 0, 120, -120).0 &&
+                try check(inject(4, 1, 120, -120).0 &&
                           events.last?.getIntegerValueField(.scrollWheelEventDeltaAxis1) == expected &&
                           events.last?.getIntegerValueField(.scrollWheelEventDeltaAxis2) == -1,
                           "Receiver applies Natural XOR Reverse only to vertical mouse steps")
-                try check(inject(4, 0, 0, 240).0 &&
+                try check(inject(4, 1, 0, 240).0 &&
                           events.last?.getIntegerValueField(.scrollWheelEventDeltaAxis1) == -2 * expected,
                           "Upward multi-step mouse scroll obeys the receiver settings")
-                for delta: Int32 in [-60, 30] {
+                try check(inject(4, 1, 0, -60).0 &&
+                          events.last?.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) == Double(expected) / 2 &&
+                          events.last.map(SyntheticEvent.kind) == (reverse ? .localSynthetic : .kvmInjected),
+                          "Confirmed fractional mouse wheels normalize on macOS and only user reversal is synthetic")
+                for delta: Int32 in [-60, 30, 120, -240] {
                     try check(inject(4, 0, 0, delta).0 &&
                               events.last?.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) == Double(delta) / 120,
-                              "Continuous fractional scrolling keeps gesture direction")
+                              "Unknown wheels retain direction even at exact multiples of 120")
                 }
             }
         }
@@ -870,7 +877,7 @@ enum KVMTests {
         try check(events.count == beforeRelease + 3 && events.last?.flags.contains(.maskControl) == false,
                   "Release must post the held button, regular key, and remaining modifier")
         try check(events.allSatisfy { SyntheticEvent.contains($0)
-                  && $0.getIntegerValueField(.eventSourceUserData) == SyntheticEvent.kvmTag },
+                  && ($0.type == .scrollWheel || SyntheticEvent.kind($0) == .kvmInjected) },
                   "Every synthesized event must bypass the InputRouter")
         location = CGPoint(x: 8, y: 300)
         let beforeHotkeyEntry = events.count
@@ -889,6 +896,542 @@ enum KVMTests {
         try check(injector.returnCue != nil && injector.releaseAll() && injector.returnCue == nil,
                   "Ending a lease must discard pressure and feedback")
         print("PASS macOS receiver injection, modifier sides, wheels, edge return and release")
+    }
+
+    static func receiverFirstPacket() throws {
+        let router = InputRouter(testing: true)
+        var installs = 0
+        router.simulatedInstall = { installs += 1; return ([], []) }
+        router.simulateAsyncOwner = true
+        var posted: [CGEventType] = []
+        let injector = MacInputInjector(backend: .init(location: { .zero }, post: {
+            posted.append($0.type)
+            return true
+        }, keyHeld: { _ in false }, buttonHeld: { _ in false }, layout: { 0 }))
+        let host = KVMController(router: router, cursorBackend: MockCursor(), injector: injector) { _ in }
+        host.simulateReceiver(display: .init(id: 1, rect: CGRect(x: 0, y: 0, width: 800, height: 600)))
+        var settings = InputRouter.Settings()
+        settings.keyboard = true
+        settings.rules = try RuleDocument(text: #"[{"from":"a","media":"MUTE"},{"from":"c","media":"MUTE"}]"#,
+                                          keyMap: KeyMap()).compiled
+        settings.mouseRules = try MouseRuleDocument(text: #"""
+        {"schemaVersion":1,"rules":[
+          {"buttonNumber":17,"modifiers":[],"media":"MUTE","allowExtraModifiers":false,"enabled":true}]}
+        """#, keyMap: KeyMap())
+        let mute = MediaKey.codes["MUTE"]!
+        let pair = MacInputInjector.MediaPair(
+            down: CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: true)!,
+            up: CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: false)!)
+        injector.configure(settings, reverse: false, media: [mute: pair])
+        func refresh(_ shared: Bool) throws {
+            let result = router.refreshFromHost(settings, localListener: true, sharingEnabled: shared,
+                                                permission: true, listenerFailed: false)
+            try check(result?.running == true && installs == 1, "Sharing changes reuse the existing tap")
+        }
+        func localA(_ down: Bool) {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)!
+            event.flags = []
+            _ = router.route(event, type: event.type)
+        }
+        func auxiliary(_ down: Bool) {
+            let type: CGEventType = down ? .otherMouseDown : .otherMouseUp
+            let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: .center)!
+            event.flags = []
+            event.setIntegerValueField(.mouseEventButtonNumber, value: 17)
+            _ = router.route(event, type: type)
+        }
+        func step(_ tag: UInt16, _ generation: UInt64, down: Bool = true) {
+            host.simulateReceiverStep(KeyArcKvmAction(generation: generation, action_id: 1, request_id: 0, epoch: 2,
+                                                       tag: tag, flags: down ? 1 : 0, a: tag == 1 ? 4 : 7,
+                                                       b: tag == 4 ? 6 : 0, c: 1, reserved: 0))
+        }
+        // Hold the real owner loop behind a barrier while the control queue
+        // accepts the lease and both edges of C. Never install a system tap.
+        func firstPair(_ generation: UInt64, shared: Bool) throws {
+            let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            let finished = DispatchSemaphore(value: 0)
+            router.simulateOwnerWork { entered.signal(); _ = resume.wait(timeout: .now() + 2) }
+            try check(entered.wait(timeout: .now() + 1) == .success, "Owner barrier entered")
+            posted.removeAll()
+            step(1, generation)
+            step(7, generation)
+            let accepted = injector.hasLease && host.receivingInput
+            step(4, generation)
+            step(4, generation, down: false)
+            step(7, 0)
+            router.simulateOwnerWork { finished.signal() }
+            resume.signal()
+            try check(finished.wait(timeout: .now() + 1) == .success && accepted && !injector.hasLease,
+                      "Receiver admitted the first packet before the observation callback")
+            try check(posted == (shared ? [] : [.keyDown, .keyUp]),
+                      "First C must respect an existing local MUTE before observeReceiver runs")
+        }
+
+        try refresh(true)
+        localA(true)
+        let listener = router.receiverListener
+        try firstPair(1, shared: true)
+        try refresh(true)
+        try check(router.ownsMedia(mute) && router.receiverListener == listener,
+                  "Lease end and periodic refresh preserve both the held target and the installation")
+        try firstPair(2, shared: true)
+        localA(false)
+        try firstPair(3, shared: false)
+        try refresh(false)
+        localA(true)
+        try check(!router.ownsMedia(mute) && !host.simulateReceiverStep(sharing: true),
+                  "A local-only tap cannot admit a lease before the host enables publication")
+        try refresh(true)
+        try check(router.ownsMedia(mute) && router.receiverListener != listener && host.simulateReceiverStep(),
+                  "Already-held outputs must be published before an existing tap becomes ready")
+        try firstPair(4, shared: true)
+        try refresh(false)
+        try check(!router.ownsMedia(mute) && router.receiverListener == nil,
+                  "Turning off sharing clears published ownership without disabling the keyboard")
+        localA(false)
+        try refresh(true)
+        try firstPair(5, shared: false)
+        auxiliary(true)
+        try check(router.ownsMedia(mute), "Mapped high buttons publish targets even without a wire edge")
+        auxiliary(false)
+        try check(!router.ownsMedia(mute), "High button Up retires its mapped owner without a wire edge")
+        auxiliary(true)
+        try firstPair(6, shared: true)
+        try check(!router.ownsMedia(mute), "Lease entry retired the held local mouse mapping")
+        auxiliary(false)
+        try firstPair(7, shared: false)
+        localA(true)
+        try check(router.ownsMedia(mute) && router.prepare(.init(generation: 8, epoch: 2)) && !router.ownsMedia(mute),
+                  "Switching control away balances and unpublishes local mappings")
+        router.returnLocal()
+        localA(false)
+        localA(true)
+        router.stop(canPost: false)
+        try check(!router.ownsMedia(mute) && !router.receiverOwnersReady, "Stop clears the ownership snapshot")
+        print("PASS local media ownership before asynchronous lease entry, between leases and across sharing toggles")
+    }
+
+    static func receiverListenerRecovery() throws {
+        let router = InputRouter(testing: true)
+        var posted: [CGEvent] = []
+        let injector = MacInputInjector(backend: .init(location: { .zero }, post: {
+            posted.append($0)
+            return true
+        }, keyHeld: { _ in false }, buttonHeld: { _ in false }, layout: { 0 }))
+        let host = KVMController(router: router, cursorBackend: MockCursor(), injector: injector) { _ in }
+        host.simulateReceiver(display: .init(id: 1, rect: CGRect(x: 0, y: 0, width: 800, height: 600)))
+        var attempts = 0
+        var installable = false
+        var localKeys: Set<Int> = []
+        var settings = InputRouter.Settings()
+        settings.keyboard = true
+        settings.rules = try RuleDocument(text: #"[{"from":"a","to":"b"}]"#, keyMap: KeyMap()).compiled
+        var sharing = true
+        var failed = false
+        router.simulatedInstall = {
+            attempts += 1
+            return installable ? (localKeys, []) : nil
+        }
+        // Same demand and retry policy as AppDelegate's timer, with an
+        // injected clock and installation snapshot instead of Quartz.
+        func refresh(_ ms: UInt64, permission: Bool = true, retry: Bool = false) -> Bool? {
+            router.simulatedTime = ms * 1_000_000
+            let result = router.refreshFromHost(settings, localListener: settings.keyboard, sharingEnabled: sharing,
+                                                permission: permission, listenerFailed: failed, retry: retry)
+            if let result { failed = settings.keyboard && permission && !result.running }
+            return result?.running
+        }
+        func step(_ tag: UInt16, _ usage: Int32 = 0, generation: UInt64 = 7) {
+            host.simulateReceiverStep(KeyArcKvmAction(generation: generation, action_id: 1, request_id: 0, epoch: 2,
+                                                       tag: tag, flags: 1, a: tag == 1 ? 4 : 7, b: usage,
+                                                       c: 1, reserved: 0))
+        }
+
+        router.simulatedTapRunning = true
+        try check(!host.simulateReceiverStep(), "A running tap without an ownership snapshot is not ready")
+        router.simulatedTapRunning = false
+        try check(refresh(0) == false && failed && attempts == 1 && !host.simulateReceiverStep(),
+                  "A missing tap blocks an otherwise authorized receiver-only Mac")
+        step(1)
+        step(7)
+        step(4, 0xe0)
+        try check(!injector.hasLease && posted.isEmpty, "A failed first install cannot admit even a modifier Down")
+        installable = true
+        try check(refresh(100, retry: true) == false && refresh(900) == false && attempts == 1,
+                  "Notifications and host retry callbacks cannot spin on failed installation")
+        try check(refresh(1000) == true && attempts == 2 && host.simulateReceiverStep(),
+                  "A normal tick recovers despite the keyboard listener failure latch")
+        router.simulatedStall = true
+        try check(!host.simulateReceiverStep() && refresh(1100) == true && attempts == 2,
+                  "A stalled tap blocks input without creating another tap")
+        router.simulatedStall = false
+        step(1)
+        step(7)
+        step(4, 8)
+        step(4, 0xe0)
+        try check(posted.map(\.type) == [.keyDown, .flagsChanged] && injector.hasLease,
+                  "A healthy receiver-only installation accepts E and Ctrl")
+        router.simulateLoss(buttons: [], restored: false)
+        step(4, 5)
+        step(7, generation: 0)
+        sharing = false
+        try check(posted.count == 2 && injector.needsRelease && !host.simulateReceiverStep(sharing: false)
+                  && router.needsSharingListener(enabled: sharing),
+                  "A failed reinstall fences new Downs and retains old outputs even after sharing is disabled")
+        installable = false
+        try check(refresh(1200) == false && attempts == 2 && failed && refresh(2100) == false && attempts == 3,
+                  "Failed immediate recovery and subsequent timer failures share the same retry budget")
+        settings.keyboard = false
+        installable = true
+        localKeys = [59] // Physical left Ctrl reached macOS while the tap was down.
+        try check(refresh(2300) == false && attempts == 3 && refresh(3100) == true && attempts == 4 &&
+                  router.receiverOwnersReady && router.ownsKey(59), "Pending release alone reinstalls and publishes owners")
+        host.simulateReceiverStep()
+        try check(!injector.hasLease && !router.receiverReleasePending && posted.count == 3 &&
+                  posted.last?.type == .keyUp && posted.last?.getIntegerValueField(.keyboardEventKeycode) == 14,
+                  "Retry releases E only, leaving local Ctrl down")
+        try check(refresh(3200) == false && !router.receiverOwnersReady && !router.needsSharingListener(enabled: false),
+                  "The last cleanup listener is retired when the debt clears")
+
+        sharing = true
+        localKeys = []
+        try check(refresh(4000, permission: false) == false && attempts == 4 && !host.simulateReceiverStep(sharing: true),
+                  "Missing permission never triggers an install or receiver readiness")
+        try check(refresh(5000) == true && host.simulateReceiverStep() && attempts == 5,
+                  "Sharing alone can install and become ready after permission returns")
+        step(1)
+        step(7)
+        step(4, 0xe0)
+        router.simulateLoss(buttons: [], restored: true)
+        step(4, 5)
+        try check(posted.suffix(2).map(\.type) == [.flagsChanged, .flagsChanged] && !injector.hasLease,
+                  "Immediate recovery permits old Ups but never a new Down under the stale lease")
+        step(7, generation: 0)
+
+        sharing = false
+        _ = refresh(5100)
+        settings.keyboard = true
+        installable = false
+        try check(refresh(5200) == false && attempts == 6 && refresh(7200) == false && attempts == 6,
+                  "Local-only listener failures still require an explicit retry")
+        installable = true
+        try check(refresh(7300, retry: true) == true && attempts == 7,
+                  "Explicit local retry remains available")
+        print("PASS host receiver readiness, timer retries, tap loss, deferred release and local-only behavior")
+
+        let slow = InputRouter(testing: true)
+        let entered = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        var installs = 0
+        slow.simulatedTime = 0
+        slow.simulatedInstall = {
+            installs += 1
+            entered.signal()
+            _ = unblock.wait(timeout: .now() + 2)
+            return nil
+        }
+        func retrySlow() -> InputRouter.ListenerResult? {
+            slow.refreshFromHost(settings, localListener: true, sharingEnabled: true, permission: true,
+                                 listenerFailed: true)
+        }
+        let initial = retrySlow()
+        let started = entered.wait(timeout: .now() + 1)
+        let concurrent = retrySlow()
+        slow.simulateOwnerWork { finished.signal() }
+        unblock.signal()
+        try check(started == .success && finished.wait(timeout: .now() + 1) == .success &&
+                  initial == nil && concurrent == nil, "A slow install cannot block host refresh or claim readiness")
+        try check(retrySlow()?.running == false && installs == 1 && !slow.receiverOwnersReady,
+                  "A timed-out refresh cannot re-enter installation or bypass the failure cooldown")
+        print("PASS bounded host refresh and non-reentrant shared listener installation")
+    }
+
+    static func receiverRules() throws {
+        let gate = KVMController.ReceiverGate()
+        try check(gate.record() && !gate.receive(), "A granted shortcut recorder excludes incoming leases")
+        gate.endReceiving()
+        try check(gate.recording, "Stale receiver cleanup cannot cancel recording")
+        gate.endRecording()
+        try check(gate.receive() && !gate.record(), "A receiver blocks all shortcut recording pages")
+        gate.endRecording()
+        try check(gate.receiving, "Stale recording cancellation cannot reopen reception")
+        gate.endReceiving()
+
+        var events: [CGEvent] = []
+        var refuse: CGEventType?
+        var localKey: UInt16?
+        let router = InputRouter(testing: true)
+        var yielded = false
+        var sent = false
+        router.attach(send: { _ in sent = true; return .accepted }, revoked: { sent = true })
+        let display = KVMTopology.Display(id: 1, rect: CGRect(x: 0, y: 0, width: 800, height: 600))
+        let topology = KVMTopology(displays: [display], side: .left, corners: 24)
+        let edge = KVMEdgePressure.Settings()
+        let lease = InputRouter.Lease(generation: 71, epoch: 3)
+        let backend = MacInputInjector.Backend(location: { CGPoint(x: 300, y: 200) }, post: { event in
+            if event.type == refuse { return false }
+            events.append(event)
+            // Simulate the post coming back through the shared event tap.
+            return router.route(event, type: event.type) === event
+        }, keyHeld: { $0 == localKey }, buttonHeld: { _ in false }, layout: { 0 })
+        let injector = MacInputInjector(backend: backend)
+        injector.router = router
+        let map = KeyMap()
+        var config = InputRouter.Settings()
+        config.frontmost = "Demo"
+        config.keyboard = true
+        config.rules = try RuleDocument(text: #"""
+        [{"from":"a","to":"b","name":"Alpha"},{"from":"c","media":"MUTE"},
+         {"from":"rightCtrl+d","to":"cmd+left","allowExtraModifiers":true}]
+        """#, keyMap: map).compiled
+        config.gestures = true
+        let gestures = try GestureDocument(text: #"[{"gesture":"R","name":"Right","to":"b"}]"#, keyMap: map)
+        config.gestureActions = gestures.compiled
+        config.mouseRules = try MouseRuleDocument(text: #"""
+        {"schemaVersion":1,"rules":[
+          {"buttonNumber":2,"modifiers":[],"to":"b","allowExtraModifiers":false,"enabled":true},
+          {"buttonNumber":3,"modifiers":[],"to":"ctrl+left","allowExtraModifiers":false,"enabled":true},
+          {"buttonNumber":4,"modifiers":[],"to":"ctrl+right","allowExtraModifiers":false,"enabled":true},
+          {"buttonNumber":4,"modifiers":["rightCtrl"],"media":"MUTE","allowExtraModifiers":true,"enabled":true}]}
+        """#, keyMap: map)
+        let mute = MediaKey.codes["MUTE"]!
+        // Fake templates avoid AppKit, hardware, and system posting.
+        let media = MacInputInjector.MediaPair(
+            down: CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: true)!,
+            up: CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: false)!)
+        func configure() { injector.configure(config, reverse: true, media: [mute: media]) }
+        func prepare() -> Bool {
+            injector.prepare(lease, edge: 4, position: 0, display: display, settings: edge)
+        }
+        func input(_ kind: Int32, _ a: Int32, _ b: Int32, _ flags: UInt16 = 0,
+                   epoch: UInt32 = 3, tag: UInt16 = 4) -> Bool {
+            let action = KeyArcKvmAction(generation: 71, action_id: 1, request_id: 0, epoch: epoch,
+                                         tag: tag, flags: flags, a: a, b: b, c: kind, reserved: 0)
+            let result = injector.apply(action, topology: topology, settings: edge, at: 500)
+            return result.0 && result.1 == nil
+        }
+        func key(_ usage: Int32, _ state: UInt16) -> Bool { input(1, 7, usage, state) }
+        func button(_ id: Int32, _ down: Bool) -> Bool { input(2, id, 0, down ? 1 : 0) }
+        func code(_ event: CGEvent) -> Int64 { event.getIntegerValueField(.keyboardEventKeycode) }
+        func synthetic(_ event: CGEvent) -> Bool {
+            SyntheticEvent.kind(event) == .localSynthetic &&
+                event.getIntegerValueField(.eventSourceUserData) == SyntheticEvent.receiverSyntheticTag
+        }
+        let recording = MouseRecording(id: 40)
+        config.mouseRecording = recording
+        router.configure(config, listen: true, canPost: true)
+        configure()
+        try check(prepare() && !input(1, 7, 4, 1, epoch: 2) && events.isEmpty, "Stale lease cannot run rules")
+        router.inspect(true)
+        try check(button(4, true) && button(4, false) && !recording.finished, "Echoes cannot fill the mouse recorder")
+        router.observeReceiver(71) { _ in yielded = true }
+        try check(recording.finished, "Lease arrival ends a local mouse draft")
+        config.mouseRecording = nil
+        try check(button(5, true) && button(5, false), "Both side buttons map on the receiver")
+        try check(events.map(code) == [123, 123, 124, 124] && events.allSatisfy {
+            synthetic($0) && $0.flags.contains([.maskControl, .maskNumericPad, .maskSecondaryFn])
+        }, "Actual side-button output carries Ctrl, native arrow flags and local synthesis on both edges")
+        let rows = router.samples()!
+        try check(rows.count == 4 && rows.map(\.code) == [3, 3, 4, 4] && rows.allSatisfy {
+            guard case .rule(let trace, false) = $0.decision else { return false }
+            return trace.index == $0.code - 2 && $0.app == "Demo" && $0.source.tag == SyntheticEvent.kvmTag
+        }, "HUD retains original KVM buttons and decisions without four skipped echoes")
+        events.removeAll()
+        try check(key(4, 1) && key(4, 2) && button(3, true) && key(5, 1) && key(4, 0) && button(3, false),
+                  "A remap, a mouse remap and raw B can own the same destination")
+        try check(events.map(code) == [11, 11] && events.last?.getIntegerValueField(.keyboardEventAutorepeat) == 1,
+                  "Duplicate owners must not repeat or prematurely release B")
+        try check(button(2, true) && input(3, 45, 0) && button(2, false) &&
+                  router.samples()?.last?.decision == .sharedGesture("→", "#1 Right → b") &&
+                  events.last?.type == .mouseMoved, "A shared gesture neither drags nor releases a held target")
+        try check(key(5, 0) && events.count == 4 && events.last?.type == .keyUp && synthetic(events.last!),
+                  "Release uses the first Down even when the last owner was raw")
+        events.removeAll()
+        try check(button(2, true) && input(3, 30, 0) && button(2, false) &&
+                  events.map(\.type) == [.mouseMoved, .keyDown, .keyUp] && events.suffix(2).allSatisfy(synthetic)
+                  && router.samples()?.last?.decision == .gesture("→", "#1 Right → b"), "Mapped gesture posts once")
+        try check(button(2, true) && button(2, false) && events.suffix(2).map(\.type) == [.rightMouseDown, .rightMouseUp]
+                  && events.suffix(2).allSatisfy(synthetic), "Plain right click replays exactly one pair")
+        events.removeAll()
+        try check(button(2, true), "Start a gesture before changing apps")
+        config.frontmostPID = 10
+        config.excludedFrontmostApp = gestures.excludedBundleIDs.contains("com.apple.screensharing")
+        configure()
+        try check(button(2, false) && events.isEmpty, "App switch cannot replay a pending click")
+        try check(button(2, true) && input(3, 40, 0) && button(2, false) &&
+                  events.map(\.type) == [.rightMouseDown, .rightMouseDragged, .rightMouseUp] &&
+                  events.allSatisfy { SyntheticEvent.kind($0) == .kvmInjected } &&
+                  router.samples()?.last?.decision == .excluded, "Screen Sharing bypasses right gestures")
+        try check(button(4, true) && button(4, false) && events.suffix(2).allSatisfy(synthetic),
+                  "Implicit Screen Sharing exclusion does not disable side buttons")
+        config.mouseExcluded = true
+        configure()
+        try check(button(4, true) && button(4, false) && events.last?.type == .otherMouseUp &&
+                  router.samples()?.last?.decision == .excluded, "Manual exclusions bypass the receiver mouse table")
+        config.mouseExcluded = false
+        config.excludedFrontmostApp = false
+        configure()
+        events.removeAll()
+        try check(key(0xe4, 1) && key(0xe1, 1) && key(7, 1) && code(events.last!) == 123 &&
+                  events.last!.flags.contains([.maskCommand, .maskShift]) && !events.last!.flags.contains(.maskControl),
+                  "Side-specific keyboard matching preserves extra modifiers")
+        try check(key(7, 0) && button(5, true) && key(0xe4, 0) && key(0xe1, 0) && key(6, 1) && button(5, false) &&
+                  key(6, 0) && events.filter { code($0) == 99 }.map(\.type) == [.keyDown, .keyUp] &&
+                  events.filter { code($0) == 99 }.allSatisfy(synthetic), "Media outputs share ownership and balance")
+        events.removeAll()
+        injector.emergency = .init(mods: ["control"], hid: 0x50)
+        try check(button(4, true) && button(4, false) && events.isEmpty,
+                  "A remap cannot invoke the registered emergency shortcut")
+        injector.emergency = nil
+        localKey = 11
+        try check(key(4, 1) && key(4, 0) && events.isEmpty, "A local owner must not be released")
+        localKey = nil
+        try check(input(4, 0, 120, 1) && synthetic(events.last!) && router.samples()?.last?.decision == .reversed,
+                  "Mouse reversal is a receiver synthetic output")
+        try check(input(4, 0, 120) && SyntheticEvent.kind(events.last!) == .kvmInjected &&
+                  router.samples()?.last?.decision == .pass, "Legacy wheel cannot trigger reversal by magnitude")
+        events.removeAll()
+        try check(key(4, 1) && button(3, true) && button(2, true) && input(2, 2, 0, tag: 5)
+                  && injector.releaseAll() && events.map(\.type) == [.keyDown, .keyUp] && events.allSatisfy(synthetic),
+                  "Core cleanup cancels right click and releases all shared outputs only once")
+        try check(prepare() && button(4, true), "Next lease begins clean")
+        injector.releaseIfCurrent(70)
+        try check(button(2, true), "A stale takeover cannot clear a different generation")
+        injector.revoke(canPost: false)
+        try check(injector.needsRelease && !button(2, false) && !prepare(), "Lock fences further delivery until cleanup")
+        refuse = .keyUp
+        try check(!injector.releaseAll() && !prepare(), "Failed Up retains release responsibility")
+        refuse = nil
+        try check(injector.releaseAll() && events.map(\.type) == [.keyDown, .keyUp, .keyDown, .keyUp],
+                  "Retry balances exactly once without replaying a right click")
+        let old = router.inspect(true)
+        router.inspect(false)
+        router.inspect(true)
+        router.observeInjection(rows[0], epoch: old)
+        try check(router.samples()?.isEmpty == true, "Closed or cleared HUD rejects late KVM batches")
+        try check(!yielded && !sent, "No injection or synthesis triggers local takeover, capture or switching")
+        events.removeAll()
+        try check(prepare() && key(4, 1), "Remote A owns B before local takeover")
+        router.observeReceiver(71) { injector.releaseIfCurrent($0) }
+        let physicalB = CGEvent(keyboardEventSource: nil, virtualKey: 11, keyDown: true)!
+        physicalB.flags = []
+        try check(router.route(physicalB, type: .keyDown) === physicalB && events.map(\.type) == [.keyDown]
+                  && !key(4, 0), "Local B takes over the mapped target before release")
+        router.observeReceiver(0) { _ in }
+        let localUp = CGEvent(keyboardEventSource: nil, virtualKey: 11, keyDown: false)!
+        try check(router.route(localUp, type: .keyUp) === localUp, "Physical B supplies the final release")
+        // The receiver is already idle by the time Secure Input ends. The
+        // outstanding Up must still see any new physical or mapped owner.
+        func localKeyEvent(_ code: UInt16, _ down: Bool) -> CGEvent? {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+            event.flags = []
+            return router.route(event, type: event.type)
+        }
+        func deferRelease() {
+            injector.revoke(canPost: false)
+            router.observeReceiver(0) { _ in yielded = true }
+        }
+        var releaseTransitions: [Bool] = []
+        router.receiverReleaseChanged = { [weak router] in
+            if let router { releaseTransitions.append(router.receiverReleasePending) }
+        }
+        for failFirst in [false, true] {
+            events.removeAll()
+            router.observeReceiver(71) { _ in yielded = true }
+            try check(prepare() && key(4, 1) && button(2, true), "Remote A owns B and starts right tracking")
+            deferRelease()
+            try check(router.receiverReleasePending && !router.prepare(lease) && !prepare() && !key(4, 0),
+                      "Neither direction nor late packets can cross a deferred release")
+            if failFirst {
+                refuse = .keyUp
+                try check(!injector.releaseAll() && !prepare(), "Failed retry cannot admit an overlapping lease")
+                refuse = nil
+            }
+            try check(localKeyEvent(11, true) != nil && injector.releaseAll() && events.map(\.type) == [.keyDown],
+                      "A physical B pressed after revocation must survive deferred release")
+            try check(localKeyEvent(11, false) != nil && injector.releaseAll() && events.count == 1,
+                      "Only the physical owner releases B, without a second Up or replayed click")
+        }
+
+        try check(releaseTransitions == [true, false, true, false] && !router.ownsKey(11),
+                  "Retry does not revive reception or request duplicate listener changes")
+
+        func localButton(_ number: UInt32, _ down: Bool) -> CGEvent? {
+            let type: CGEventType = number == 0 ? (down ? .leftMouseDown : .leftMouseUp)
+                : (down ? .otherMouseDown : .otherMouseUp)
+            let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero,
+                                mouseButton: number == 0 ? .left : .center)!
+            event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(number))
+            event.flags = []
+            return router.route(event, type: type)
+        }
+        func localCtrl(_ down: Bool) -> CGEvent? {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: 62, keyDown: down)!
+            event.type = .flagsChanged
+            event.flags = down ? CGEventFlags(rawValue: 0x42000) : []
+            return router.route(event, type: event.type)
+        }
+        events.removeAll()
+        router.observeReceiver(71) { _ in yielded = true }
+        try check(prepare() && key(4, 1) && key(6, 1) && button(4, true) && button(1, true)
+                  && key(8, 1) && key(0xe4, 1), "Mapped key, media, arrow, button, raw E and right Ctrl are held")
+        deferRelease()
+        try check(localKeyEvent(0, true).map(code) == 11 && localKeyEvent(8, true) == nil &&
+                  localButton(3, true).map(code) == 123 && localButton(0, true) != nil && localCtrl(true) != nil,
+                  "Local keyboard, media and mouse mappings still work while remote cleanup waits")
+        try check(router.ownsKey(11) && router.ownsMedia(mute) && router.ownsKey(123) &&
+                  router.ownsButton(0) && router.ownsKey(62) && !router.ownsKey(14),
+                  "Publish delivered targets and modifier sides independently of receive mode")
+        refuse = .keyUp
+        try check(!injector.releaseAll() && events.count == 6 && !prepare() && router.receiverReleasePending,
+                  "All shared targets transfer, leaving only the rejected raw E Up")
+        refuse = nil
+        try check(injector.releaseAll() && events.count == 7 && events.last?.type == .keyUp && code(events.last!) == 14,
+                  "Only the unowned output gets an Up on the next retry")
+        try check(!router.receiverReleasePending && !router.ownsMedia(mute) && !router.ownsKey(123)
+                  && !router.ownsButton(0) && !router.ownsKey(62) && !yielded,
+                  "Ownership publication stops at settlement and never triggers a second yield")
+        try check(localCtrl(false) != nil && localButton(0, false) != nil && localButton(3, false)?.type == .keyUp
+                  && localKeyEvent(8, false) == nil && localKeyEvent(0, false)?.type == .keyUp,
+                  "Local owners still supply their own final Ups")
+
+        events.removeAll()
+        router.observeReceiver(71) { _ in yielded = true }
+        try check(prepare() && key(4, 1) && button(1, true), "Hold a key and button before a permission gap")
+        deferRelease()
+        router.simulateLoss(buttons: [], restored: false)
+        try check(!router.receiverOwnersReady && router.receiverReleasePending && !prepare(),
+                  "No retry against a stale snapshot while the tap is unavailable")
+        router.simulateInstall(keys: [11], buttons: [0])
+        try check(router.receiverOwnersReady && router.ownsKey(11) && router.ownsButton(0)
+                  && injector.releaseAll() && events.count == 2 && !router.receiverReleasePending,
+                  "First post-gap physical snapshot is published before a retry can release either target")
+        try check(localKeyEvent(11, false) != nil && localButton(0, false) != nil,
+                  "Reinstalled owner delivers the real final Ups")
+        events.removeAll()
+        router.observeReceiver(71) { _ in yielded = true }
+        try check(prepare() && button(2, true), "A tracked right click has no delivered Down")
+        deferRelease()
+        try check(!injector.needsRelease && !router.receiverReleasePending && events.isEmpty,
+                  "Pausing before a gesture finishes needs neither a synthetic click nor a cleanup listener")
+
+        router.observeReceiver(71) { _ in yielded = true }
+        try check(prepare() && key(0xe4, 1), "A lone modifier requires a real release")
+        deferRelease()
+        try check(router.receiverReleasePending && localCtrl(true) != nil && injector.releaseAll()
+                  && events.count == 1 && localCtrl(false) != nil,
+                  "A lone modifier retains ownership tracking across a pause")
+        print("PASS deferred receiver cleanup, local handoff, partial retries and permission resync")
+
+        events.removeAll()
+        refuse = .rightMouseUp
+        try check(prepare() && button(2, true) && !button(2, false), "Failed click release remains pending")
+        refuse = nil
+        try check(injector.releaseAll() && events.map(\.type) == [.rightMouseDown, .rightMouseUp]
+                  && events.allSatisfy(synthetic), "Recovery retries only the missing synthetic Up")
+        router.stop(canPost: false)
+        try check(!router.receiverOwnersReady && !router.receiverReleasePending, "Stop retires the synchronized snapshot")
+        print("PASS leased receiver remaps, gestures, exclusions, media, HUD, echo isolation, recording and cleanup")
     }
 
     static func ipcStartup(_ scratch: URL) throws {

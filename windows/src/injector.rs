@@ -2,14 +2,20 @@
 
 use keyarc_core::{
     input::{ScanCode, hid_to_windows},
-    session::PlatformAction,
+    session::{PlatformAction, Ticket},
     wire::{HID_KEYBOARD, Input, KeyAction},
 };
 use std::{collections::BTreeSet, io};
 
+mod handoff;
+pub use handoff::{Handoffs, SendGuard};
+mod receiver;
+use receiver::Receiver;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packet {
     Key { scan: ScanCode, up: bool },
+    Media { vk: u16, up: bool },
     Button { button: u8, down: bool },
     Move { dx: i32, dy: i32 },
     Absolute { x: i32, y: i32 },
@@ -34,6 +40,7 @@ impl Press {
     pub fn from_code(code: u16) -> Option<Self> {
         match code {
             0x101..=0x105 => Some(Self::Button((code & 0xFF) as u8)),
+            0x1ad..=0x1b1 | 0x1b3 => Some(Self::Key(code)),
             _ if hid_to_windows(code).is_some() => Some(Self::Key(code)),
             _ => None,
         }
@@ -41,6 +48,10 @@ impl Press {
 
     fn packet(self, down: bool) -> Option<Packet> {
         Some(match self {
+            Self::Key(key @ (0x1ad..=0x1b1 | 0x1b3)) => Packet::Media {
+                vk: key - 256,
+                up: !down,
+            },
             Self::Key(usage) => Packet::Key {
                 scan: hid_to_windows(usage)?,
                 up: !down,
@@ -98,14 +109,57 @@ impl Geometry {
     }
 }
 
+/// Ordered tickets from the core, independent of any OS event tag. Release
+/// may outlive activation, but can never clean up a different lease.
+#[derive(Default)]
+pub struct ReceiverLease {
+    last: Ticket,
+    closed: bool,
+}
+
+impl ReceiverLease {
+    pub fn accept(&mut self, ticket: Ticket, action: &PlatformAction, active: bool) -> bool {
+        if ticket.generation == 0 || ticket.action_id <= self.last.action_id {
+            return false;
+        }
+        if matches!(action, PlatformAction::PrepareReceiver { .. }) {
+            if ticket.generation <= self.last.generation {
+                return false;
+            }
+            self.closed = false;
+        } else {
+            if self.last.generation != ticket.generation || self.last.epoch != ticket.epoch {
+                return false;
+            }
+            match action {
+                PlatformAction::Release(_) => self.closed = true,
+                PlatformAction::ReceiveEdges(_) if !self.closed => (),
+                PlatformAction::Inject(_) if active && !self.closed => (),
+                _ => return false,
+            }
+        }
+        self.last = ticket;
+        true
+    }
+}
+
 pub trait Backend {
     fn desktop_available(&self) -> bool;
     fn geometry(&self) -> Option<Geometry>;
     fn already_down(&self, press: Press) -> bool;
+    fn handoffs(&self) -> &Handoffs;
     fn cursor(&self) -> Option<(i32, i32)> {
         None
     }
-    fn send(&mut self, packet: Packet) -> bool;
+    fn gesture_context(&self, _bindings: &crate::local::Bindings) -> Option<(usize, u32)> {
+        None
+    }
+    fn overlay(&mut self, _points: &[(i32, i32)], _label: &str, _dpi: u32) {}
+    fn reserved(&self, _key: u16, _modifiers: u8, _masked: u8) -> bool {
+        false
+    }
+    fn send_tagged(&mut self, packet: Packet, local: bool, guard: SendGuard) -> bool;
+    fn authorize(&mut self, _generation: u64) {}
 }
 
 pub trait Journal {
@@ -118,23 +172,34 @@ pub struct Injector<B, J> {
     journal: J,
     held: BTreeSet<Press>,
     debt: BTreeSet<Press>,
+    local_outputs: BTreeSet<Press>,
     return_edges: Vec<ReturnEdge>,
+    receiver: Receiver,
 }
 
 impl<B: Backend, J: Journal> Injector<B, J> {
     pub fn new(backend: B, journal: J) -> io::Result<Self> {
         let debt = journal.load()?;
+        for &key in &debt {
+            backend.handoffs().watch(key);
+        }
         Ok(Self {
             backend,
             journal,
             held: BTreeSet::new(),
+            local_outputs: BTreeSet::new(),
             debt,
             return_edges: Vec::new(),
+            receiver: Receiver::default(),
         })
     }
 
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    pub fn authorize(&mut self, generation: u64) {
+        self.backend.authorize(generation);
     }
 
     pub fn ready_geometry(&self) -> Option<Geometry> {
@@ -147,11 +212,9 @@ impl<B: Backend, J: Journal> Injector<B, J> {
     /// Balance injected presses on takeover, startup and desktop recovery.
     pub fn clear_all(&mut self) -> bool {
         self.return_edges.clear();
+        self.reset_receiver();
         if self.debt.is_empty() {
             return true;
-        }
-        if !self.backend.desktop_available() {
-            return false;
         }
         let keys = self.debt.clone();
         for key in keys {
@@ -168,6 +231,7 @@ impl<B: Backend, J: Journal> Injector<B, J> {
                 screen_gen,
             } => {
                 self.return_edges.clear();
+                self.reset_receiver();
                 let ready = screen_gen == screen_generation
                     && self.debt.is_empty()
                     && self.ready_geometry().is_some_and(|geometry| {
@@ -188,9 +252,8 @@ impl<B: Backend, J: Journal> Injector<B, J> {
                     action: KeyAction::Up,
                     ..
                 }
-                | Input::Button { down: false, .. } => {
-                    press_edge(input).is_none_or(|(press, _)| self.release(press))
-                }
+                // Release is lease teardown, never a normal up (especially a right click).
+                | Input::Button { down: false, .. } => self.clear_all(),
                 _ => false,
             },
             PlatformAction::ReceiveEdges(bands) => {
@@ -233,10 +296,11 @@ impl<B: Backend, J: Journal> Injector<B, J> {
         let edge = if ok && settings.enabled {
             let geometry = self.ready_geometry();
             let after = self.backend.cursor();
-            let dragging = self
-                .held
-                .iter()
-                .any(|press| matches!(press, Press::Button(_)));
+            let dragging = self.receiver.right_pending
+                || self
+                    .held
+                    .iter()
+                    .any(|press| matches!(press, Press::Button(_)));
             before
                 .zip(after)
                 .zip(geometry)
@@ -264,20 +328,45 @@ impl<B: Backend, J: Journal> Injector<B, J> {
     }
 
     fn inject(&mut self, input: Input) -> bool {
-        if let Some((press, action)) = press_edge(input) {
-            return match action {
-                KeyAction::Up => self.release(press),
-                KeyAction::Repeat => {
-                    !self.held.contains(&press)
-                        || press.packet(true).is_some_and(|packet| self.send(packet))
+        if !matches!(
+            input,
+            Input::Move { .. }
+                | Input::Button {
+                    button: 2,
+                    down: false
                 }
-                KeyAction::Down => self.press(press),
-            };
+        ) {
+            self.cancel_stroke();
         }
         match input {
-            Input::Move { dx, dy } => self.send(Packet::Move { dx, dy }),
-            Input::Wheel { x, y } => {
-                (y == 0 || self.send(Packet::Vertical(y)))
+            Input::Key {
+                page: HID_KEYBOARD,
+                usage,
+                action,
+            } if hid_to_windows(usage).is_some() => self.receive_key(usage, action),
+            Input::Button { button: 2, down } => self.right(down),
+            Input::Button {
+                button: button @ 1..=5,
+                down,
+            } => {
+                if down {
+                    self.press(Press::Button(button), false)
+                } else {
+                    self.release(Press::Button(button))
+                }
+            }
+            Input::Move { dx, dy } => {
+                if !self.send(Packet::Move { dx, dy }) {
+                    return false;
+                }
+                self.stroke_move(dx, dy);
+                true
+            }
+            Input::Wheel { x, y } | Input::MouseWheel { x, y } => {
+                let reverse =
+                    matches!(input, Input::MouseWheel { .. }) && self.receiver.bindings.reverse;
+                let y = if reverse { y.saturating_neg() } else { y };
+                (y == 0 || self.send_as(Packet::Vertical(y), reverse))
                     && (x == 0 || self.send(Packet::Horizontal(x)))
             }
             // A valid wire key may have no mapping on this platform.
@@ -285,27 +374,33 @@ impl<B: Backend, J: Journal> Injector<B, J> {
         }
     }
 
-    fn press(&mut self, key: Press) -> bool {
+    fn press(&mut self, key: Press, local: bool) -> bool {
         if self.held.contains(&key) {
             return true;
         }
         if self.debt.contains(&key) || !self.backend.desktop_available() {
             return false;
         }
-        if self.backend.already_down(key) {
-            return true;
-        }
         let Some(packet) = key.packet(true) else {
             return false;
         };
+        self.backend.handoffs().watch(key);
+        if self.backend.already_down(key) {
+            self.backend.handoffs().retire(key);
+            return true;
+        }
         self.debt.insert(key);
         // Record the intent before SendInput. A killed process can leave
         // either an uncommitted intent or an injected down, both releasable.
         if self.journal.replace(&self.debt).is_err() {
             self.debt.remove(&key);
+            self.backend.handoffs().retire(key);
             return false;
         }
-        if !self.send(packet) {
+        if local {
+            self.local_outputs.insert(key);
+        }
+        if !self.send_guarded(packet, local, SendGuard::Held(key)) {
             return false;
         }
         self.held.insert(key);
@@ -316,36 +411,41 @@ impl<B: Backend, J: Journal> Injector<B, J> {
         if !self.debt.contains(&key) {
             return true;
         }
-        if !key.packet(false).is_some_and(|packet| self.send(packet)) {
+        let local = self.local_outputs.contains(&key);
+        let Some(needs_up) = self.backend.handoffs().needs_up(key) else {
+            return false;
+        };
+        if needs_up
+            && !key
+                .packet(false)
+                .is_some_and(|packet| self.send_guarded(packet, local, SendGuard::Release(key)))
+        {
             return false;
         }
         self.held.remove(&key);
         self.debt.remove(&key);
         if self.journal.replace(&self.debt).is_ok() {
+            self.local_outputs.remove(&key);
+            self.backend.handoffs().retire(key);
             true
         } else {
+            // The output is already balanced. Retry journal persistence only.
+            self.backend.handoffs().balanced(key);
             self.debt.insert(key);
             false
         }
     }
 
     fn send(&mut self, packet: Packet) -> bool {
-        self.backend.desktop_available() && self.backend.send(packet)
+        self.send_as(packet, false)
     }
-}
 
-fn press_edge(input: Input) -> Option<(Press, KeyAction)> {
-    match input {
-        Input::Key {
-            page: HID_KEYBOARD,
-            usage,
-            action,
-        } if hid_to_windows(usage).is_some() => Some((Press::Key(usage), action)),
-        Input::Button { button, down } if (1..=5).contains(&button) => Some((
-            Press::Button(button),
-            if down { KeyAction::Down } else { KeyAction::Up },
-        )),
-        _ => None,
+    fn send_as(&mut self, packet: Packet, local: bool) -> bool {
+        self.send_guarded(packet, local, SendGuard::Untracked)
+    }
+
+    fn send_guarded(&mut self, packet: Packet, local: bool, guard: SendGuard) -> bool {
+        self.backend.desktop_available() && self.backend.send_tagged(packet, local, guard)
     }
 }
 

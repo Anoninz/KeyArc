@@ -1684,6 +1684,7 @@
   }
 
   let stopShortcutRecording;
+  const windowsSharing = () => onWindows() && pagesFor(appState).includes("sharing");
   function shortcutRecorder(label, supported, onRecord) {
     const row = document.createElement("div");
     row.className = "recording-row";
@@ -1782,9 +1783,8 @@
         setActive(true);
         hint.textContent = t("请按下组合键，按 Esc 取消");
       }
-      // Older hosts start synchronously. The Mac host with mouse rules
-      // confirms the exact session before any shortcut can be accepted.
-      if (hasCapability("mouseButtonRemap")) record.textContent = "…";
+      // Windows sharing hosts must deny remote input before WebView can record it.
+      if (hasCapability("mouseButtonRemap") || windowsSharing()) record.textContent = "…";
       else begin();
       document.addEventListener("keydown", onKeyDown, true);
       document.addEventListener("keyup", onKeyUp, true);
@@ -3327,11 +3327,17 @@
     const previous = model;
     const previousGestures = gestureModel;
     const hadMouseRemap = hasCapability("mouseButtonRemap");
+    const wasWindowsSharing = windowsSharing();
     const pages = pagesFor(state);
     if (!pages.includes(state.page)) state = { ...state, page: "settings" };
     const pageChanged = state.page !== appState?.page;
     const languageChanged = setEditorLanguage(state.language ?? "zh-Hans");
     appState = state;
+    if (wasWindowsSharing && (pageChanged || !windowsSharing()
+        || (state.kvm?.inputMode && state.kvm.inputMode !== "local") || state.kvm?.handoffTarget)) {
+      stopShortcutRecording?.();
+      recorder?.end();
+    }
     $("#sharing-status").hidden = !pages.includes("sharing");
     for (const button of document.querySelectorAll(".nav-button")) button.hidden = !pages.includes(button.dataset.page);
     if (pageChanged) {

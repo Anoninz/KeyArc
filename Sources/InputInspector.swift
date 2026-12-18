@@ -79,6 +79,18 @@ struct InputSample {
         }
     }
 
+    // Only the lease-checked receiver constructs these, before Quartz injection.
+    init(received type: CGEventType, code: Int, flags: CGEventFlags, app: String,
+         autorepeat: Bool, decision: InputDecision) {
+        self.type = type
+        self.code = code
+        self.flags = flags
+        self.app = app
+        self.autorepeat = autorepeat
+        self.decision = decision
+        source = Source(tag: SyntheticEvent.kvmTag, pid: 0, sender: 0)
+    }
+
     init?(_ event: CGEvent, type: CGEventType, app: String) {
         switch type {
         case .keyDown, .keyUp, .flagsChanged: code = Int(event.getIntegerValueField(.keyboardEventKeycode))
@@ -105,7 +117,7 @@ enum InputOrigin {
 
     static func classify(_ source: InputSample.Source, keyboard: Bool,
                          sharing: Bool, acceleration: String?) -> Self {
-        if source.tag == SyntheticEvent.tag { return .local }
+        if source.tag == SyntheticEvent.tag || source.tag == SyntheticEvent.receiverSyntheticTag { return .local }
         if source.tag == SyntheticEvent.kvmTag { return .injected }
         if sharing { return .sharing }
         guard source.sender != 0 else { return .unknown }

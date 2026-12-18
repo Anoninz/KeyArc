@@ -397,7 +397,10 @@ impl Pressed {
         match Press::identify(event) {
             Some((press, KeyAction::Down)) => !self.0.contains(&press),
             Some((press, KeyAction::Up | KeyAction::Repeat)) => self.0.contains(&press),
-            None => matches!(event, Input::Move { .. } | Input::Wheel { .. }),
+            None => matches!(
+                event,
+                Input::Move { .. } | Input::Wheel { .. } | Input::MouseWheel { .. }
+            ),
         }
     }
 

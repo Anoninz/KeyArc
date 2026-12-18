@@ -45,14 +45,58 @@ impl CaptureRoute {
     }
 }
 
-pub const EXTRA_INFO: usize = 0x4b41_4b56;
+pub const KVM_INJECTED: usize = 0x4b41_4b56;
+pub const EXTRA_INFO: usize = KVM_INJECTED;
+pub const LOCAL_SYNTHETIC: usize = 0x4b41_4c53;
+
+pub fn synthetic(extra: usize) -> bool {
+    matches!(extra, KVM_INJECTED | LOCAL_SYNTHETIC)
+}
 
 pub fn accepts_event(flags: u32, injected_mask: u32, extra: usize) -> bool {
-    flags & injected_mask == 0 && extra != EXTRA_INFO
+    flags & injected_mask == 0 && !synthetic(extra)
 }
 
 pub fn physical_raw(device: usize, extra: u32) -> bool {
-    device != 0 && extra as usize != EXTRA_INFO
+    device != 0 && !synthetic(extra as usize)
+}
+
+/// Defer only until matching Raw Input or the next ordered event. Neither
+/// the delta nor a missing device handle is evidence of a physical wheel.
+pub struct PendingWheel {
+    pub generation: u64,
+    pub time: u32,
+    pub delta: i16,
+    pub horizontal: bool,
+    pub extra: usize,
+}
+
+impl PendingWheel {
+    pub fn matches(
+        &self,
+        time: u32,
+        delta: i16,
+        horizontal: bool,
+        device: usize,
+        extra: u32,
+    ) -> bool {
+        physical_raw(device, extra)
+            && extra & 0xffffff00 != 0xff515700
+            && self.extra & 0xffffff00 != 0xff515700
+            && self.delta == delta
+            && self.horizontal == horizontal
+            && time.wrapping_sub(self.time) <= 25
+    }
+    pub fn input(&self, confirmed: bool) -> keyarc_core::wire::Input {
+        use keyarc_core::wire::Input;
+        let n = i32::from(self.delta);
+        let (x, y) = if self.horizontal { (n, 0) } else { (0, n) };
+        if confirmed {
+            Input::MouseWheel { x, y }
+        } else {
+            Input::Wheel { x, y }
+        }
+    }
 }
 
 #[derive(Default)]

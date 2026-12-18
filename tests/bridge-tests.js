@@ -494,6 +494,8 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
     ["rules", "#from", "macos", all, true],
     ["rules", "#to", "macos", undefined, false],
     ["rules", "#from", "windows", all, false],
+    ["rules", "#from", "windows", { pages: ["rules", "settings"] }, false],
+    ["rules", "#from", "windows", { pages: ["rules", "sharing"] }, true],
   ]) {
     const { window, get, documentEvents, windowEvents } = loadEditor();
     await new Promise(setImmediate);
@@ -515,7 +517,7 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
     press("a");
     await new Promise(setImmediate);
     if (!waitForOwner) {
-      assert.equal(key.value, "a", "Old hosts and Windows keep immediate web recording");
+      assert.equal(key.value, "a", "Old hosts and local-only Windows keep immediate web recording");
       starts[0].resolve();
       continue;
     }
@@ -534,6 +536,24 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
     starts[2].resolve();
     await new Promise(setImmediate);
     assert.equal(button["aria-pressed"], "true");
+    if (platform === "windows") {
+      const show = (serial, inputMode) => window.showAppState({
+        ...state, serial, page, capabilities, kvm: { platform, inputMode },
+      });
+      show(2, "receiving");
+      press("a");
+      assert.equal(key.value, "", "An incoming lease ends the approved recorder");
+      show(3, "local");
+      button.onclick();
+      await new Promise(setImmediate);
+      show(4, "transitioning");
+      starts[3].resolve();
+      await new Promise(setImmediate);
+      press("a");
+      assert.equal(key.value, "", "A late approval after a lease change cannot record remote keys");
+      assert.equal(button["aria-pressed"], "false");
+      continue;
+    }
     press("a");
     assert.equal(key.value, "a");
     assert.equal(button["aria-pressed"], "false");

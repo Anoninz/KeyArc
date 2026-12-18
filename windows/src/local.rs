@@ -30,7 +30,7 @@ pub struct Chord {
     pub key: u16,
     pub mods: u8,
     pub either: u8,
-    consumed: u8,
+    pub(crate) consumed: u8,
 }
 impl Chord {
     pub fn matches(self, held: u8, extra: bool) -> bool {
@@ -117,6 +117,17 @@ pub struct Bindings {
     pub overlay: bool,
 }
 impl Bindings {
+    pub(crate) fn mapping(&self, key: u16, held: u8) -> Option<Chord> {
+        let &(from, _, mut to) = self
+            .rules
+            .iter()
+            .find(|(s, extra, _)| s.key == key && s.matches(held, *extra))?;
+        // Match only source keys, but retain both sides of an unsided modifier.
+        // A receiver may also hold the opposite side through another mapping.
+        to.consumed = (from.mods | from.either | from.either << 4) & !to.output();
+        to.mods = to.output();
+        Some(to)
+    }
     pub fn hooks(&self, control: bool) -> (bool, bool) {
         (
             control || !self.rules.is_empty(),
@@ -194,16 +205,11 @@ impl Remapper {
             return false;
         }
         let held = (0..8).fold(0u8, |m, i| m | (u8::from(keys[224 + i]) << i));
-        let Some(&(from, _, to)) = bindings
-            .rules
-            .iter()
-            .find(|(s, x, _)| s.key as usize == hid && s.matches(held, *x))
-        else {
+        let Some(mut chord) = bindings.mapping(hid as u16, held) else {
             return false;
         };
-        let mut chord = to;
-        chord.consumed = held & (from.mods | from.either | from.either << 4) & !to.output();
-        chord.mods = to.output() & !held;
+        chord.consumed &= held;
+        chord.mods &= !held;
         self.press(chord, keys);
         self.held[hid] = Some(chord);
         true

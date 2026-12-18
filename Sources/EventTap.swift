@@ -127,6 +127,8 @@ final class EventTap {
             self.wanted = enabled
             if !enabled { self.uninstall(); return false }
             if self.isRunning { return true }
+            // A queued loss owns the next recovery and installation.
+            guard !self.lost else { return false }
             return self.install()
         }
     }
@@ -188,13 +190,22 @@ final class EventTap {
 enum SyntheticEvent {
     static let tag: Int64 = 0x4B52_4D47
     static let kvmTag: Int64 = 0x4B41_4B56
+    // Local rule output whose original KVM decision is already in the HUD.
+    static let receiverSyntheticTag: Int64 = 0x4B41_5253
 
     static func mark(_ event: CGEvent) {
         event.setIntegerValueField(.eventSourceUserData, value: tag)
     }
 
-    static func contains(_ event: CGEvent) -> Bool {
-        let value = event.getIntegerValueField(.eventSourceUserData)
-        return value == tag || value == kvmTag
+    enum Kind { case localSynthetic, kvmInjected }
+
+    static func kind(_ event: CGEvent) -> Kind? {
+        switch event.getIntegerValueField(.eventSourceUserData) {
+        case tag, receiverSyntheticTag: return .localSynthetic
+        case kvmTag: return .kvmInjected
+        default: return nil
+        }
     }
+
+    static func contains(_ event: CGEvent) -> Bool { kind(event) != nil }
 }

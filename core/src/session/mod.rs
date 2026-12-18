@@ -349,6 +349,12 @@ impl Connection {
     }
 
     fn send(&self, epoch: u32, message: Message) -> Result<(), Failure> {
+        let message = match message {
+            Message::Input(Input::MouseWheel { x, y }) if !self.supports(wire::MOUSE_WHEEL) => {
+                Message::Input(Input::Wheel { x, y })
+            }
+            message => message,
+        };
         self.transport.send(epoch, message)
     }
 }
@@ -501,7 +507,8 @@ impl Engine {
                 | wire::SCREEN_INFO
                 | wire::SCREEN_NAME
                 | wire::EDGE_REPORT
-                | wire::RECEIVER_LEAVE,
+                | wire::RECEIVER_LEAVE
+                | wire::MOUSE_WHEEL,
             next_id: (u64::from_le_bytes(random_bytes()?) & (u64::MAX >> 4)) + 1,
             events: VecDeque::new(),
             safety_events: VecDeque::new(),

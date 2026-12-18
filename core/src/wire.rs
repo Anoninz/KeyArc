@@ -24,6 +24,7 @@ pub const RECEIVER_LEAVE: u64 = 1 << 12;
 // Informational Hello flags, never required or negotiated as features.
 pub const HOST_WINDOWS: u64 = 1 << 13;
 pub const HOST_MACOS: u64 = 1 << 14;
+pub const MOUSE_WHEEL: u64 = 1 << 15;
 pub const CLIPBOARD_RESERVED: u64 = 1 << 32;
 pub const REQUIRED: u64 = PHYSICAL_KEYS | RELATIVE_POINTER | LEASE_V1;
 
@@ -71,7 +72,8 @@ impl Hello {
                     | EDGE_REPORT
                     | SCREEN_INFO
                     | SCREEN_NAME
-                    | RECEIVER_LEAVE),
+                    | RECEIVER_LEAVE
+                    | MOUSE_WHEEL),
             max_frame,
         })
     }
@@ -153,6 +155,11 @@ pub enum Input {
         dy: i32,
     },
     Wheel {
+        x: i32,
+        y: i32,
+    },
+    /// Confirmed mouse wheel, in the same signed units as Wheel.
+    MouseWheel {
         x: i32,
         y: i32,
     },
@@ -420,6 +427,10 @@ impl Message {
                 be!(x, y);
                 0x23
             }
+            Self::Input(Input::MouseWheel { x, y }) => {
+                be!(x, y);
+                0x24
+            }
             Self::Error(code) if (1..=4).contains(code) => {
                 be!(code);
                 0x7f
@@ -551,6 +562,10 @@ impl Message {
                 dy: r.i32()?,
             }),
             0x23 => Self::Input(Input::Wheel {
+                x: r.i32()?,
+                y: r.i32()?,
+            }),
+            0x24 => Self::Input(Input::MouseWheel {
                 x: r.i32()?,
                 y: r.i32()?,
             }),

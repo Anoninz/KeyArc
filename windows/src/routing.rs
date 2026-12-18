@@ -1,7 +1,11 @@
-use crate::desktop::{Overlay, process};
+use crate::{
+    capture::HANDOFFS,
+    desktop::{Overlay, process},
+};
 use keyarc_core::input::hid_to_windows;
 use keyarc_windows::{
-    capture_model::EXTRA_INFO,
+    capture_model::LOCAL_SYNTHETIC,
+    injector::Press,
     local::{Bindings, Effect, Remapper, Stroke, wheel},
 };
 use std::{collections::VecDeque, time::Instant};
@@ -45,7 +49,19 @@ impl Router {
         }
     }
     pub fn key(&mut self, hid: usize, up: bool, repeat: bool, keys: &[bool; 256]) -> bool {
-        self.remap.key(&self.bindings, hid, up, repeat, keys)
+        let start = self.remap.out.len();
+        let blocked = self.remap.key(&self.bindings, hid, up, repeat, keys);
+        self.reserve_outputs(start);
+        blocked
+    }
+    fn reserve_outputs(&self, start: usize) {
+        for effect in self.remap.out.range(start..) {
+            match *effect {
+                Effect::Key(key, true) => HANDOFFS.queue(Press::Key(key)),
+                Effect::Click => HANDOFFS.queue(Press::Button(2)),
+                _ => (),
+            }
+        }
     }
     // Hold only discrete low-level events until WM_INPUT identifies the device.
     // If no trustworthy match arrives, replay unchanged, in original order.
@@ -98,6 +114,7 @@ impl Router {
                 false
             }
             WM_RBUTTONUP if self.stroke.is_some() => {
+                let start = self.remap.out.len();
                 let mut stroke = self.stroke.take().unwrap();
                 stroke.step(point, self.dpi);
                 if stroke.path().is_empty() {
@@ -110,6 +127,7 @@ impl Router {
                     self.remap.emit(c, true);
                     self.remap.emit(c, false)
                 }
+                self.reserve_outputs(start);
                 self.dirty = true;
                 true
             }
@@ -138,15 +156,25 @@ impl Router {
             match effect {
                 Effect::Key(key, down) => {
                     let ok = send_key(key, down);
-                    if !ok && !down {
+                    if down {
+                        HANDOFFS.complete(Press::Key(key), ok);
+                    } else if !ok {
                         defer_up(key)
                     }
                 }
-                Effect::Click => {
-                    mouse(MOUSEEVENTF_RIGHTDOWN, 0);
-                    mouse(MOUSEEVENTF_RIGHTUP, 0)
+                Effect::Click => HANDOFFS.replay_right_click(|down| {
+                    mouse(
+                        if down {
+                            MOUSEEVENTF_RIGHTDOWN
+                        } else {
+                            MOUSEEVENTF_RIGHTUP
+                        },
+                        0,
+                    )
+                }),
+                Effect::Wheel(d) => {
+                    mouse(MOUSEEVENTF_WHEEL, d as u32);
                 }
-                Effect::Wheel(d) => mouse(MOUSEEVENTF_WHEEL, d as u32),
             }
         }
         if self.bindings.gestures.is_empty() {
@@ -198,6 +226,7 @@ fn defer_up(key: u16) {
     DEBT[key as usize / 64].fetch_or(1 << (key % 64), std::sync::atomic::Ordering::Release);
 }
 pub fn retry_releases() {
+    HANDOFFS.retry_right_up(|| mouse(MOUSEEVENTF_RIGHTUP, 0));
     for (i, word) in DEBT.iter().enumerate() {
         let mut bits = word.swap(0, std::sync::atomic::Ordering::AcqRel);
         while bits != 0 {
@@ -211,7 +240,7 @@ pub fn retry_releases() {
 }
 fn send_key(key: u16, down: bool) -> bool {
     let mut k = KEYBDINPUT {
-        dwExtraInfo: EXTRA_INFO,
+        dwExtraInfo: LOCAL_SYNTHETIC,
         dwFlags: if down { 0 } else { KEYEVENTF_KEYUP },
         ..Default::default()
     };
@@ -237,11 +266,11 @@ fn send_key(key: u16, down: bool) -> bool {
         ) == 1
     }
 }
-fn mouse(flags: u32, data: u32) {
+fn mouse(flags: u32, data: u32) -> bool {
     let mi = MOUSEINPUT {
         dwFlags: flags,
         mouseData: data,
-        dwExtraInfo: EXTRA_INFO,
+        dwExtraInfo: LOCAL_SYNTHETIC,
         ..Default::default()
     };
     unsafe {
@@ -252,6 +281,6 @@ fn mouse(flags: u32, data: u32) {
                 Anonymous: INPUT_0 { mi },
             },
             size_of::<INPUT>() as i32,
-        );
+        ) == 1
     }
 }

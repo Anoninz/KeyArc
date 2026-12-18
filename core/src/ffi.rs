@@ -109,6 +109,10 @@ impl KvmInput {
                 x: self.a,
                 y: self.b,
             }),
+            4 if self.flags == 1 => Some(Input::MouseWheel {
+                x: self.a,
+                y: self.b,
+            }),
             _ => None,
         }
     }
@@ -738,6 +742,7 @@ fn pack(event: &Event) -> Envelope {
                         }
                         Input::Move { dx, dy } => (3, 0, dx, dy),
                         Input::Wheel { x, y } => (4, 0, x, y),
+                        Input::MouseWheel { x, y } => (4, 1, x, y),
                     };
                     record.flags = flags;
                     record.a = a;
@@ -1153,6 +1158,54 @@ unsafe fn read_bytes<'a>(pointer: *const u8, len: usize, limit: usize) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_flags_round_trip_across_capture_and_injection() {
+        let mut handle = Handle::new(CreateOptions::Standalone(Config::default())).unwrap();
+        handle.shared.running.store(true, Ordering::Release);
+        let ticket = Ticket {
+            generation: 9,
+            epoch: 4,
+            action_id: 3,
+        };
+        handle
+            .shared
+            .capture_generation
+            .store(ticket.generation, Ordering::Release);
+        let (x, y) = (i32::MIN, i32::MAX);
+        let mut record = KvmInput {
+            generation: ticket.generation,
+            epoch: ticket.epoch,
+            tag: 4,
+            a: x,
+            b: y,
+            ..Default::default()
+        };
+        for (flags, expected) in [(0, Input::Wheel { x, y }), (1, Input::MouseWheel { x, y })] {
+            record.flags = flags;
+            assert_eq!(
+                unsafe { keyarc_core_try_push_input(&mut handle, &record) },
+                OK
+            );
+            let captured = handle.shared.capture.pop().unwrap().decode().unwrap();
+            assert_eq!(captured, expected);
+            let action = pack(&Event::Platform {
+                ticket,
+                action: PlatformAction::Inject(captured),
+            })
+            .action;
+            assert_eq!((action.tag, action.c, action.flags), (4, 4, flags));
+            assert_eq!((action.a, action.b, action.epoch), (x, y, ticket.epoch));
+        }
+        for flags in [2, 3, u16::MAX] {
+            record.flags = flags;
+            assert_eq!(
+                unsafe { keyarc_core_try_push_input(&mut handle, &record) },
+                INVALID
+            );
+            assert!(handle.shared.capture.pop().is_none());
+        }
+    }
 
     #[test]
     fn capture_budget_is_measured_at_poll_and_saturates_at_zero() {

@@ -11,8 +11,11 @@ use keyarc_core::{
     input::hid_to_windows,
     session::{Command, Engine, Event, PairPrompt, PlatformAction, PlatformResult, Ticket},
 };
-use keyarc_windows::injector::{Backend, Geometry, Injector, Journal, Packet, Press, Rect};
+use keyarc_windows::injector::{
+    Backend, Geometry, Injector, Journal, Packet, Press, Rect, SendGuard,
+};
 use keyarc_windows::ipc::{Request, outcome_exit};
+use keyarc_windows::local::Bindings;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -53,7 +56,7 @@ use windows_sys::Win32::{
 };
 
 use crate::capture::{Capture, Record};
-use keyarc_windows::capture_model::{self, EXTRA_INFO, Monitor, Seam};
+use keyarc_windows::capture_model::{self, KVM_INJECTED, Monitor, Seam};
 const TICK: Duration = Duration::from_millis(5);
 static INTERACTIVE: AtomicBool = AtomicBool::new(true);
 static SESSION_AVAILABLE: AtomicBool = AtomicBool::new(true);
@@ -358,6 +361,8 @@ impl ReceiveSettings {
 }
 
 struct Win32Backend {
+    authorized: u64,
+    overlay: crate::desktop::Overlay,
     settings: Arc<Mutex<ReceiveSettings>>,
 }
 
@@ -400,6 +405,10 @@ impl Win32Backend {
 }
 
 impl Backend for Win32Backend {
+    fn handoffs(&self) -> &keyarc_windows::injector::Handoffs {
+        &crate::capture::HANDOFFS
+    }
+
     fn desktop_available(&self) -> bool {
         INTERACTIVE.load(Ordering::Acquire) && default_input_desktop()
     }
@@ -439,6 +448,7 @@ impl Backend for Win32Backend {
 
     fn already_down(&self, press: Press) -> bool {
         let key = match press {
+            Press::Key(usage) if usage >= 256 => u32::from(usage - 256),
             Press::Key(usage) => {
                 let Some(scan) = hid_to_windows(usage) else {
                     return true;
@@ -456,8 +466,46 @@ impl Backend for Win32Backend {
         key != 0 && unsafe { GetAsyncKeyState(key as i32) } < 0
     }
 
-    fn send(&mut self, packet: Packet) -> bool {
-        fn mouse(flags: u32, x: i32, y: i32, data: u32) -> INPUT {
+    fn reserved(&self, key: u16, modifiers: u8, masked: u8) -> bool {
+        crate::capture::reserved(key, modifiers, masked)
+    }
+
+    fn gesture_context(&self, bindings: &Bindings) -> Option<(usize, u32)> {
+        let front = unsafe { GetForegroundWindow() };
+        if front.is_null()
+            || (!bindings.excluded.is_empty()
+                && crate::desktop::process(front).is_none_or(|path| bindings.excluded(&path)))
+        {
+            return None;
+        }
+        let (x, y) = self.cursor()?;
+        let mut dpi = 96;
+        let mut y_dpi = 96;
+        unsafe {
+            let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            if windows_sys::Win32::UI::HiDpi::GetDpiForMonitor(monitor, 0, &mut dpi, &mut y_dpi) < 0
+            {
+                dpi = 96;
+            }
+        }
+        Some((front as usize, dpi))
+    }
+
+    fn overlay(&mut self, points: &[(i32, i32)], label: &str, dpi: u32) {
+        self.overlay.paint(points, label, None, dpi);
+    }
+
+    fn authorize(&mut self, generation: u64) {
+        self.authorized = generation;
+    }
+
+    fn send_tagged(&mut self, packet: Packet, local: bool, guard: SendGuard) -> bool {
+        let tag = if local {
+            capture_model::LOCAL_SYNTHETIC
+        } else {
+            KVM_INJECTED
+        };
+        let mouse = |flags: u32, x: i32, y: i32, data: u32| -> INPUT {
             INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
@@ -467,12 +515,23 @@ impl Backend for Win32Backend {
                         mouseData: data,
                         dwFlags: flags,
                         time: 0,
-                        dwExtraInfo: EXTRA_INFO,
+                        dwExtraInfo: tag,
                     },
                 },
             }
-        }
+        };
         let event = match packet {
+            Packet::Media { vk, up } => INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwExtraInfo: tag,
+                        dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                        ..Default::default()
+                    },
+                },
+            },
             Packet::Key { scan, up } => INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
@@ -480,7 +539,7 @@ impl Backend for Win32Backend {
                         wVk: 0,
                         wScan: u16::from(scan.make),
                         time: 0,
-                        dwExtraInfo: EXTRA_INFO,
+                        dwExtraInfo: tag,
                         dwFlags: KEYEVENTF_SCANCODE
                             | if up { KEYEVENTF_KEYUP } else { 0 }
                             | if scan.is_extended {
@@ -515,7 +574,14 @@ impl Backend for Win32Backend {
                 mouse(flags, 0, 0, data)
             }
         };
-        unsafe { SendInput(1, &event, size_of::<INPUT>() as i32) == 1 }
+        // A physical takeover can happen between the modifier and primary packets.
+        if self.authorized != 0 && !crate::capture::receiving(self.authorized) {
+            return false;
+        }
+        // Hooks cannot be locked across SendInput. Keep this final check adjacent.
+        guard.submit(self.handoffs(), || unsafe {
+            SendInput(1, &event, size_of::<INPUT>() as i32) == 1
+        })
     }
 }
 
@@ -537,12 +603,14 @@ enum InjectionEvent {
 fn injector_thread(
     logon: String,
     settings: Arc<Mutex<ReceiveSettings>>,
-    jobs: mpsc::Receiver<(Ticket, PlatformAction)>,
+    jobs: mpsc::Receiver<(Ticket, PlatformAction, Arc<Bindings>)>,
     results: mpsc::SyncSender<InjectionEvent>,
     ack: mpsc::SyncSender<PlatformResult>,
     reprobe: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let backend = Win32Backend {
+        authorized: 0,
+        overlay: crate::desktop::Overlay::default(),
         settings: settings.clone(),
     };
     let mut active_edge = settings
@@ -552,6 +620,7 @@ fn injector_thread(
         .clone();
     let mut injector = Injector::new(backend, SessionJournal::open(&logon)?)?;
     let mut receiver_generation = 0;
+    let mut lease = keyarc_windows::injector::ReceiverLease::default();
     let mut screen = None;
     let mut recovering = true;
     let mut generation = 0u32;
@@ -621,7 +690,7 @@ fn injector_thread(
                 last_report = Some(state);
             }
         }
-        if crate::capture::yielded(receiver_generation) {
+        if receiver_generation != 0 && !crate::capture::receiving(receiver_generation) {
             receiver_generation = 0;
             if !injector.clear_all() {
                 recovering = true;
@@ -629,17 +698,25 @@ fn injector_thread(
             }
         }
         match jobs.recv_timeout(TICK) {
-            Ok((ticket, action)) => {
-                if matches!(action, PlatformAction::PrepareReceiver { .. }) {
-                    receiver_generation = ticket.generation;
+            Ok((ticket, action, bindings)) => {
+                let active = crate::capture::receiving(ticket.generation);
+                if !lease.accept(ticket, &action, active) {
+                    // A revoked queue item must not touch a newer lease or its journal.
+                    // A physical yield is not an injection failure; the session will revoke it.
+                    let ok = matches!(action, PlatformAction::Inject(_))
+                        && crate::capture::yielded(ticket.generation);
+                    if ack.send(PlatformResult { ticket, ok }).is_err() {
+                        break;
+                    }
+                    continue;
                 }
-                let (ok, edge) = if matches!(action, PlatformAction::Inject(_))
-                    && crate::capture::yielded(ticket.generation)
-                {
-                    // Do not apply queued downs after a physical takeover. Release
-                    // actions still flow through the normal journal and ack path.
-                    (true, None)
-                } else if DISPLAY_EPOCH.load(Ordering::Acquire) != display_epoch
+                let injecting = matches!(action, PlatformAction::Inject(_));
+                if injecting {
+                    receiver_generation = ticket.generation;
+                    injector.authorize(receiver_generation);
+                }
+                injector.set_bindings(bindings);
+                let (ok, edge) = if DISPLAY_EPOCH.load(Ordering::Acquire) != display_epoch
                     || (recovering && !matches!(action, PlatformAction::Release(_)))
                 {
                     (false, None)
@@ -651,14 +728,11 @@ fn injector_thread(
                         &active_edge,
                     )
                 };
-                if !ok
-                    && matches!(
-                        action,
-                        PlatformAction::Inject(_) | PlatformAction::Release(_)
-                    )
-                {
+                injector.authorize(0);
+                if !ok && (injecting || matches!(action, PlatformAction::Release(_))) {
                     recovering = true;
                     last_report = None;
+                    let _ = injector.clear_all();
                 }
                 let cue = if ok
                     && edge.is_none()
@@ -714,7 +788,11 @@ unsafe extern "system" fn session_proc(
             if Capture::emergency_message(wparam)
                 || wparam as i32 == crate::capture::RECEIVER_EMERGENCY_ID =>
         {
-            EMERGENCY_RETURN.store(true, Ordering::Release);
+            // Also reject tagged messages where the OS preserved that metadata.
+            // Untagged physical emergency hotkeys must remain available as a fallback.
+            if !capture_model::synthetic(unsafe { GetMessageExtraInfo() } as usize) {
+                EMERGENCY_RETURN.store(true, Ordering::Release);
+            }
             0
         }
         WM_WTSSESSION_CHANGE => {
@@ -1630,6 +1708,8 @@ impl SettingsUi {
                 let enabled = request.args["enabled"].as_bool().ok_or("请求参数无效")?;
                 if enabled
                     && (!self.port.focused
+                        || engine.handoff_target().is_some()
+                        || engine.release_pending()
                         || engine.input_mode() != keyarc_core::session::InputMode::Local)
                 {
                     return Err("设备忙碌，请稍后重试");
@@ -1987,11 +2067,21 @@ impl ControllerRuntime {
                 .map_or_else(Capture::release_system_clip, Capture::restore);
         }
         let available = running && config.enabled && config.role.controls() && desktop;
-        let needed = available || running && desktop && local.bindings.active();
+        // Do not tear down or start physical hooks around an injected down. Raw
+        // registration and the physical modifier snapshot must survive rule edits.
+        let receiving = engine.receiving_generation() != 0 || engine.release_pending();
+        let needed = available
+            || running
+                && (desktop && local.bindings.active()
+                    || receiving
+                        && self.worker.is_some()
+                        && config.enabled
+                        && INTERACTIVE.load(Ordering::Acquire)
+                        && default_input_desktop());
         let restart = self.worker.as_ref().is_some_and(|worker| {
             worker.control != available
                 || available && worker.hotkeys != config.hotkeys
-                || worker.version != local.version && self.ticket.is_none()
+                || worker.version != local.version && self.ticket.is_none() && !receiving
         });
         if (!needed || restart) && self.worker.is_some() {
             if self.ticket.is_some() {
@@ -2006,7 +2096,7 @@ impl ControllerRuntime {
             running && config.enabled && !config.role.controls(),
             &config.hotkeys.emergency,
         );
-        if needed && self.worker.is_none() {
+        if needed && self.worker.is_none() && !receiving {
             self.worker = Capture::start(window, config.hotkeys.clone(), available, local).ok();
         }
         EMERGENCY_REGISTERED.store(
@@ -2444,6 +2534,8 @@ fn run_session(
     let mut dialog = None;
     let mut ui = SettingsUi::new(&directory, port);
     let mut last_reload = Instant::now();
+    let mut local_version = ui.local.version;
+    let mut bindings = Arc::new(ui.local.bindings.clone());
     let mut last_tray = None;
     let mut retry_at = Instant::now();
     let mut view_at = Instant::now();
@@ -2468,7 +2560,11 @@ fn run_session(
         if crate::capture::yielded(receiving) && engine.local_yield(receiving, now) {
             capture.pressure.reset();
             capture.cooldown = None;
-            let _ = observer.sync(window.handle, 0, false);
+            let _ = observer.sync(
+                window.handle,
+                0,
+                capture.worker.as_ref().is_some_and(Capture::owns_raw_mouse),
+            );
         }
         let current_receive = ReceiveSettings::from_config(engine.configuration());
         if current_receive != receive_settings {
@@ -2519,7 +2615,11 @@ fn run_session(
         let running = shutdown.is_none() && ui.recording_until.is_none();
         // Remove receiver-only registrations before a role change starts capture.
         if engine.receiving_generation() == 0 {
-            let _ = observer.sync(window.handle, 0, false);
+            let _ = observer.sync(
+                window.handle,
+                0,
+                capture.worker.as_ref().is_some_and(Capture::owns_raw_mouse),
+            );
         }
         if let Some(rx) = &ui.folder
             && let Ok(folder) = rx.try_recv()
@@ -2534,10 +2634,18 @@ fn run_session(
             }
         }
         if last_reload.elapsed().as_secs() >= 2
-            && engine.input_mode() == keyarc_core::session::InputMode::Local
+            && matches!(
+                engine.input_mode(),
+                keyarc_core::session::InputMode::Local
+                    | keyarc_core::session::InputMode::Receiving { .. }
+            )
         {
             last_reload = now;
             ui.local.reload();
+        }
+        if local_version != ui.local.version {
+            local_version = ui.local.version;
+            bindings = Arc::new(ui.local.bindings.clone());
         }
         let tray_state = (
             ui.local.settings.tray,
@@ -2737,7 +2845,10 @@ fn run_session(
                     ) {
                         let ok = capture.action(ticket, action);
                         engine.platform_result(PlatformResult { ticket, ok }, now);
-                    } else if jobs.try_send((ticket, action)).is_err() {
+                    } else if (!matches!(action, PlatformAction::Release(_))
+                        && (!running || ticket.generation != engine.input_generation()))
+                        || jobs.try_send((ticket, action, bindings.clone())).is_err()
+                    {
                         engine.platform_result(PlatformResult { ticket, ok: false }, now);
                     }
                 }

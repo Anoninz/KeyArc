@@ -140,10 +140,29 @@ final class KVMController {
     private let displayGeneration = Atomic<UInt32>(1)
     private let revocation = Atomic<UInt64>(0)
     private let emergencyCode = Atomic<Int32>(-1)
-    private let injector = MacInputInjector()
+    private let injector: MacInputInjector
+    private var preparedListener: UInt64?
     private let cursor: CursorCoordinator
     private lazy var hotkey = KVMHotKey { [weak self] in self?.emergencyReturn() }
-    private let recordingShortcut = Atomic<Bool>(false)
+    // WebView state is asynchronous. Serialize the final recording grant
+    // against receiver ownership without waiting on either the tap or main.
+    final class ReceiverGate {
+        private let owner = Atomic<UInt8>(0)
+        var recording: Bool { owner.load(ordering: .acquiring) == 1 }
+        var receiving: Bool { owner.load(ordering: .acquiring) == 2 }
+
+        private func claim(_ value: UInt8) -> Bool {
+            let old = owner.compareExchange(expected: 0, desired: value, ordering: .acquiringAndReleasing)
+            return old.exchanged || old.original == value
+        }
+        func record() -> Bool { claim(1) }
+        func receive() -> Bool { claim(2) }
+        func endRecording() { _ = owner.compareExchange(expected: 1, desired: 0, ordering: .acquiringAndReleasing) }
+        func endReceiving() { _ = owner.compareExchange(expected: 2, desired: 0, ordering: .acquiringAndReleasing) }
+    }
+    private let receiverGate = ReceiverGate()
+    var receivingInput: Bool { receiverGate.receiving || router.receiverReleasePending }
+    private var receiverMedia: [Int: MacInputInjector.MediaPair] = [:]
     private var registeredKey: InputRouter.Hotkey?
     private lazy var captureWindow = CaptureWindow()
     private var ipc: KVMIPC.Server?
@@ -451,6 +470,31 @@ final class KVMController {
     }
 
     #if KVM_TESTS
+    private var simulatingReceiver = false
+
+    func simulateReceiver(display: KVMTopology.Display) {
+        simulatingReceiver = true
+        enabled = true
+        settings.role = "receiver"
+        settings.preferredReceiveDisplayId = display.stableID
+        topology = KVMTopology(displays: [display], side: .left, corners: 24)
+        topologyGeneration = displayGeneration.load(ordering: .acquiring)
+        emergencyCode.store(0, ordering: .releasing)
+    }
+
+    @discardableResult
+    func simulateReceiverStep(_ action: KeyArcKvmAction? = nil, sharing: Bool? = nil) -> Bool {
+        precondition(simulatingReceiver)
+        if let sharing { enabled = sharing }
+        if let action {
+            if action.tag == 7 { observeReceiver(action.generation) }
+            else { receiveAction(action, at: 0) }
+        } else {
+            retryReceiverRelease()
+        }
+        return receiveReady
+    }
+
     func simulateAckRollback(result: String, resultFirst: Bool, reason: String? = nil,
                              localCancel: Bool = false, newerTarget: Bool = false)
         -> (report: [String: Any], retry: String?, owner: CursorCoordinator.Owner) {
@@ -511,8 +555,12 @@ final class KVMController {
     }
     #endif
 
-    init(router: InputRouter, cursorBackend: CursorBackend = QuartzCursor(), onEnabled: @escaping (Bool) -> Void) {
+    init(router: InputRouter, cursorBackend: CursorBackend = QuartzCursor(),
+         injector: MacInputInjector = MacInputInjector(), onEnabled: @escaping (Bool) -> Void) {
         self.router = router
+        self.injector = injector
+        injector.router = router
+        injector.overlay = MouseGestureOverlay()
         self.cursor = CursorCoordinator(backend: cursorBackend)
         self.onEnabled = onEnabled
     }
@@ -537,20 +585,24 @@ final class KVMController {
 
     private func registerEmergency(_ key: InputRouter.Hotkey) {
         registeredKey = key
-        if !recordingShortcut.load(ordering: .acquiring) {
+        if !receiverGate.recording {
             emergencyCode.store(hotkey.register(key), ordering: .releasing)
         }
     }
 
-    func setShortcutRecording(_ active: Bool) {
-        guard let key = registeredKey, recordingShortcut.exchange(active, ordering: .acquiringAndReleasing) != active else { return }
+    @discardableResult
+    func setShortcutRecording(_ active: Bool) -> Bool {
+        guard let key = registeredKey, receiverGate.recording != active else { return true }
         if active {
+            guard !router.receiverReleasePending, receiverGate.record() else { return false }
             emergencyCode.store(-1, ordering: .releasing)
             hotkey.stop()
         } else {
+            receiverGate.endRecording()
             registerEmergency(key)
         }
         queue.async { [self] in updateReadiness() }
+        return true
     }
 
     func start() {
@@ -641,15 +693,27 @@ final class KVMController {
     func emergencyReturn() {
         invalidate()
         queue.async { [self] in
-            if settings.receives && canRelease { _ = injector.releaseAll() }
             revoke()
         }
     }
 
-    func updateScrollSettings(natural: Bool, reverse: Bool) {
-        queue.async { [self] in
-            injector.systemNaturalScroll = natural
-            injector.reverseMouseScroll = reverse
+    func updateReceiverSettings(_ settings: InputRouter.Settings, reverse: Bool) {
+        // Create media event templates on main only for configured outputs.
+        func prepare(_ target: KeyRule.Target) {
+            guard case .media(let code) = target, receiverMedia[code] == nil,
+                  let down = MediaKey.makeEvent(code: code, isDown: true),
+                  let up = MediaKey.makeEvent(code: code, isDown: false) else { return }
+            receiverMedia[code] = MacInputInjector.MediaPair(down: down, up: up)
+        }
+        if settings.keyboard {
+            for group in settings.rules.values { for rule in group { prepare(rule.to) } }
+        }
+        if let mouse = settings.mouseRules {
+            for group in mouse.compiled.values { for rule in group { prepare(rule.target) } }
+        }
+        if settings.gestures { for action in settings.gestureActions.values { prepare(action.target) } }
+        queue.async { [self, receiverMedia] in
+            injector.configure(settings, reverse: reverse, media: receiverMedia)
         }
     }
 
@@ -658,6 +722,7 @@ final class KVMController {
         captureWindow.setSessionActive(active, source: source)
         queue.async { [self] in
             let wasActive = inactive.isEmpty
+            if !active && wasActive { injector.revoke(canPost: canRelease) }
             if active { inactive.remove(source) } else { inactive.insert(source) }
             guard wasActive != inactive.isEmpty else { return }
             if active {
@@ -730,6 +795,7 @@ final class KVMController {
         invalidate()
         let (core, restored) = queue.sync {
             stopping = true
+            injector.revoke(canPost: canRelease)
             router.observeReceiver(0) { _ in }
             router.restoreAsync()
             if capture != nil { _ = restore(position: nil) }
@@ -745,13 +811,14 @@ final class KVMController {
             timer = nil
             path.cancel()
             router.attach(send: { _ in .failed }, revoked: {})
-            _ = injector.releaseAll()
+            injector.revoke(canPost: canRelease)
             _ = keyarc_core_destroy(core)
             handle = nil
         }
     }
 
     private func revoke(reason: String? = nil) {
+        injector.revoke(canPost: canRelease)
         updateReturnCue()
         if let reason { lastError = reason }
         if capture != nil, let reason { attempt["endReason"] = reason }
@@ -826,9 +893,10 @@ final class KVMController {
     private var hasCapturePermission: Bool { Self.hasInputPermission() }
     private var captureBlock: String? {
         if !settings.controls { return "receiverOnly" }
+        if injector.needsRelease { return "busy" }
         if let source = inactive.sorted().first { return source }
         if !topologyReady { return "displayChanged" }
-        if recordingShortcut.load(ordering: .acquiring) { return "recording" }
+        if receiverGate.recording { return "recording" }
         if emergencyCode.load(ordering: .acquiring) != 0 { return "hotkeyUnavailable" }
         if !router.healthy { return router.isRunning ? "tapStalled" : "tapStopped" }
         if !hasCapturePermission { return "accessibility" }
@@ -841,7 +909,7 @@ final class KVMController {
     private var currentReason: String? {
         if let identityError { return identityError }
         if cursor.owner == .restoring { return "cursorRestore" }
-        guard enabled, !recordingShortcut.load(ordering: .acquiring) else { return nil }
+        guard enabled, !receiverGate.recording else { return nil }
         if let source = inactive.sorted().first { return source }
         if !topologyReady { return "displayChanged" }
         if IsSecureEventInputEnabled() { return "secureInput" }
@@ -915,18 +983,30 @@ final class KVMController {
             ?? topology.displays.first
     }
 
+    private var receiverAccessBlock: String? {
+        #if KVM_TESTS
+        if simulatingReceiver { return nil }
+        #endif
+        if !hasCapturePermission { return "accessibility" }
+        if IsSecureEventInputEnabled() { return "secureInput" }
+        return nil
+    }
+
     private var canRelease: Bool {
-        inactive.isEmpty && hasCapturePermission && !IsSecureEventInputEnabled()
+        // A duplicate core cleanup with no remaining lease posts nothing.
+        inactive.isEmpty && receiverAccessBlock == nil && (!injector.hasLease || router.receiverOwnersReady)
     }
 
     private var receiveBlock: String? {
         if !settings.receives { return "controllerOnly" }
+        if injector.needsRelease { return "busy" }
         if let source = inactive.sorted().first { return source }
         if !topologyReady || receiveDisplay == nil { return "displayChanged" }
-        if recordingShortcut.load(ordering: .acquiring) { return "recording" }
+        if receiverGate.recording { return "recording" }
         if emergencyCode.load(ordering: .acquiring) != 0 { return "hotkeyUnavailable" }
-        if !hasCapturePermission { return "accessibility" }
-        if IsSecureEventInputEnabled() { return "secureInput" }
+        if let blocker = receiverAccessBlock { return blocker }
+        guard let listener = router.receiverListener else { return router.isRunning ? "tapStalled" : "tapStopped" }
+        if injector.hasLease && preparedListener != listener { return "tapStopped" }
         return nil
     }
 
@@ -972,8 +1052,13 @@ final class KVMController {
         return info
     }
 
+    private func retryReceiverRelease() {
+        if injector.needsRelease && canRelease { injector.releaseAll() }
+    }
+
     private func updateReadiness() {
         guard let handle else { return }
+        retryReceiverRelease()
         let blocker = captureBlock
         let ready = blocker == nil
         let receiver = receiveReady
@@ -1024,34 +1109,55 @@ final class KVMController {
                                              screen_gen: 0, flags: 0, tag: 2, reserved: 0)
         guard keyarc_core_platform_result(handle, &signal) == 0 else { return }
         updateReturnCue()
-        if canRelease { injector.releaseIfCurrent(generation) }
+        injector.releaseIfCurrent(generation, canPost: canRelease)
         nextStatus = 0
+    }
+
+    private func observeReceiver(_ generation: UInt64) {
+        updateReturnCue()
+        if generation == 0 {
+            injector.revoke(canPost: canRelease)
+            receiverGate.endReceiving()
+        } else if !receiveReady || !receiverGate.receive() {
+            localYield(generation)
+            return
+        }
+        router.observeReceiver(generation) { [weak self] generation in
+            self?.queue.async { [weak self] in self?.localYield(generation) }
+        }
     }
 
     private func receiveAction(_ action: KeyArcKvmAction, at now: UInt64) {
         let ticket = InputRouter.Lease(generation: action.generation, epoch: action.epoch)
         if action.tag == 1 {
-            guard receiveReady, settings.receives, enabled, !stopping, let display = receiveDisplay,
+            guard receiveReady, enabled, !stopping, let listener = router.receiverListener, let display = receiveDisplay,
                   let edge = UInt8(exactly: action.a), let position = UInt16(exactly: action.b),
                   UInt32(bitPattern: action.c) == topologyGeneration else {
                 acknowledge(action, false)
                 return
             }
-            acknowledge(action, injector.prepare(ticket, edge: edge, position: position,
-                                                  display: display, settings: settings.edge))
+            let prepared = injector.prepare(ticket, edge: edge, position: position,
+                                            display: display, settings: settings.edge)
+            if prepared { preparedListener = listener }
+            acknowledge(action, prepared)
             return
         }
-        guard action.tag == 5 ? canRelease : (receiveReady && settings.receives && enabled && !stopping) else {
+        guard action.tag == 5 ? canRelease : (receiverGate.receiving && enabled && !stopping && receiveReady) else {
+            injector.releaseIfCurrent(action.generation, canPost: canRelease)
             advertisedGeneration = 0
             acknowledge(action, false)
             return
         }
+        injector.emergency = settings.hotkeys.emergency
         let (ok, returned) = injector.apply(action, topology: topology, settings: settings.edge, at: now)
         if !ok || action.tag == 5 || action.c == 2 || action.c == 3 {
             updateReturnCue(show: ok && action.tag == 4 && action.c == 3 && returned == nil)
         }
         acknowledge(action, ok)
-        if !ok { advertisedGeneration = 0 }
+        if !ok {
+            injector.releaseIfCurrent(action.generation, canPost: canRelease)
+            advertisedGeneration = 0
+        }
         if let (side, position) = returned {
             send(["cmd": "platform_edge", "generation": action.generation, "epoch": action.epoch,
                   "edge": side.rawValue, "position": position])
@@ -1274,10 +1380,7 @@ final class KVMController {
                 let peer = try? JSONDecoder().decode(UUID.self, from: Data(pollBuffer.prefix(required)))
                 acquire(action, adjacent: peer?.uuidString.lowercased())
             case 7:
-                updateReturnCue()
-                router.observeReceiver(action.generation) { [weak self] generation in
-                    self?.queue.async { [weak self] in self?.localYield(generation) }
-                }
+                observeReceiver(action.generation)
             case 6:
                 if let bands = try? JSONDecoder().decode([KVMTopology.Band].self, from: Data(pollBuffer.prefix(required))) {
                     injector.setEdges(bands, for: .init(generation: action.generation, epoch: action.epoch))

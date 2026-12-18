@@ -124,6 +124,10 @@ fn all_wire_messages_round_trip() {
             dy: i32::MAX,
         }),
         Message::Input(Input::Wheel { x: 20, y: -120 }),
+        Message::Input(Input::MouseWheel {
+            x: i32::MIN,
+            y: i32::MAX,
+        }),
         Message::EdgeSetup(vec![keyarc_core::topology::EdgeBand {
             edge: 3,
             span: [12000, 55000],
@@ -147,6 +151,38 @@ fn all_wire_messages_round_trip() {
     .unwrap();
     invalid[20] = 5;
     assert_eq!(Frame::decode(&invalid), Err(Error::Value));
+}
+
+#[test]
+fn mouse_wheel_uses_an_optional_capability_and_preserves_legacy_wire_bytes() {
+    assert_eq!(wire::MOUSE_WHEEL, 1 << 15);
+    let old = hello();
+    let mut current = old.clone();
+    current.caps |= wire::MOUSE_WHEEL;
+    assert_eq!(old.negotiate(&current).unwrap().shared, wire::REQUIRED);
+    assert_eq!(current.negotiate(&old).unwrap().shared, wire::REQUIRED);
+    assert_eq!(
+        current.negotiate(&current).unwrap().shared,
+        wire::REQUIRED | wire::MOUSE_WHEEL
+    );
+    let mut legacy = Frame {
+        seq: 1,
+        epoch: 2,
+        message: Message::Input(Input::Wheel { x: -120, y: 240 }),
+    };
+    let golden = [
+        0, 0, 0, 24, 0x23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0xff, 0xff, 0xff, 0x88, 0,
+        0, 0, 0xf0,
+    ];
+    assert_eq!(legacy.encode().unwrap(), golden);
+    legacy.message = Message::Input(Input::MouseWheel { x: -120, y: 240 });
+    let mut expected = golden;
+    expected[4] = 0x24;
+    assert_eq!(legacy.encode().unwrap(), expected);
+    assert_eq!(Frame::decode(&expected), Ok(legacy));
+    expected[19] = 0;
+    assert_eq!(Frame::decode(&expected), Err(Error::Epoch));
+    assert_eq!(Frame::decode(&expected[..27]), Err(Error::Truncated));
 }
 
 #[test]

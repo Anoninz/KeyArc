@@ -187,6 +187,14 @@ final class KeyboardRemapper {
     // InputRouter balances outputs shared with physical and mouse presses.
     func reset() { pressed.removeAll(keepingCapacity: true) }
 
+    static func match(_ candidates: [KeyRule]?, held: UInt32) -> KeyRule? {
+        let fn = Modifiers.fnBit
+        let existing = held & fn != 0 ? candidates?.first {
+            ($0.allowExtra || $0.from.modifierBits & fn != 0) && $0.from.matches(held, allowExtra: $0.allowExtra)
+        } : nil
+        return existing ?? candidates?.first { $0.from.matches(held, allowExtra: $0.allowExtra) }
+    }
+
     // Keep the original mapping until key-up, even if the rules or modifiers change.
     func route(_ event: CGEvent, type: CGEventType, recording: Bool = false,
                matched: (KeyRule) -> Void = { _ in }) -> Route {
@@ -200,11 +208,7 @@ final class KeyboardRemapper {
         let held = Modifiers.bits(in: event.flags)
         let isDown = type == .keyDown
         if isDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-            let fn = Modifiers.fnBit
-            let existing = held & fn != 0 ? candidates?.first {
-                ($0.allowExtra || $0.from.modifierBits & fn != 0) && $0.from.matches(held, allowExtra: $0.allowExtra)
-            } : nil
-            pressed[key] = existing ?? candidates?.first { $0.from.matches(held, allowExtra: $0.allowExtra) }
+            pressed[key] = Self.match(candidates, held: held)
         }
         guard let rule = isDown ? pressed[key] : pressed.removeValue(forKey: key) else {
             return .keyboard(event)

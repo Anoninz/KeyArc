@@ -161,6 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inputRouter.drained = { [weak self] in
             DispatchQueue.main.async { self?.refreshListeners(checkNaturalScroll: false) }
         }
+        inputRouter.receiverReleaseChanged = inputRouter.drained
         inputRouter.interrupted = { [weak self] in
             DispatchQueue.main.async {
                 if self?.inspector?.enabled == true { self?.inspector?.suspend() }
@@ -347,6 +348,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inspector?.close()
         finishMouse()
         kvm?.emergencyReturn()
+        // Settle receiver outputs while the tap still publishes local owners.
+        kvm?.stop()
         inputRouter.stop(canPost: permissionGranted)
         DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
@@ -355,8 +358,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         statusTimer?.invalidate()
         updateTimer?.invalidate()
-        kvm?.stop()
-        inputRouter.stop(canPost: permissionGranted)
+        if !terminating {
+            kvm?.stop()
+            inputRouter.stop(canPost: permissionGranted)
+        }
         for (center, observer) in inputObservers { center.removeObserver(observer) }
         inputObservers.removeAll()
         if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
@@ -581,9 +586,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 reply(nil, L("无法读取快捷键录制状态。"))
                 return
             }
-            if enabled && editorPage == .sharing {
-                guard NSApp.isActive, editor?.window?.isKeyWindow == true,
-                      sharingState["inputMode"] as? String == "local" else {
+            if enabled && kvm != nil {
+                guard NSApp.isActive, editor?.window?.isKeyWindow == true, localControl else {
                     reply(nil, L("无法开始录制，请重试。"))
                     return
                 }
@@ -1062,9 +1066,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let gesturesAvailable = wantsMouseGestures
         let scrollAvailable = wantsMouseScrollReversal && inputRouter.scrollAvailable
         let buttons = mouseRules.hasRules && wantsMouseButtonRemap
-        let wantsTap = permissionGranted && (keyboard || gesturesAvailable || scrollAvailable || sharingEnabled
-            || buttons || mouseSession != nil || inspector?.needsListener == true)
-        let wasSharing = inputRouter.isRunning
+        let localListener = keyboard || gesturesAvailable || scrollAvailable
+            || buttons || mouseSession != nil || inspector?.needsListener == true
         let frontmost = NSWorkspace.shared.frontmostApplication
         let frontmostID = frontmost?.bundleIdentifier?.lowercased()
         let excluded = frontmostID.map { gestures.document?.excludedBundleIDs.contains($0) == true } ?? false
@@ -1084,10 +1087,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if NSApp.isActive && editor?.window?.isKeyWindow == true { settings.shortcutSession = shortcutSession }
         if !settings.recordingShortcut { kvm?.setShortcutRecording(false) }
         settings.naturalScroll = systemNaturalScroll
-        kvm?.updateScrollSettings(natural: systemNaturalScroll == true, reverse: wantsMouseScrollReversal)
-        guard let result = inputRouter.configureFromHost(settings, listen: wantsTap,
-                                                         canPost: permissionGranted,
-                                                         retry: retry || !listenerFailed || wasSharing) else {
+        kvm?.updateReceiverSettings(settings, reverse: wantsMouseScrollReversal)
+        guard let result = inputRouter.refreshFromHost(settings, localListener: localListener,
+                                                       sharingEnabled: sharingEnabled, permission: permissionGranted,
+                                                       listenerFailed: listenerFailed, retry: retry) else {
             // Retry with freshly read state, never a retained recording request.
             if !refreshPending {
                 refreshPending = true
@@ -1100,7 +1103,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if mouseSession != nil && !canRecordMouse { finishMouse() }
             return nil
         }
-        if settings.recordingShortcut { kvm?.setShortcutRecording(result.shortcutSession?.active == true) }
+        if settings.recordingShortcut, kvm?.setShortcutRecording(result.shortcutSession?.active == true) == false {
+            settings.shortcutSession?.cancel()
+            return nil
+        }
         let running = result.running
         func status(_ requested: Bool, supported: Bool = true) -> RemappingState {
             if !requested { return .paused }
@@ -1128,7 +1134,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        if hasRequestedListener || sharingEnabled || editor != nil || permissionGuide?.window?.isVisible == true {
+        if hasRequestedListener || inputRouter.needsSharingListener(enabled: sharingEnabled)
+            || editor != nil || permissionGuide?.window?.isVisible == true {
             if statusTimer == nil {
                 let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
                     guard let self else { return }
@@ -1344,7 +1351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 private extension AppDelegate {
     var localControl: Bool {
-        (sharingState["inputMode"] as? String ?? "local") == "local"
+        kvm?.receivingInput != true && (sharingState["inputMode"] as? String ?? "local") == "local"
             && (sharingState["handoffTarget"] as? String ?? "").isEmpty
     }
 

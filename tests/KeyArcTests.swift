@@ -393,14 +393,14 @@ private struct KeyArcTests {
                                     wheel1: natural ? 1 : -1, wheel2: 1, wheel3: 0)!
                 mouse.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
                 _ = router.route(mouse, type: .scrollWheel)
-                try expect(records.last?.a == -120 && records.last?.b == -120,
+                try expect(records.last?.flags == 1 && records.last?.a == -120 && records.last?.b == -120,
                            "Physical mouse down is always -120 regardless of host scroll settings")
                 let gesture = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
                                       wheel1: 1, wheel2: 0, wheel3: 0)!
                 gesture.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
                 gesture.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0.5)
                 _ = router.route(gesture, type: .scrollWheel)
-                try expect(records.last?.b == 60, "Continuous trackpad motion keeps its natural direction")
+                try expect(records.last?.flags == 0 && records.last?.b == 60, "Continuous trackpad motion keeps its natural direction")
             }
         }
         try expect(records.allSatisfy { $0.generation == 77 && $0.epoch == 3 }, "Every input carries its lease")
@@ -1318,9 +1318,13 @@ private extension KeyArcTests {
         let injection = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
         injection.setIntegerValueField(.eventSourceUserData, value: SyntheticEvent.kvmTag)
         try expect(router.route(injection, type: .keyDown) === injection, "Injected events remain untouched")
-        let injected = router.samples()!.first!
-        try expect(injected.decision == .marked && InputOrigin.classify(injected.source, keyboard: true,
-                   sharing: false, acceleration: nil) == .injected, "Injection is observed without feedback")
+        try expect(router.samples()?.isEmpty == true, "A tag alone cannot manufacture receiver history")
+        let localEvent = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
+        SyntheticEvent.mark(localEvent)
+        _ = router.route(localEvent, type: .keyDown)
+        guard let local = router.samples()?.first else { throw TestFailure(message: "Local synthesis was not observed") }
+        try expect(local.decision == .marked && InputOrigin.classify(local.source, keyboard: true,
+                   sharing: false, acceleration: nil) == .local, "Local synthesis remains independently observable")
         settings.gestures = true
         settings.excludedFrontmostApp = false
         settings.gestureActions = try GestureDocument(text: #"[{"gesture":"R","name":"Quiet","media":"MUTE"}]"#,

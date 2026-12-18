@@ -31,8 +31,10 @@ enum {
 
 /* Keyboard a/b are usage page/usage ID; flags are up=0/down=1/repeat=2.
  * Button a is 1..5, b is zero, flags are up=0/down=1. Move and wheel a/b
- * are the two signed axes with flags zero. Epoch and generation identify
- * exactly one capture lease. */
+ * are the two signed axes. Move has flags zero. Wheel uses 120 units per
+ * notch with flags=0 for unclassified or continuous scrolling, flags=1
+ * for a confirmed mouse wheel. Other wheel flags are invalid. Epoch and
+ * generation identify exactly one capture lease. */
 typedef struct {
     uint64_t generation;
     uint32_t epoch;
