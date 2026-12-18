@@ -12,6 +12,9 @@ enum KVMTests {
         try topology()
         try arrangedTopology()
         try savedRouting()
+        try deviceControls()
+        try pairingPrompt()
+        try editorCloseReadiness()
         try check(UniversalControl.matches("UniversalControl") && !UniversalControl.matches("USB") &&
                   !UniversalControl.matches(nil), "Only Universal Control HID transport signals active input")
         try check(UniversalControl.isMac(["platform": "macos", "name": "Desk"]) &&
@@ -53,6 +56,81 @@ enum KVMTests {
 
     static func check(_ test: @autoclosure () -> Bool, _ message: String) throws {
         guard test() else { throw Failure(message: message) }
+    }
+
+    static func pairingPrompt() throws {
+        let resource = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/en.json")
+        let english = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: resource))
+        let data = Data(#"""
+        {"id":"aaaaaaaa-0000-4000-8000-000000000001","incoming":true,"direction":"both",
+         "peerName":"Desk {3}","address":"192.0.2.1:47823","peerFingerprint":"AAAA","localFingerprint":"BBBB"}
+        """#.utf8)
+        let prompt = try JSONDecoder().decode(KVMController.Prompt.self, from: data)
+        let zh = prompt.details { $0 }
+        let en = prompt.details { english[$0] ?? $0 }
+        try check(zh.contains("Desk {3}（192.0.2.1:47823）\n对方指纹 AAAA\n本机指纹 BBBB") &&
+                  zh.contains("双方当前角色和开关") && !zh.contains("双方均可控制对方"),
+                  "Pairing establishes identity, not permanent control in both directions")
+        try check(en.contains("Desk {3} (192.0.2.1:47823)\nPeer fingerprint AAAA\nLocal fingerprint BBBB") &&
+                  en.contains("current roles and switches") && english["配对请求"] == "Pairing request" &&
+                  english["允许"] == "Allow" && english["拒绝"] == "Deny",
+                  "The English native prompt uses the same identity and control policy as the Web editor")
+        print("PASS native bilingual pairing, both fingerprints and live role/switch policy")
+    }
+
+    static func editorCloseReadiness() throws {
+        var scheduled: [(DispatchTimeInterval, DispatchWorkItem)] = []
+        var probes: [(Bool?) -> Void] = []
+        var closed = 0
+        func gate(_ sharing: Bool = true) -> EditorCloseGate {
+            EditorCloseGate(build: AppBuild(info: ["deviceSharing": sharing])) { scheduled.append(($0, $1)) }
+        }
+        func request(_ gate: EditorCloseGate) -> Bool {
+            gate.shouldClose(probe: { probes.append($0) }, close: { closed += 1 })
+        }
+        try check(request(gate(false)) && probes.isEmpty && scheduled.isEmpty,
+                  "Default builds never probe or delay settings close")
+        let saving = gate()
+        try check(!request(saving) && !request(saving) && probes.count == 1 && scheduled.count == 1 &&
+                  scheduled[0].0 == .milliseconds(2500), "Repeated closes share an independent deadline and one probe")
+        let deadline = scheduled.removeFirst().1
+        for _ in 0..<2 {
+            probes.removeFirst()(false)
+            try check(closed == 0 && scheduled.count == 1 && scheduled[0].0 == .milliseconds(60),
+                      "An in-flight save or conflict replay must keep the editor alive")
+            scheduled.removeFirst().1.perform()
+        }
+        probes.removeFirst()(true)
+        try check(closed == 1 && deadline.isCancelled, "Only the final completion closes the window")
+
+        let reopened = gate()
+        _ = request(reopened)
+        let stale = probes.removeFirst()
+        reopened.cancel()
+        try check(scheduled.removeFirst().1.isCancelled && !request(reopened), "Reopening retires old close work")
+        stale(true)
+        try check(closed == 1, "An old document callback cannot close a reopened window")
+        scheduled.removeFirst().1.perform()
+        probes.removeFirst()(false)
+        try check(closed == 2 && scheduled.isEmpty, "An unresponsive script times out once and late replies do nothing")
+
+        let missing = gate()
+        _ = request(missing)
+        probes.removeFirst()(nil)
+        try check(closed == 3 && scheduled.removeFirst().1.isCancelled, "Missing or failed script allows closure")
+        let failed = gate()
+        _ = request(failed)
+        failed.documentEnded()
+        probes.removeFirst()(true)
+        try check(closed == 4 && scheduled.removeFirst().1.isCancelled, "Web process loss completes once")
+        let quitting = gate()
+        _ = request(quitting)
+        probes.removeFirst()(false)
+        quitting.terminate()
+        try check(request(quitting) && scheduled.count == 2 && scheduled.allSatisfy { $0.1.isCancelled } &&
+                  probes.isEmpty && closed == 4, "Explicit quit bypasses the wait and cancels all pending work")
+        print("PASS bounded editor close, save replay, reentry, reopen, timeout, script loss, quit and default bypass")
     }
 
     static func identity(_ root: URL) throws {
@@ -182,7 +260,8 @@ enum KVMTests {
 
     static func savedRouting() throws {
         let router = InputRouter(testing: true)
-        let controller = KVMController(router: router) { _ in }
+        let cursor = MockCursor()
+        let controller = KVMController(router: router, cursorBackend: cursor) { _ in }
         let screen = KVMTopology.Display(id: 7, rect: CGRect(x: 0, y: 0, width: 1920, height: 1080), stableID: "mini")
         let book = "aaaaaaaa-0000-4000-8000-000000000001"
         let win = "aaaaaaaa-0000-4000-8000-000000000002"
@@ -191,15 +270,18 @@ enum KVMTests {
              "toSide": entry, "toSpan": [0, 65535], "bidirectional": true]
         }
         let links = [link(win, "left", "right"), link(book, "bottom", "top")]
-        func save(_ revision: UInt64, _ peers: [String], _ links: [[String: Any]], online: [String]) {
+        let records = [book: ["outboundControl": false], win: ["enabled": true]]
+        func save(_ revision: UInt64, _ peers: [String], _ links: [[String: Any]], online: [String],
+                  role: String = "controller", emergency: Int = 44) {
             let config: [String: Any] = [
-                "revision": revision, "role": "controller", "devices": [String: Any](), "listenPort": 47823,
-                "hotkeys": ["return": ["mods": ["control", "option", "command"], "hid": 41], "switch": [:]],
+                "revision": revision, "role": role, "devices": [String: Any](), "listenPort": 47823,
+                "hotkeys": ["return": ["mods": ["control", "option", "command"], "hid": emergency], "switch": [:]],
                 "edge": ["side": "left", "enabled": true, "resistance": true, "dwellMs": 120, "pushDp": 8, "cornerDp": 24],
                 "topology": ["remoteNodes": peers.map { ["id": "peer:" + $0] }, "links": links],
             ]
             let ready = Dictionary(uniqueKeysWithValues: online.map { ($0, ["peerReady": true]) })
-            controller.simulateSavedConfig(config, display: screen, snapshot: ["edgePeerId": book, "devices": ready])
+            controller.simulateSavedConfig(config, display: screen, snapshot: ["edgePeerId": book, "devices": ready],
+                                           trusted: records)
         }
         func target(_ x: CGFloat, _ y: CGFloat) -> String? {
             let current = router.installedSwitching
@@ -215,7 +297,65 @@ enum KVMTests {
         save(4, [book], [], online: [book])
         try check(router.installedSwitching.revision == 4 && router.installedSwitching.edgePeer == nil &&
                   target(0, 540) == nil, "Remote nodes alone disable fallback")
-        print("PASS layout adoption immediately replaces legacy routing on the input thread")
+        save(3, [book, win], links, online: [book, win])
+        try check(router.installedSwitching.revision == 4 && target(0, 540) == nil,
+                  "An older autosave response cannot roll back revision 4")
+        save(5, [book, win], links, online: [book, win], role: "receiver")
+        try check(target(960, 1079) == nil, "Receiver role retires capture routes")
+        save(6, [book, win], links, online: [book, win], role: "both", emergency: 41)
+        try check(target(960, 1079) == book && router.installedSwitching.emergency?.hid == 41,
+                  "Changing roles keeps paired routes and an existing custom emergency key")
+        controller.simulateCaptureTarget(book)
+        controller.simulateDisable(win, request: 7)
+        try check(target(0, 540) == nil && target(960, 1079) == book && !cursor.calls.contains("associate"),
+                  "Disabling an unrelated device leaves the current capture alone")
+        controller.simulateDeviceReply(records, request: 6)
+        try check(target(0, 540) == nil, "A delayed devices reply cannot reopen a disabled edge")
+        controller.simulateDisable(book, request: 8)
+        try check(target(960, 1079) == nil && cursor.calls.suffix(2) == ["associate", "show:7"],
+                  "Disabling the active controller target restores cursor ownership")
+        controller.simulateDeviceReply(records, request: 9)
+        try check(target(960, 1079) == book, "Re-enabling restores an unchanged paired layout")
+        save(7, [], [], online: [book])
+        controller.simulateDisable(book, request: 10)
+        try check(router.installedSwitching.edgePeer == nil, "Legacy edge cannot bypass a disabled peer")
+        print("PASS layout adoption, revision order, role changes, disabled edges, capture cleanup and re-enable")
+    }
+
+    static func deviceControls() throws {
+        let id = UUID().uuidString.lowercased()
+        let other = UUID().uuidString.lowercased()
+        let emergency = KVMController.defaultEmergency
+        try check(emergency.hid == 0x2c && emergency.macKey == 49 &&
+                  emergency.flags == [.maskCommand, .maskAlternate, .maskControl],
+                  "Default emergency binding is Control-Option-Command-Space")
+        let legacy: [String: Any] = ["displayName": "Desk", "inboundControl": false, "outboundControl": false]
+        var disabled = legacy
+        disabled["enabled"] = false
+        try check(SharingMenu.deviceEnabled(legacy) && !SharingMenu.deviceEnabled(disabled) &&
+                  !SharingMenu.deviceEnabled(nil) && SharingMenu.deviceEnabled(["enabled": 0]),
+                  "Only an explicit boolean false disables a paired device")
+        let hotkey = InputRouter.Hotkey(mods: ["option"], hid: 4)
+        let keys = [id: hotkey, other: hotkey, "local": emergency]
+        let bindings = KVMController.targetShortcuts(keys, enabled: true, coreAvailable: true,
+                                                     trusted: [id: disabled, other: legacy])
+        try check(Set(bindings.map(\.0)) == [other, "local"] && keys.count == 3,
+                  "A disabled hotkey cannot switch, without deleting the mapping or the local return")
+        try check(KVMController.editorActions.contains("kvm.setDeviceEnabled"), "Device switch is public")
+        for value in [true, false] {
+            let body: [String: Any] = ["action": "kvm.setDeviceEnabled", "target": id.uppercased(), "enabled": value]
+            let request = KVMController.DeviceChange(body)?.request
+            try check(request?.count == 3 && request?["cmd"] as? String == "set_device_enabled" &&
+                      request?["peer"] as? String == id && request?["enabled"] as? Bool == value,
+                      "Use the core command, canonical peer UUID and exact Boolean")
+        }
+        for invalid in [0, 1, "false", NSNull()] as [Any] {
+            try check(KVMController.DeviceChange(["target": id, "enabled": invalid]) == nil,
+                      "Reject non-boolean device switches")
+        }
+        try check(KVMController.DeviceChange(["target": "local", "enabled": true]) == nil &&
+                  KVMController.DeviceChange(["target": id]) == nil, "Reject non-peer and incomplete requests")
+        print("PASS device bridge, paired role compatibility, disabled shortcuts, emergency Space")
     }
 
     static func arrangedTopology() throws {
@@ -324,7 +464,7 @@ enum KVMTests {
             var patch: [String: Any] = ["windowsPointer": ["id": id, "percent": percent]]
             if mixed { patch["role"] = "controller" }
             return store.save(patch, revision: revision, config: config,
-                              trusted: [id: ["outboundControl": allowed]],
+                              trusted: [id: ["outboundControl": false, "enabled": allowed]],
                               states: [id: ["session": "ready", "platform": platform]])
         }
         try check(store.values.isEmpty && save(125) == nil && save(400, id: other) == nil,
@@ -497,7 +637,23 @@ enum KVMTests {
         try check(focus.consumeReopen(now: 11000, panelOpen: false, senderPID: getpid()) &&
                   !focus.consumeReopen(now: 11001, panelOpen: false, senderPID: getpid()),
                   "A self-sent reopen delayed beyond the fallback window consumes exactly one ticket")
-        print("PASS one-shot reopen and focus return after cancellation, newer requests, user changes and lock")
+        try check(CaptureFocus.shouldParkEditor(visible: true, miniaturized: false, active: false) &&
+                  !CaptureFocus.shouldParkEditor(visible: false, miniaturized: false, active: false) &&
+                  !CaptureFocus.shouldParkEditor(visible: true, miniaturized: true, active: false) &&
+                  !CaptureFocus.shouldParkEditor(visible: true, miniaturized: false, active: true),
+                  "Only background capture parks an existing visible editor")
+        focus.begin(8, deadline: 13000, now: 12000)
+        focus.activated()
+        try check(focus.shouldReturn(8, now: 15000, ownsFocus: true, late: false) &&
+                  !focus.canRestoreEditor(panelOpen: false, active: true, frontmost: true) &&
+                  focus.canRestoreEditor(panelOpen: false, active: false, frontmost: false),
+                  "Stopping a long capture returns focus before ordering the prior editor behind the user app")
+        focus.begin(9, deadline: 17000, now: 16000)
+        focus.activated()
+        try check(!focus.shouldReturn(9, now: 16500, ownsFocus: false, late: false) &&
+                  focus.canRestoreEditor(panelOpen: false, active: false, frontmost: false),
+                  "Stopping after a manual app switch restores editor ordering without stealing focus")
+        print("PASS focus and editor return on stop, cancellation, user changes and lock")
     }
 
     static func reopenOrdering() throws {
@@ -536,7 +692,17 @@ enum KVMTests {
         let anonymous = (1...100).filter { _ in consume(nil, at: 13001) }.count
         try check(anonymous == 32 && (1...100).allSatisfy { _ in consume(own, at: 13002) } &&
                   !consume(own, at: 13003), "Bound anonymous storage without losing verified self-open counts")
-        print("PASS overlapping reopen deadlines, external sender, anonymous fallback and delayed self events")
+        focus.begin(201, deadline: 20100, now: 20000)
+        try check(!focus.canRestoreEditor(panelOpen: false, active: false, frontmost: false) &&
+                  focus.consumeReopen(now: 23000, panelOpen: false, senderPID: external, tagged: true) &&
+                  !focus.consumeReopen(now: 23001, panelOpen: false, senderPID: external),
+                  "A delayed LaunchServices proxy is distinct from an explicit user reopen")
+        try check(!focus.canRestoreEditor(panelOpen: true, active: false, frontmost: false) &&
+                  !focus.canRestoreEditor(panelOpen: false, active: true, frontmost: false) &&
+                  !focus.canRestoreEditor(panelOpen: false, active: false, frontmost: true) &&
+                  focus.canRestoreEditor(panelOpen: false, active: false, frontmost: false),
+                  "Only restore the previously open editor behind the returned application")
+        print("PASS overlapping, proxied and explicit reopen, late self events and editor restoration")
     }
 
     static func cursor() throws {
@@ -762,7 +928,8 @@ enum KVMTests {
 
         for (enabled, coreAvailable) in [(false, true), (true, false)] {
             router.setSwitching(.init(emergency: emergency, shortcuts: KVMController.targetShortcuts(
-                [peer.uuidString: device], enabled: enabled, coreAvailable: coreAvailable))) { intents.append($0) }
+                [peer.uuidString: device], enabled: enabled, coreAvailable: coreAvailable,
+                trusted: [peer.uuidString.lowercased(): [:]]))) { intents.append($0) }
             let down = key(device, true)
             let up = key(device, false)
             try check(router.route(down, type: .keyDown) === down && router.route(up, type: .keyUp) === up &&
@@ -1108,6 +1275,17 @@ enum KVMTests {
                   "Immediate recovery permits old Ups but never a new Down under the stale lease")
         step(7, generation: 0)
 
+        let peer = UUID().uuidString.lowercased()
+        host.simulateDeviceReply([peer: ["enabled": true]], request: 1)
+        step(1)
+        step(7)
+        step(4, 8)
+        let count = posted.count
+        host.simulateDisable(peer, request: 2, state: ["mode": "receiving", "peer": peer, "generation": UInt64(7)])
+        step(4, 5)
+        step(7, generation: 0)
+        try check(!injector.hasLease && posted.count == count + 1 && posted.last?.type == .keyUp,
+                  "Disabling a live receiver issues one Up and rejects late Downs")
         sharing = false
         _ = refresh(5100)
         settings.keyboard = true

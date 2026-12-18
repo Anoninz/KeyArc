@@ -414,17 +414,18 @@ fn configuration_and_trust_are_validated_before_replace() {
         (120, 8, 24)
     );
     assert_eq!(std::hint::black_box(EDGE_COOLDOWN_MS), 250);
-    assert_eq!(config.hotkeys.emergency.hid, 0x29);
+    assert_eq!(config.hotkeys.emergency.hid, 0x2c);
     assert_eq!(
         serde_json::to_value(&config.hotkeys.emergency.mods).unwrap(),
-        serde_json::json!([
-            "control",
-            "option",
-            if cfg!(windows) { "shift" } else { "command" }
-        ])
+        serde_json::json!(["control", "option", "command"])
     );
     config.save(&config_path).unwrap();
     assert_eq!(Config::load(&config_path).unwrap(), config);
+    let mut custom = config.clone();
+    custom.hotkeys.emergency.hid = 0x29;
+    custom.save(&config_path).unwrap();
+    assert_eq!(Config::load(&config_path).unwrap(), custom);
+    config.save(&config_path).unwrap();
     let invalid = Config {
         listen_port: 0,
         ..config.clone()
@@ -685,6 +686,18 @@ fn ffi_hosted_options_use_real_config_and_trust_paths() {
             devices["trusted"][peer.id().to_string()]["leafSha256"],
             peer.fingerprint().to_string()
         );
+        let toggle = |enabled: bool| {
+            serde_json::to_vec(&serde_json::json!({
+                "cmd":"set_device_enabled", "peer": peer.id(), "enabled": enabled
+            }))
+            .unwrap()
+        };
+        assert_eq!(request(14, &toggle(false), 102), "ok");
+        assert!(!trust.load().unwrap()[&peer.id()].enabled);
+        let disabled = request(15, br#"{"cmd":"devices"}"#, 103);
+        assert_eq!(disabled["trusted"][peer.id().to_string()]["enabled"], false);
+        assert_eq!(request(16, &toggle(true), 102), "ok");
+        assert!(trust.load().unwrap()[&peer.id()].enabled);
         assert_eq!(request(11, br#"{"cmd":"enable"}"#, 102), "ok");
         assert!(Config::load(&config_path).unwrap().enabled);
         let forget =

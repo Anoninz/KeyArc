@@ -59,7 +59,7 @@ struct WindowsPointerPreferences {
               pointer.count == 2, let id = pointer["id"] as? String, UUID(uuidString: id) != nil,
               let percent = Self.validPercent(pointer["percent"]) else { return "请求参数无效" }
         guard let role = config["role"] as? String, ["controller", "both"].contains(role),
-              trusted[id]?["outboundControl"] as? Bool == true,
+              SharingMenu.deviceEnabled(trusted[id]),
               states[id]?["session"] as? String == "ready",
               states[id]?["platform"] as? String == "windows" else { return "设备离线、忙碌或设置已变化" }
         var next = values
@@ -79,8 +79,14 @@ final class KVMController {
     private var showingReturnCue = false
     // Main-thread AppKit callbacks. Never wait for the control queue here.
     func consumeCaptureReopen() -> Bool { captureWindow.consumeReopen() }
+    func setCaptureEditor(_ editor: NSWindow?, restored: @escaping () -> Void = {}) {
+        captureWindow.setEditor(editor, restored: restored)
+    }
+    func backgrounded() { captureWindow.restoreEditorIfPossible() }
     func frontmostChanged(_ app: NSRunningApplication) { captureWindow.frontmostChanged(app) }
     func returnLateActivation() { captureWindow.returnLateActivation() }
+
+    static let defaultEmergency = InputRouter.Hotkey(mods: ["control", "option", "command"], hid: 0x2c)
 
     private struct Settings: Decodable {
         struct Keys: Decodable {
@@ -98,7 +104,7 @@ final class KVMController {
         var controls: Bool { role != "receiver" }
         var receives: Bool { role != "controller" }
         var edge = KVMEdgePressure.Settings()
-        var hotkeys = Keys(emergency: .init(mods: ["control", "option", "command"], hid: 0x29), targets: [:])
+        var hotkeys = Keys(emergency: KVMController.defaultEmergency, targets: [:])
         var devices: [String: Device] = [:]
         var listenPort: UInt16 = 47823
     }
@@ -124,13 +130,25 @@ final class KVMController {
         var coreSucceeded = false
     }
 
-    private struct Prompt: Decodable {
+    struct Prompt: Decodable {
         let id: UUID
         let peerName: String
+        let address: String?
         let peerFingerprint: String
         let localFingerprint: String
-        let direction: String
         let incoming: Bool
+
+        func details(localize: (String) -> String = L) -> String {
+            // Translate the template first. Insert the untrusted display name
+            // last so placeholders in it cannot alter the fingerprint lines.
+            let identity = localize("{0}（{1}） · 对方指纹 {2} · 本机指纹 {3}")
+                .replacingOccurrences(of: " · ", with: "\n")
+                .replacingOccurrences(of: "{3}", with: localFingerprint)
+                .replacingOccurrences(of: "{2}", with: peerFingerprint)
+                .replacingOccurrences(of: "{1}", with: address ?? "—")
+                .replacingOccurrences(of: "{0}", with: peerName)
+            return identity + "\n\n" + localize("确认指纹并信任设备后，控制方向随双方当前角色和开关变化。")
+        }
     }
 
     private let router: InputRouter
@@ -191,6 +209,7 @@ final class KVMController {
     private var retryRestore: UInt64 = 0
     private var snapshot: [String: Any] = [:]
     private var devices: [String: Any] = [:]
+    private var devicesRequest: UInt64 = 0
     private var settings = Settings()
     private var lastError: String?
     private var identityError: String?
@@ -271,7 +290,7 @@ final class KVMController {
     static let editorActions: Set<String> = [
         "kvm.state", "kvm.enable", "kvm.disable", "kvm.pair", "kvm.allow", "kvm.deny",
         "kvm.forget", "kvm.switch", "kvm.return", "kvm.saveSettings", "kvm.saveLayout", "kvm.doctor",
-        "kvm.recheck",
+        "kvm.recheck", "kvm.setDeviceEnabled",
     ]
 
     var onViewState: ([String: Any]) -> Void = { _ in }
@@ -281,6 +300,19 @@ final class KVMController {
     private var lastViewData: Data?
     private var editorRequests: [UInt64: (String?) -> Void] = [:]
     private var configRequests: [UInt64: (String?) -> Void] = [:]
+
+    struct DeviceChange {
+        let peer: String
+        let enabled: Bool
+        var request: [String: Any] { ["cmd": "set_device_enabled", "peer": peer, "enabled": enabled] }
+
+        init?(_ body: [String: Any]) {
+            guard let target = body["target"] as? String, let id = UUID(uuidString: target),
+                  let value = body["enabled"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+            peer = id.uuidString.lowercased()
+            enabled = value.boolValue
+        }
+    }
 
     func editorRequest(_ body: [String: Any], source: String = "editor", reply: @escaping (String?) -> Void) {
         guard let action = body["action"] as? String, Self.editorActions.contains(action) else {
@@ -323,6 +355,19 @@ final class KVMController {
                     return
                 }
                 submitEditor(["cmd": "approve", "id": id.uuidString, "allow": command == "allow"], callback)
+            case "setDeviceEnabled":
+                guard let change = DeviceChange(body) else { callback("请求参数无效"); return }
+                guard trusted[change.peer] != nil else { callback("设备未授权或配对被拒绝"); return }
+                let commandID = sequence &+ 1
+                let submitted = submitEditor(change.request) { [weak self] error in
+                    guard let self else { return }
+                    self.devicesAt = 0
+                    let current = self.trusted[change.peer]
+                    let confirmed = self.devicesRequest > commandID && current != nil
+                        && SharingMenu.deviceEnabled(current) == change.enabled
+                    callback(error ?? (confirmed ? nil : "设置已变化，请刷新后重试"))
+                }
+                if let submitted, !change.enabled { suppressDevice(change.peer, request: submitted) }
             case "forget":
                 guard let target = body["target"] as? String, let id = UUID(uuidString: target) else {
                     callback("请求参数无效")
@@ -371,12 +416,47 @@ final class KVMController {
             ?? "无法保存设备共享设置"
     }
 
-    private func submitEditor(_ request: [String: Any], _ callback: @escaping (String?) -> Void) {
-        guard editorRequests.count < 16, let id = send(request) else { callback("设备共享不可用"); return }
+    @discardableResult
+    private func submitEditor(_ request: [String: Any], _ callback: @escaping (String?) -> Void) -> UInt64? {
+        guard editorRequests.count < 16, let id = send(request) else { callback("设备共享不可用"); return nil }
         editorRequests[id] = callback
         queue.asyncAfter(deadline: .now() + .seconds(4)) { [weak self] in
             self?.editorRequests.removeValue(forKey: id)?("请求已超时")
         }
+        return id
+    }
+
+    // Fence snapshots queued before the command. Re-enable only from an
+    // authoritative devices reply, including after a failed storage write.
+    private func suppressDevice(_ peer: String, request: UInt64) {
+        devicesRequest = request
+        var records = trusted
+        records[peer]?["enabled"] = false
+        devices["trusted"] = records
+        if requestedSwitch?.intent.target == peer || capture?.target == peer {
+            invalidate()
+            revoke()
+        }
+        if snapshot["mode"] as? String == "receiving", snapshot["peer"] as? String == peer,
+           let generation = snapshot["generation"] as? UInt64 {
+            injector.releaseIfCurrent(generation, canPost: canRelease)
+            updateReturnCue()
+        }
+        nextStatus = 0
+        updateSwitching()
+        publishKVM()
+    }
+
+    private func adoptDevices(_ state: [String: Any], request: UInt64) {
+        guard request > devicesRequest else { return }
+        devicesRequest = request
+        devices = state
+        knownMacs.formIntersection(trusted.keys)
+        for peer in discovered where UniversalControl.isMac(peer) {
+            if let id = peer["id"] as? String, trusted[id] != nil { knownMacs.insert(id) }
+        }
+        updateSwitching()
+        publishKVM()
     }
 
     private func diagnostics() -> [String: Any] {
@@ -404,6 +484,9 @@ final class KVMController {
     }
 
     private func publishKVM() {
+        #if KVM_TESTS
+        if simulatedPrimary != nil { return } // No AppKit, permissions or physical display queries.
+        #endif
         var config = editorConfig
         if !config.isEmpty { config["enabled"] = enabled }
         let live = status()
@@ -436,9 +519,10 @@ final class KVMController {
     }
 
     private func adoptConfig(_ value: [String: Any]) {
-        guard let config = value["config"] as? [String: Any] else { return }
+        guard let config = value["config"] as? [String: Any], let revision = config["revision"] as? UInt64,
+              revision >= (editorConfig["revision"] as? UInt64 ?? 0) else { return }
         editorPair = value["pendingPair"] as? [String: Any]
-        guard config["revision"] as? UInt64 != editorConfig["revision"] as? UInt64,
+        guard revision != editorConfig["revision"] as? UInt64,
               let json = try? JSONSerialization.data(withJSONObject: config),
               let next = try? JSONDecoder().decode(Settings.self, from: json) else { publishKVM(); return }
         editorConfig = config
@@ -454,6 +538,9 @@ final class KVMController {
             let key = next.hotkeys.emergency
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                #if KVM_TESTS
+                if self.simulatedPrimary != nil { return }
+                #endif
                 self.registerEmergency(key)
                 self.queue.async { self.publishKVM() }
             }
@@ -471,9 +558,11 @@ final class KVMController {
 
     #if KVM_TESTS
     private var simulatingReceiver = false
+    private var simulatedPrimary: CGDirectDisplayID?
 
     func simulateReceiver(display: KVMTopology.Display) {
         simulatingReceiver = true
+        simulatedPrimary = display.id
         enabled = true
         settings.role = "receiver"
         settings.preferredReceiveDisplayId = display.stableID
@@ -534,6 +623,7 @@ final class KVMController {
         attempt["rollback"] = "restored"
         let offline = latestSwitch?.fields ?? [:]
         enabled = true
+        devices = ["trusted": ["c": [String: Any]()]]
         // No display topology installed. This must fail before sending any command.
         _ = switchTo(.init(target: "c", seam: nil, position: 0, displayGeneration: 1), source: "menu")
         completed(42, result: "ok")
@@ -545,13 +635,34 @@ final class KVMController {
         return status()
     }
 
-    func simulateSavedConfig(_ config: [String: Any], display: KVMTopology.Display, snapshot: [String: Any]) {
+    func simulateSavedConfig(_ config: [String: Any], display: KVMTopology.Display, snapshot: [String: Any],
+                             trusted: [String: [String: Any]]) {
+        simulatedPrimary = display.id
+        devices = ["trusted": trusted]
         self.snapshot = snapshot
         topology = KVMTopology(displays: [display], side: .left, corners: 24)
         topologyGeneration = displayGeneration.load(ordering: .acquiring)
         enabled = true
         lastReady = true
         adoptConfig(["config": config])
+    }
+
+    func simulateDeviceReply(_ records: [String: [String: Any]], request: UInt64) {
+        precondition(simulatedPrimary != nil)
+        adoptDevices(["trusted": records], request: request)
+    }
+
+    func simulateDisable(_ peer: String, request: UInt64, state: [String: Any]? = nil) {
+        precondition(simulatedPrimary != nil)
+        if let state { snapshot = state }
+        suppressDevice(peer, request: request)
+    }
+
+    func simulateCaptureTarget(_ peer: String) {
+        precondition(cursor.acquire(display: simulatedPrimary!))
+        cursor.commit()
+        capture = Capture(lease: .init(generation: 1, epoch: 1), actionID: 1, token: 0, switchID: nil,
+                          afterRequest: 0, deadline: .max, target: peer, entry: .zero, seam: nil)
     }
     #endif
 
@@ -850,9 +961,9 @@ final class KVMController {
             }
         }
         let point = target.flatMap { live.project($0) } ?? capture.flatMap { state -> CGPoint? in
-            live.returnPoint(entry: state.entry, seam: state.seam, position: position, primary: CGMainDisplayID())
+            live.returnPoint(entry: state.entry, seam: state.seam, position: position, primary: primaryDisplay)
         }
-        let ok = cursor.restore(point: point, fallbackDisplay: CGMainDisplayID(), validDisplays: Set(live.displays.map(\.id)))
+        let ok = cursor.restore(point: point, fallbackDisplay: primaryDisplay, validDisplays: Set(live.displays.map(\.id)))
         if capture != nil {
             attempt["rollback"] = ok ? "restored" : cursor.owner == .local ? "warpFailed" : "retrying"
             if attempt["quartz"] != nil { attempt["quartz"] = cursor.results }
@@ -922,8 +1033,18 @@ final class KVMController {
         updateSwitching()
     }
 
+    private var primaryDisplay: CGDirectDisplayID {
+        #if KVM_TESTS
+        if let simulatedPrimary { return simulatedPrimary }
+        #endif
+        return CGMainDisplayID()
+    }
+
     private func readTopology() {
         let generation = displayGeneration.load(ordering: .acquiring)
+        #if KVM_TESTS
+        if simulatedPrimary != nil { topologyGeneration = generation; return }
+        #endif
         topology = KVMTopology.read(side: settings.edge.side, corners: settings.edge.cornerDp)
         topologyGeneration = generation
         displayPixelSizes = Dictionary(uniqueKeysWithValues: topology.displays.map { display in
@@ -940,26 +1061,36 @@ final class KVMController {
 
     private func readyPeers(_ state: [String: Any]) -> Set<String> {
         let peers = state["devices"] as? [String: [String: Any]] ?? [:]
-        return Set(peers.compactMap { id, peer in peer["peerReady"] as? Bool == true ? id : nil })
+        let records = trusted
+        return Set(peers.compactMap { id, peer in
+            peer["peerReady"] as? Bool == true && SharingMenu.deviceEnabled(records[id]) ? id : nil
+        })
     }
 
     static func targetShortcuts(_ configured: [String: InputRouter.Hotkey], enabled: Bool,
-                                coreAvailable: Bool) -> [(String, InputRouter.Hotkey)] {
+                                coreAvailable: Bool, trusted: [String: [String: Any]]) -> [(String, InputRouter.Hotkey)] {
         guard enabled && coreAvailable else { return [] }
-        return configured.map { ($0.key, $0.value) }
+        return configured.compactMap { id, key in
+            let peer = id.lowercased()
+            return peer == "local" || SharingMenu.deviceEnabled(trusted[peer]) ? (peer, key) : nil
+        }
     }
 
     private func updateSwitching() {
         let layout = settings.topology ?? KVMTopology.Layout()
         let legacy = layout.usesLegacyEdge
-        let peer = legacy ? snapshot["edgePeerId"] as? String : nil
-        let routes = enabled && lastReady && !legacy
-            ? topology.routes(layout, primary: CGMainDisplayID(), corners: settings.edge.cornerDp,
+        let canSwitch = enabled && lastReady && settings.controls
+        let peer = (snapshot["edgePeerId"] as? String).flatMap {
+            legacy && canSwitch && SharingMenu.deviceEnabled(trusted[$0]) ? $0 : nil
+        }
+        let routes = canSwitch && !legacy
+            ? topology.routes(layout, primary: primaryDisplay, corners: settings.edge.cornerDp,
                               ready: readyPeers(snapshot)) : []
         let switchingTopology = legacy ? topology : KVMTopology(displays: topology.displays, seams: routes.map(\.seam))
         let config = InputRouter.Switching(emergency: settings.hotkeys.emergency,
-            shortcuts: Self.targetShortcuts(settings.hotkeys.targets, enabled: enabled && settings.controls, coreAvailable: handle != nil),
-            edge: settings.edge, topology: switchingTopology, edgePeer: enabled && lastReady ? peer : nil, routes: routes,
+            shortcuts: Self.targetShortcuts(settings.hotkeys.targets, enabled: enabled && settings.controls,
+                                            coreAvailable: handle != nil, trusted: trusted),
+            edge: settings.edge, topology: switchingTopology, edgePeer: peer, routes: routes,
             names: trusted.mapValues { $0["displayName"] as? String ?? "" }.merging(
                 settings.devices.mapValues(\.alias).filter { !$0.value.isEmpty }, uniquingKeysWith: { _, alias in alias }),
             generation: topologyGeneration, revision: editorConfig["revision"] as? UInt64 ?? 0)
@@ -979,13 +1110,13 @@ final class KVMController {
 
     private var receiveDisplay: KVMTopology.Display? {
         topology.displays.first(where: { $0.stableID == settings.preferredReceiveDisplayId || String($0.id) == settings.preferredReceiveDisplayId })
-            ?? topology.displays.first(where: { $0.id == CGMainDisplayID() })
+            ?? topology.displays.first(where: { $0.id == primaryDisplay })
             ?? topology.displays.first
     }
 
     private var receiverAccessBlock: String? {
         #if KVM_TESTS
-        if simulatingReceiver { return nil }
+        if simulatedPrimary != nil { return nil }
         #endif
         if !hasCapturePermission { return "accessibility" }
         if IsSecureEventInputEnabled() { return "secureInput" }
@@ -1166,6 +1297,7 @@ final class KVMController {
 
     private func switchTo(_ intent: InputRouter.SwitchIntent, source: String) -> UInt64? {
         let report = beginSwitch(source: source, target: intent.target)
+        guard SharingMenu.deviceEnabled(trusted[intent.target]) else { report.reject("unauthorized"); return nil }
         if let pendingTarget = requestedSwitch?.intent.target ?? (cursor.owner == .remote ? nil : capture?.target),
            pendingTarget != intent.target {
             report.reject("targetChanged")
@@ -1249,10 +1381,14 @@ final class KVMController {
             if command == "switch" {
                 if let blocker = captureBlock { reject(7, blocker); return }
                 guard let match else { reject(2, "unknownTarget"); return }
-                guard trusted[match] != nil else { reject(4, "unauthorized"); return }
+                guard SharingMenu.deviceEnabled(trusted[match]) else { reject(4, "unauthorized"); return }
                 targetPeer = match
                 coreID = switchTo(.init(target: match, seam: nil, position: 0, displayGeneration: topologyGeneration), source: source)
             } else {
+                if let match, let record = trusted[match], !SharingMenu.deviceEnabled(record) {
+                    reject(4, "unauthorized")
+                    return
+                }
                 let configured = match.flatMap { settings.devices[$0]?.manualEndpoints.first }
                 let address = match.flatMap { id in
                     discovered.first { ($0["id"] as? String)?.lowercased() == id }?["addresses"] as? [String]
@@ -1423,15 +1559,9 @@ final class KVMController {
                         adoptConfig(state)
                         configRequests.removeValue(forKey: action.request_id)?(nil)
                     } else if state["trusted"] != nil {
-                        devices = state
-                        knownMacs.formIntersection(trusted.keys)
-                        for peer in discovered where UniversalControl.isMac(peer) {
-                            if let id = peer["id"] as? String, trusted[id] != nil { knownMacs.insert(id) }
-                        }
-                        updateSwitching()
-                        publishKVM()
+                        adoptDevices(state, request: action.request_id)
                         if pending[action.request_id] != nil {
-                            var data = state
+                            var data = devices
                             data["aliases"] = settings.devices.mapValues(\.alias)
                             data["onlineDeviceId"] = snapshot["peerId"] ?? NSNull()
                             complete(action.request_id, 0, data: data)
@@ -1445,16 +1575,19 @@ final class KVMController {
 
     private func completed(_ id: UInt64, result: String) {
         if let callback = editorRequests.removeValue(forKey: id) {
-            if result == "ok" {
+            if result == "ok" || result == "busy" {
+                // Deliver the latest revision before WebKit retries a conflicting layout.
                 _ = send(["cmd": "devices"])
                 guard let refresh = send(["cmd": "settings"]) else { callback("设备共享不可用"); return }
-                configRequests[refresh] = callback
+                configRequests[refresh] = { error in
+                    callback(error ?? (result == "busy" ? "设置已变化，请刷新后重试" : nil))
+                }
                 queue.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
                     self?.configRequests.removeValue(forKey: refresh)?("请求已超时")
                 }
             } else {
                 callback(result == "invalid" ? "设置冲突或配对请求已结束" :
-                    (result == "busy" ? "设置已变化，请刷新后重试" : "无法保存设备共享设置"))
+                    (result == "unauthorized" ? "设备未授权或配对被拒绝" : "无法保存设备共享设置"))
             }
             return
         }
@@ -1595,7 +1728,7 @@ final class KVMController {
         report.fields.merge(["action": action.action_id, "generation": action.generation, "epoch": action.epoch,
                              "remainingMs": action.a, "budgetMs": budget, "result": "preparing",
                              "elapsedMs": now &- attemptStart]) { _, new in new }
-        guard !stopping, enabled, let target, captureReady, budget > 0,
+        guard !stopping, enabled, let target, SharingMenu.deviceEnabled(trusted[target]), captureReady, budget > 0,
               adjacent != nil || requestedSwitch?.revocation == rev,
               let point = CGEvent(source: nil)?.location,
               let display = topology.displays.first(where: { $0.rect.contains(point) }) ?? topology.displays.first else {
@@ -1689,12 +1822,10 @@ final class KVMController {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.showPairInEditor() else { return }
             let alert = NSAlert()
-            alert.messageText = "允许 \(prompt.peerName) 配对？"
-            let direction = ["both": "双方均可控制对方", "inbound": "对方可以控制本机",
-                             "outbound": "本机可以控制对方"][prompt.direction] ?? ""
-            alert.informativeText = "\(direction)\n对方指纹：\(prompt.peerFingerprint)\n本机指纹：\(prompt.localFingerprint)"
-            alert.addButton(withTitle: "允许")
-            alert.addButton(withTitle: "拒绝")
+            alert.messageText = L("配对请求")
+            alert.informativeText = prompt.details()
+            alert.addButton(withTitle: L("允许"))
+            alert.addButton(withTitle: L("拒绝"))
             self.panel = (prompt.id, alert.window)
             let response = alert.runModal()
             guard self.panel?.id == prompt.id else { return }
@@ -1817,10 +1948,10 @@ struct CaptureFocus {
         anonymousDeadlines.append(until)
     }
 
-    mutating func consumeReopen(now: UInt64, panelOpen: Bool, senderPID: pid_t?) -> Bool {
+    mutating func consumeReopen(now: UInt64, panelOpen: Bool, senderPID: pid_t?, tagged: Bool = false) -> Bool {
         anonymousDeadlines.removeAll { $0 <= now }
-        if let senderPID, senderPID > 0 {
-            if senderPID == getpid(), pendingSelf > 0 {
+        if tagged || (senderPID ?? 0) > 0 {
+            if (tagged || senderPID == getpid()), pendingSelf > 0 {
                 pendingSelf -= 1
                 // Attribute to the oldest open first. Its fallback may have
                 // expired or been used already. Keep newer fallbacks intact.
@@ -1831,9 +1962,19 @@ struct CaptureFocus {
             anonymousDeadlines.removeFirst()
             return true
         }
-        if panelOpen { return true }
+        if tagged || panelOpen { return true }
         returnAction = nil
         return false
+    }
+
+    // Keep the original editor out of AppKit's activation order until
+    // the capture and any late foreground return have both settled.
+    static func shouldParkEditor(visible: Bool, miniaturized: Bool, active: Bool) -> Bool {
+        visible && !miniaturized && !active
+    }
+
+    func canRestoreEditor(panelOpen: Bool, active: Bool, frontmost: Bool) -> Bool {
+        !panelOpen && returnAction == nil && !active && !frontmost
     }
 
     mutating func activated() { becameActive = true }
@@ -1862,6 +2003,10 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
     private(set) var actionID: UInt64?
     private var prior: NSRunningApplication?
     private var focus = CaptureFocus()
+    private static let captureKeyword: AEKeyword = 0x4B414350 // KACP
+    private weak var editor: NSWindow?
+    private weak var parkedEditor: NSWindow?
+    private var editorRestored: () -> Void = {}
     private var inactive = Set<String>()
     private var gate = ForegroundGate()
     private var activation = "notRequested"
@@ -1874,8 +2019,10 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
 
     func setSessionActive(_ active: Bool, source: String) {
         dispatchPrecondition(condition: .onQueue(.main))
-        if active { inactive.remove(source) }
-        else { inactive.insert(source); focus.relinquish(); prior = nil }
+        if active {
+            inactive.remove(source)
+            restoreEditorIfPossible()
+        } else { inactive.insert(source); focus.relinquish(); prior = nil }
     }
 
     private var sessionBlock: String? {
@@ -1884,12 +2031,32 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
             loginWindow: NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.loginwindow")
     }
 
+    func setEditor(_ editor: NSWindow?, restored: @escaping () -> Void) {
+        // A user request to show or close settings supersedes deferred work.
+        parkedEditor = nil
+        self.editor = editor
+        editorRestored = restored
+        if editor != nil { focus.relinquish(); prior = nil }
+    }
+
+    func restoreEditorIfPossible() {
+        guard inactive.isEmpty, let parkedEditor, editor === parkedEditor,
+              focus.canRestoreEditor(panelOpen: window != nil, active: NSApp.isActive, frontmost: frontmost) else { return }
+        self.parkedEditor = nil
+        guard !parkedEditor.isVisible, !parkedEditor.isMiniaturized else { return }
+        parkedEditor.order(.below, relativeTo: 0)
+        editorRestored()
+    }
+
     func consumeReopen() -> Bool {
-        let sender = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: keySenderPIDAttr)
-        return focus.consumeReopen(now: KVMIPC.now(), panelOpen: window != nil, senderPID: sender?.int32Value)
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let sender = event?.attributeDescriptor(forKeyword: keySenderPIDAttr)
+        let tagged = event?.paramDescriptor(forKeyword: Self.captureKeyword)?.booleanValue == true
+        return focus.consumeReopen(now: KVMIPC.now(), panelOpen: window != nil, senderPID: sender?.int32Value, tagged: tagged)
     }
 
     func frontmostChanged(_ app: NSRunningApplication) {
+        defer { restoreEditorIfPossible() }
         guard focus.returnAction != nil, app.processIdentifier != getpid(),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
               app.processIdentifier != prior?.processIdentifier else { return }
@@ -1908,6 +2075,7 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
     }
 
     private func restoreFocus(_ id: UInt64, late: Bool) {
+        defer { restoreEditorIfPossible() }
         guard focus.returnAction == id else { return }
         let owns = NSApp.isActive && frontmost && (!late || NSApp.keyWindow == nil) && sessionBlock == nil
         if focus.shouldReturn(id, now: KVMIPC.now(), ownsFocus: owns, late: late),
@@ -1940,11 +2108,13 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
             finish(reason, active: NSApp.isActive, key: false)
             self.current = nil
             self.lost = nil
+            restoreEditorIfPossible()
             return
         }
         let panel = Panel(contentRect: CGRect(x: 0, y: 0, width: 2, height: 2),
                           styleMask: [.borderless], backing: .buffered, defer: false)
         panel.level = .floating
+        panel.hasShadow = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.ignoresMouseEvents = true
@@ -1981,7 +2151,21 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
         cfg.allowsRunningApplicationSubstitution = false
         cfg.promptsUserIfNeeded = false
         cfg.addsToRecentItems = false
+        // LaunchServices may proxy the sender PID. Identify our own reopen
+        // even if it arrives after cancellation or the anonymous grace period.
+        let reopen = NSAppleEventDescriptor(eventClass: kCoreEventClass, eventID: kAEReopenApplication,
+            targetDescriptor: NSAppleEventDescriptor(processIdentifier: getpid()),
+            returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+        reopen.setParam(NSAppleEventDescriptor(boolean: true), forKeyword: Self.captureKeyword)
+        cfg.appleEvent = reopen
         guard current?() == true, KVMIPC.now() < deadline else { handle(.cancel); return }
+        // Reopen suppression alone cannot prevent AppKit from raising an
+        // already ordered settings window during a background activation.
+        if let editor, CaptureFocus.shouldParkEditor(visible: editor.isVisible, miniaturized: editor.isMiniaturized,
+                                                     active: NSApp.isActive) {
+            parkedEditor = editor
+            editor.orderOut(nil)
+        }
         prior = app
         focus.begin(actionID, deadline: deadline, now: KVMIPC.now())
         activation = "NSWorkspace.openApplication"
@@ -2053,6 +2237,7 @@ private final class CaptureWindow: NSObject, NSWindowDelegate {
                 guard let self, self.window == nil, self.focus.returnAction == actionID else { return }
                 self.focus.relinquish()
                 self.prior = nil
+                self.restoreEditorIfPossible()
             }
         }
     }

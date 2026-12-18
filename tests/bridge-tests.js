@@ -123,53 +123,193 @@ const english = JSON.parse(readFileSync(resolve(root, "Resources/en.json"), "utf
   assert.doesNotMatch(source, /innerHTML/);
   for (const [, label] of source.matchAll(/"([^"\n]*[一-鿿][^"\n]*)"/g)) assert.ok(english[label], label);
   const element = () => ({
-    clientWidth: 600, clientHeight: 230, dataset: {}, style: {},
+    clientWidth: 600, clientHeight: 230, dataset: {}, style: {}, children: [],
     addEventListener(type, callback) { this[type] = callback; },
-    append() {}, replaceChildren() {}, setAttribute() {}, querySelectorAll() { return []; },
+    append(...nodes) { this.children.push(...nodes); }, replaceChildren() { this.children = []; },
+    setAttribute() {}, querySelectorAll() { return []; }, focus() {},
+    setPointerCapture() {}, hasPointerCapture() { return true; }, releasePointerCapture() { this.released = true; },
   });
   const context = { document: { activeElement: null, createElement: element }, ResizeObserver: class { observe() {} } };
   runInNewContext(source, context);
   const elements = {};
   const section = { querySelector(id) { return elements[id] ??= element(); } };
-  const book = { id: "peer:book", rect: [480, 1440, 1600, 900], remote: true };
-  let state = {
-    configRevision: 12, role: "controller",
-    config: { schemaVersion: 2, edge: { side: "left" }, topology: layout.buildLayout([mac, book]) },
-    displays: [{ id: "mac", rect: mac.rect, primary: true }],
-    devices: { trusted: { book: { displayName: "MacBook", outboundControl: true } } },
-    deviceStates: {},
+  const screen = { id: "peer:book", rect: [480, 1440, 1600, 900], remote: true };
+  const spare = { id: "peer:spare", rect: [-1600, 200, 1600, 900], remote: true };
+  let newest = {
+    serial: 1,
+    kvm: {
+      configRevision: 12, role: "controller",
+      config: { schemaVersion: 2, topology: layout.buildLayout([mac, screen, spare]) },
+      displays: [{ id: "mac", rect: mac.rect, primary: true }],
+      devices: { trusted: { book: { displayName: "MacBook", outboundControl: false }, spare: { displayName: "Spare", enabled: false } } },
+      deviceStates: {},
+    },
   };
   const sent = [];
-  const view = context.keyArcLayout.create(section, s => s, async message => {
+  const saves = [];
+  let visible = true;
+  const view = context.keyArcLayout.create(section, key => key, message => {
     sent.push(message);
-    return { kvm: { ...state, configRevision: 13, config: { ...state.config, topology: message.topology } } };
-  }, next => { state = next.kvm; view.update(state, "zh"); });
-  const save = elements["#layout-save"], status = elements["#layout-status"];
-  view.update(state, "zh");
-  assert.equal(save.disabled, true);
-  state.devices.trusted.windows = { displayName: "Windows", outboundControl: true };
-  view.update(state, "zh");
-  assert.match(status.textContent, /新配对设备/);
-  assert.equal(status.dataset.pending, "true");
-  assert.equal(save.disabled, false);
-  state.deviceStates.windows = { session: "ready", peerScreen: { logicalWidth: 1920, logicalHeight: 1080 } };
-  view.update(state, "zh");
-  await save.click();
+    if (message.action === "kvm.state") return Promise.resolve(newest);
+    return new Promise((resolve, reject) => saves.push({ resolve, reject }));
+  }, next => {
+    if (next.serial < newest.serial) return;
+    newest = next;
+    view.update(next.kvm, "zh", visible);
+  });
+  const stage = elements["#layout-stage"];
+  const status = elements["#layout-status"];
+  const retry = elements["#layout-retry"];
+  const card = () => stage.children.find(node => node.title?.startsWith("MacBook"));
+  const down = button => button.pointerdown({ button: 0, pointerId: 1, clientX: 50, clientY: 50 });
+  const move = button => button.pointermove({ pointerId: 1, clientX: 77, clientY: 50 });
+  const up = button => button.pointerup({ type: "pointerup", pointerId: 1 });
+  const nudge = button => button.keydown({ key: "ArrowRight", shiftKey: true, preventDefault() {} });
+  const release = button => button.keyup({ key: "ArrowRight" });
+  const settle = () => new Promise(setImmediate);
+  const rect = message => [...message.topology.remoteNodes.find(node => node.id === "peer:book").rect];
+  const authoritative = (revision, topology, serial = newest.serial + 1) => ({
+    serial,
+    kvm: { ...newest.kvm, configRevision: revision, config: { ...newest.kvm.config, topology } },
+  });
+  view.update(newest.kvm, "zh");
+  assert.equal(view.closeReady(), true, "An untouched layout can close");
+  const disabled = stage.children.find(node => node.title?.startsWith("Spare"));
+  assert.equal(disabled.dataset.disabled, "true");
+  assert.equal(disabled.children.at(-1).textContent, "已停用");
+  let button = card();
+  down(button);
+  move(button);
+  assert.equal(sent.length, 0, "Dragging starts no write until release");
+  assert.equal(view.closeReady(), true, "An unfinished drag can close");
+  up(button);
+  assert.equal(view.closeReady(), false, "An in-flight save delays closing");
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].action, "kvm.saveLayout");
-  assert.equal(sent[0].configRevision, 12);
-  assert.equal(sent[0].topology.remoteNodes.length, 2);
-  const links = sent[0].topology.links;
-  assert.deepEqual(Object.fromEntries(links.map(l => [l.fromSide, l.to])), { left: "peer:windows", bottom: "peer:book" });
+  const first = sent[0];
+  assert.equal(first.configRevision, 12);
+  assert.ok(first.topology.remoteNodes.some(node => node.id === "peer:spare"), "Disabled devices keep their layout");
+  button = card();
+  const dx = 27 / (parseFloat(button.style.width) / screen.rect[2]);
+  down(button);
+  move(button);
+  up(button);
+  assert.equal(sent.length, 1, "A second drag queues behind the first request");
+  button = card();
+  nudge(button);
+  assert.equal(sent.length, 1, "A nudge starts no write until keyup");
+  release(button);
+  const newer = authoritative(14, first.topology, 3);
+  newest = newer;
+  view.update(newer.kvm, "zh");
+  const stale = authoritative(13, first.topology, 2);
+  saves[0].resolve(stale);
+  await settle();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].configRevision, 14, "A stale completion cannot roll back pushed state");
+  assert.deepEqual(rect(sent[1]), [Math.round(rect(first)[0] + dx) + 10, ...rect(first).slice(1)],
+    "The queued drag and nudge survive the first completion");
+
+  const peerEdit = first.topology.remoteNodes.map(node => ({
+    id: node.id, rect: node.id === "peer:spare" ? [-1600, 225, 1600, 900] : [...node.rect], remote: true,
+  }));
+  const newerTopology = layout.buildLayout([mac, ...peerEdit]);
+  // The native conflict refresh reports an unrelated peer's edit only.
+  newest = authoritative(15, newerTopology);
+  saves[1].reject(new Error("排布已在别处更新，请检查后重新保存。"));
+  await settle();
+  assert.equal(sent[2].action, "kvm.state");
+  assert.equal(sent[3].configRevision, 15);
+  assert.deepEqual(rect(sent[3]), rect(sent[1]));
+  assert.deepEqual([...sent[3].topology.remoteNodes.find(node => node.id === "peer:spare").rect], [-1600, 225, 1600, 900]);
+  saves[2].resolve(authoritative(16, sent[3].topology));
+  await settle();
   assert.equal(status.dataset.pending, "false");
-  assert.equal(save.disabled, true);
-  links.reverse();
-  view.update(state, "zh");
-  assert.equal(save.disabled, true);
-  state.config.edge.cornerDp = 40;
-  view.update(state, "zh");
-  assert.equal(save.disabled, false);
-  assert.match(status.textContent, /排布尚未生效/);
+
+  button = card(); down(button); move(button);
+  button.lostpointercapture({ type: "lostpointercapture", pointerId: 1 });
+  assert.equal(sent.length, 4, "Lost pointer capture cancels the unfinished edit");
+  button = card(); down(button); move(button);
+  view.update({ ...newest.kvm, role: "receiver" }, "zh");
+  assert.equal(button.released, true);
+  assert.equal(section.hidden, true);
+  view.update(newest.kvm, "zh");
+  button = card(); nudge(button);
+  view.update(newest.kvm, "zh", false);
+  view.update(newest.kvm, "zh", true);
+  button = card(); nudge(button); release(button);
+  assert.equal(sent.length, 5, "A new gesture can save after role change and navigation");
+
+  saves[3].reject(new Error("无法保存排布"));
+  await settle();
+  assert.equal(sent.at(-1).action, "kvm.state");
+  assert.match(status.textContent, /无法保存排布/);
+  assert.equal(retry.hidden, false);
+  assert.equal(view.closeReady(), true, "A persistent failure retains its draft without keeping the editor open");
+  retry.click();
+  assert.equal(view.closeReady(), false, "Retrying delays closing only while work is pending");
+  assert.equal(sent.at(-1).action, "kvm.saveLayout");
+  saves[4].resolve(authoritative(17, sent.at(-1).topology));
+  await settle();
+  assert.equal(status.dataset.pending, "false");
+  assert.equal(retry.hidden, true);
+  assert.equal(view.closeReady(), true, "Closing is ready again after the retry completes");
+
+  // The saved seams form a chain. B's first acknowledgement must not
+  // re-anchor it to A's newer, still unsaved position.
+  const desk = { id: mac.id, rect: [0, 0, 1600, 900] };
+  const a = { id: "peer:alpha", rect: [1600, 0, 1600, 900], remote: true };
+  const b = { id: "peer:beta", rect: [3200, 0, 1600, 900], remote: true };
+  newest = authoritative(20, layout.buildLayout([desk, a, b]));
+  newest.kvm.displays = [{ id: "mac", rect: desk.rect, primary: true }];
+  newest.kvm.devices = { trusted: { alpha: { displayName: "Alpha" }, beta: { displayName: "Beta" } } };
+  view.update(newest.kvm, "zh");
+  const peerCard = name => stage.children.find(node => node.title?.startsWith(name));
+  const pressArrow = (node, key) => node.keydown({ key, shiftKey: true, preventDefault() {} });
+  const moveDown = name => {
+    const node = peerCard(name);
+    pressArrow(node, "ArrowDown");
+    node.keyup({ key: "ArrowDown" });
+  };
+  const yOf = (message, id) => message.topology.remoteNodes.find(node => node.id === "peer:" + id).rect[1];
+  moveDown("Beta");
+  const betaSave = sent.at(-1);
+  assert.equal(yOf(betaSave, "beta"), 10);
+  moveDown("Alpha");
+  assert.equal(sent.at(-1), betaSave, "The second edit waits for the first acknowledgement");
+  visible = false;
+  view.update(newest.kvm, "zh", visible);
+  assert.equal(view.closeReady(), false, "Switching pages keeps committed work pending");
+  saves.at(-1).resolve(authoritative(21, betaSave.topology));
+  await settle();
+  const chainSave = sent.at(-1);
+  assert.notEqual(chainSave, betaSave, "Queued edits continue saving with the page hidden");
+  assert.equal(chainSave.configRevision, 21);
+  assert.equal(yOf(chainSave, "alpha"), 10);
+  assert.equal(yOf(chainSave, "beta"), 10, "A later edit of the anchor does not shift the saved child twice");
+  assert.equal(section.hidden, true);
+  assert.equal(view.closeReady(), false);
+  const conflict = authoritative(22, betaSave.topology);
+  newest = conflict;
+  saves.at(-1).reject(new Error("排布已在别处更新，请检查后重新保存。"));
+  await settle();
+  const replay = sent.at(-1);
+  assert.equal(replay.configRevision, 22);
+  assert.equal(yOf(replay, "beta"), 10);
+  assert.equal(view.closeReady(), false, "Closing waits for a hidden-page conflict replay");
+  saves.at(-1).resolve(authoritative(23, replay.topology));
+  await settle();
+  assert.equal(section.hidden, true);
+  assert.equal(view.closeReady(), true, "The hidden page can close without being reopened");
+
+  visible = true;
+  view.update(newest.kvm, "zh", visible);
+  const bad = peerCard("Beta");
+  pressArrow(bad, "ArrowLeft");
+  assert.equal(view.closeReady(), true, "An unfinished nudge can close");
+  bad.keyup({ key: "ArrowLeft" });
+  assert.equal(sent.at(-1), replay, "An overlapping layout sends no request");
+  assert.equal(view.closeReady(), true, "An invalid draft can close");
+  console.log("PASS automatic layout writes, conflict replay, chained seams and hidden-page close readiness");
 })().catch(error => { console.error(error); process.exitCode = 1; });
 const copy = [...new Set([...page.matchAll(/\bt\(\s*"([^"]*[一-鿿][^"]*)"/g)].map((match) => match[1]))];
 assert.ok(copy.length > 100, "The editor keeps its authored copy translated");
@@ -189,7 +329,7 @@ function loadEditor() {
     const subelements = new Map();
     return {
       dataset: {}, children: [], textContent: "", hidden: false, ownerDocument: {}, style: {}, classList: { add() {} },
-      addEventListener() {}, append(...nodes) { this.children.push(...nodes); },
+      addEventListener() {}, get childElementCount() { return this.children.length; }, append(...nodes) { this.children.push(...nodes); },
       replaceChildren(...nodes) { this.children = nodes; },
       add(node) { this.append(node); if (this.value === undefined) this.value = node.value; },
       get options() { return this.children; },
@@ -222,7 +362,7 @@ function loadEditor() {
   }
   const windowEvents = new EventTarget(), documentEvents = new EventTarget();
   const document = {
-    documentElement: {}, createTreeWalker: () => ({ nextNode: () => false }), createElement: element,
+    documentElement: { dataset: {} }, createTreeWalker: () => ({ nextNode: () => false }), createElement: element,
     querySelector: get, querySelectorAll: selector => selector === ".nav-button" ? nav : [],
     addEventListener: documentEvents.addEventListener.bind(documentEvents),
     removeEventListener: documentEvents.removeEventListener.bind(documentEvents),
@@ -231,7 +371,7 @@ function loadEditor() {
   const window = {
     removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
     addEventListener: windowEvents.addEventListener.bind(windowEvents), keyArcEnglish: english, keyArcSharing: require("../Resources/sharing.js"),
-    keyArcLayout: { create: () => ({ update() {} }) },
+    keyArcLayout: { create: () => ({ update() {}, closeReady: () => true }) },
     webkit: { messageHandlers: { keyboardRules: { postMessage: body => { requests.push(body); } } } },
   };
   const timers = new Map();
@@ -245,7 +385,7 @@ function loadEditor() {
   };
   runInNewContext(bridge, context);
   for (const [, source] of page.matchAll(/<script>([\s\S]*?)<\/script>/g)) runInNewContext(source, context);
-  return { get, window, requests, windowEvents, documentEvents, timers, rows: runInNewContext("pairedRows", context), sharingStatus: context.sharingStatus };
+  return { get, window, requests, windowEvents, documentEvents, timers, document, rows: runInNewContext("pairedRows", context), sharingStatus: context.sharingStatus };
 }
 
 const { sharingStatus } = loadEditor();
@@ -273,9 +413,11 @@ const { sharingStatus } = loadEditor();
       assert.equal(get("#kvm-safety-hint").hidden, role !== "receiver");
       assert.equal(get("#kvm-return").textContent, translate(action));
       const row = rows.get("pc");
-      assert.equal(row.control.hidden, false);
-      assert.equal(row.control.disabled, false);
-      assert.equal(row.control.textContent, translate(action));
+      assert.equal(row.control, undefined);
+      assert.equal(row.grant, undefined);
+      assert.equal(row.enabled.checked, true);
+      assert.equal(row.enabled.disabled, false);
+      assert.equal(row.enabledLabel.textContent, translate("允许切换"));
       assert.equal(row.speedRow.hidden, role === "receiver");
       assert.equal(row.speed.value, "135");
     }
@@ -298,6 +440,7 @@ const { sharingStatus } = loadEditor();
     for (const node of [nav, status, get("#sharing-page")]) assert.equal(node.hidden, true, "Hidden before state arrives");
     await new Promise(setImmediate);
     assert.deepEqual(requests.map(r => r.action), ["state"]);
+    assert.equal(window.keyArcLayoutCloseReady, undefined);
     status.textContent = "设备共享";
     const state = {
       serial: 1, page: "sharing", capabilities: { pages },
@@ -308,6 +451,7 @@ const { sharingStatus } = loadEditor();
     window.showAppState(state);
     assert.equal(nav.hidden, !visible);
     assert.equal(status.hidden, !visible);
+    assert.equal(window.keyArcLayoutCloseReady?.(), visible ? true : undefined);
     assert.equal(get("#sharing-page").hidden, !visible);
     assert.equal(get("#settings-page").hidden, visible);
     assert.equal(get("#permission").hidden, true, "Windows platform survives disabled sharing");
@@ -364,18 +508,13 @@ for (const [role, zh, en] of [
        ["transitioning", "取消切换"], ["local", ""]]) {
     const state = { inputMode, role, activeDeviceId: "peer" };
     assert.equal(sharing.returnLabel(state), action);
-    assert.equal(sharing.returnLabel(state, "peer"), action);
-    assert.equal(sharing.returnLabel(state, "other"), "");
     if (action) assert.ok(english[action]);
   }
 }
 const handoff = { inputMode: "remote", activeDeviceId: "a", handoffTarget: "b" };
-assert.equal(sharing.returnLabel(handoff, "b"), "取消切换");
-assert.equal(sharing.returnLabel(handoff, "a"), "");
+assert.equal(sharing.returnLabel(handoff), "取消切换");
 const waitingForGrant = { inputMode: "local", activeDeviceId: null, handoffTarget: "b" };
 assert.equal(sharing.returnLabel(waitingForGrant), "取消切换");
-assert.equal(sharing.returnLabel(waitingForGrant, "b"), "取消切换");
-assert.equal(sharing.returnLabel(waitingForGrant, "a"), "");
 assert.equal(sharing.returnLabel({inputMode:"transitioning", transitionPeer:"a"}, "a"), "取消切换");
 const speedState = { platform:"macos", role:"both", devices:{trusted:{a:{outboundControl:true,displayName:"Windows PC"}}} };
 speedState.windowsPointerPercent = { a: 150 };
@@ -385,7 +524,6 @@ assert.equal(sharing.pointerLabel(speedState,"a"), "");
 speedState.deviceStates.a.platform = "windows";
 assert.equal(sharing.pointerLabel(speedState,"a"), "Windows 指针速度");
 assert.equal(sharing.pointerLabel({...speedState,platform:"windows"},"a"), "");
-assert.match(page, /row.control.textContent = t\(action \|\| "切到此设备"\)/);
 console.log("PASS role labels, directional controls, handoff precedence and Windows speed eligibility");
 assert.match(page, /picker\.hidden = displays\.length <= 1/);
 assert.match(page, /display\.displayName \|\| t\("显示器 \{0\}"/);
@@ -784,4 +922,81 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
     assert.equal(get("#settings-page").hidden, false);
   }
   console.log("PASS Input Inspector navigation, capability gates, bilingual status, and native toggle synchronization");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+
+(async () => {
+  assert.doesNotMatch(page, /id="layout-(save|reset)"/);
+  assert.match(page, /#role-hint, #kvm-safety-hint, #kvm-emergency-default \{ margin: 0; padding: 0 14px 12px; \}/);
+  assert.match(page, /\[data-platform="windows"\] \.sidebar-status-list \{ display: grid; \}/);
+  assert.match(page, /<details class="settings-card kvm-advanced">\s*<summary>手动添加（进阶）<\/summary>/);
+  assert.equal(sharing.preferredAddress(["[fe80::1%6]:47823", "192.168.1.2:47823"]), "192.168.1.2");
+  assert.equal(sharing.preferredAddress(["[2001:db8::2]:47823"]), "2001:db8::2");
+  assert.equal(sharing.deviceEnabled({ outboundControl: false }), true);
+  assert.equal(sharing.deviceEnabled({ enabled: false, outboundControl: true }), false);
+
+  for (const [platform, language, defaultKey] of [
+    ["windows", "en", "Ctrl + Alt + Win + Space"], ["macos", "zh-Hans", "⌃⌥⌘Space"],
+  ]) {
+    const { get, window, requests, document, rows } = loadEditor();
+    await new Promise(setImmediate);
+    const state = {
+      capabilities: { pages: ["settings", "rules", "mouse", "sharing", "about"] }, language, page: "sharing",
+      rules: { rules: [] }, gestures: { entries: [] }, updates: {}, permission: {},
+      settings: { mouseScrollState: "active" }, remapping: { state: "paused" },
+      kvm: { platform, role: "both", inputMode: "receiving", activeDeviceId: "pc",
+        config: { schemaVersion: 2, revision: 5, enabled: false, hotkeys: { return: { mods: ["control"], hid: 41 } } },
+        pendingPair: { incoming: true, peerName: "Desk", address: "192.168.1.3", peerFingerprint: "AAAA", localFingerprint: "BBBB", direction: "inbound", id: "request" },
+        devices: { trusted: { pc: { displayName: "Desk", outboundControl: false } },
+          discovered: [{ id: "new", name: "New PC", role: "receiver",
+            addresses: ["[fe80::1%6]:47823", "192.168.1.2:47823"], leafSha256: "ABCDEF" }] },
+        deviceStates: { pc: { platform: "windows", active: true, session: "ready" } }
+      },
+    };
+    let serial = 0;
+    let current = state;
+    const show = patch => {
+      current = { ...current, ...patch };
+      window.showAppState({ ...current, serial: ++serial });
+    };
+    show({});
+    assert.equal(document.documentElement.dataset.platform, platform);
+    assert.equal(get("#scroll-settings").hidden, platform === "windows");
+    assert.equal(get("#scroll-status").hidden, platform === "windows");
+    assert.equal(get("#gesture-settings-title").hidden, false);
+    assert.equal(get("nav-sharing").hidden, false);
+    assert.equal(get("#sharing-status").hidden, false);
+    assert.ok(get("#kvm-emergency-default").textContent.includes(defaultKey));
+    assert.equal(get("#kvm-emergency").textContent, platform === "windows" ? "Ctrl + Esc" : "⌃⎋", "Custom binding remains visible");
+    assert.equal(get("#kvm-return").hidden, false);
+    assert.equal(get("#sidebar-kvm-return").hidden, true);
+    const confirmation = get("#kvm-prompt-data").textContent;
+    assert.match(confirmation, /AAAA.*BBBB/);
+    assert.ok(confirmation.includes(language === "en" ? "current roles and switches" : "随双方当前角色和开关变化"));
+    const row = rows.get("pc");
+    assert.equal(row.enabled.disabled, false, "Global sharing off still allows editing an individual device");
+    assert.equal(row.enabled.checked, true, "Legacy false outboundControl is not an opt-out");
+    assert.equal(row.shortcut.hidden, false);
+    row.enabled.checked = false;
+    await row.enabled.onchange();
+    assert.deepEqual(JSON.parse(JSON.stringify(requests.at(-1))), { action: "kvm.setDeviceEnabled", target: "pc", enabled: false });
+    show({ kvm: { ...state.kvm, devices: { ...state.kvm.devices, trusted: { pc: { ...state.kvm.devices.trusted.pc, enabled: false } } } } });
+    assert.equal(row.enabled.checked, false);
+    assert.equal(row.status.textContent, language === "en" ? "Disabled" : "已停用");
+    const nearby = () => get("#kvm-discovered").children[0].children[0];
+    assert.match(nearby().children[1].textContent, /192\.168\.1\.2$/);
+    assert.doesNotMatch(nearby().children[1].textContent, /47823|fe80|ABCDEF/);
+    const details = () => nearby().children[2];
+    assert.match(details().children[1].textContent, /fe80.*47823[\s\S]*ABCDEF/);
+    details().open = true;
+    get("#kvm-endpoint").value = "my-host:47823";
+    show({ kvm: { ...current.kvm, devices: { ...current.kvm.devices,
+      discovered: [{ ...state.kvm.devices.discovered[0], addresses: ["[2001:db8::2]:47823"] }] } } });
+    assert.equal(details().open, true);
+    assert.equal(get("#kvm-endpoint").value, "my-host:47823");
+    show({ page: "mouse" });
+    assert.equal(get("#sidebar-kvm-return").hidden, false);
+    await get("#sidebar-kvm-return").onclick();
+    assert.equal(requests.at(-1).action, "kvm.return");
+  }
+  console.log("PASS Windows visibility, bilingual pairing, persistent nearby details, per-device switching and global return");
 })().catch(error => { console.error(error); process.exitCode = 1; });

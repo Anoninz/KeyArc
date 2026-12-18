@@ -147,23 +147,33 @@
     return role === "receiver" ? "停止被控" : role === "both" ? "结束当前控制" : "紧急拉回本机";
   }
 
-  function returnLabel(kvm, id) {
+  function returnLabel(kvm) {
     const switching = !!kvm.handoffTarget || kvm.inputMode === "transitioning";
-    const target = switching ? kvm.handoffTarget ?? kvm.transitionPeer ?? kvm.activeDeviceId : kvm.activeDeviceId;
-    if (id && (target ? id !== target : !kvm.deviceStates?.[id]?.active)) return "";
     if (switching) return "取消切换";
     if (kvm.inputMode === "receiving") return "停止被控";
     if (kvm.inputMode === "remote") return "拉回本机";
     return "";
   }
 
+  const deviceEnabled = (device) => Boolean(device) && device.enabled !== false;
+
+  function preferredAddress(addresses) {
+    const ipv4 = /^(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$/;
+    for (const address of addresses) {
+      const match = ipv4.exec(address);
+      if (match) return match[1];
+    }
+    const first = addresses[0] ?? "";
+    return /^\[(.+)\](?::\d+)?$/.exec(first)?.[1] ?? first;
+  }
+
   function pointerLabel(kvm, id) {
-    if (kvm.platform !== "macos" || kvm.role === "receiver" || !kvm.devices?.trusted?.[id]?.outboundControl) return "";
+    if (kvm.platform !== "macos" || kvm.role === "receiver" || !kvm.devices?.trusted?.[id]) return "";
     const platform = kvm.deviceStates?.[id]?.platform;
     return platform === "windows" ? "Windows 指针速度" : "";
   }
 
-  const api = { safetyLabel, returnLabel, pointerLabel, format, fromEvent, conflict, syncField, createRecorder };
+  const api = { safetyLabel, returnLabel, pointerLabel, deviceEnabled, preferredAddress, format, fromEvent, conflict, syncField, createRecorder };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.keyArcSharing = api;
 })(globalThis);

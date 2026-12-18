@@ -16,7 +16,7 @@ pub const MEDIA: [&str; 8] = [
     "MUTE",
 ];
 const SPECIAL: &str = "return escape delete tab space - = [ ] \\ # ; ' \x60 , . / capslock f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 printscreen scrolllock pause help home pageup forwarddelete end pagedown right left down up padclear pad/ pad* pad- padplus padenter pad1 pad2 pad3 pad4 pad5 pad6 pad7 pad8 pad9 pad0 pad. §";
-fn keys() -> impl Iterator<Item = (String, u16)> {
+pub(crate) fn keys() -> impl Iterator<Item = (String, u16)> {
     "abcdefghijklmnopqrstuvwxyz1234567890"
         .chars()
         .map(|c| c.to_string())

@@ -16,6 +16,7 @@ use keyarc_windows::injector::{
 };
 use keyarc_windows::ipc::{Request, outcome_exit};
 use keyarc_windows::local::Bindings;
+use keyarc_windows::ui::{self, TrayTarget};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -973,15 +974,20 @@ impl Window {
                 );
                 return Ok(guard);
             }
+            // A wrapping read-only edit keeps long names, IPv6 addresses and
+            // both verification codes accessible without interpreting '&'.
             guard.label = CreateWindowExW(
                 0,
-                windows_sys::w!("STATIC"),
-                windows_sys::w!("KeyArc receiver · Waiting for a pairing request"),
-                WS_CHILD | WS_VISIBLE,
-                14,
-                12,
-                385,
-                84,
+                windows_sys::w!("EDIT"),
+                ptr::null(),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_VSCROLL
+                    | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+                0,
+                0,
+                0,
+                0,
                 window,
                 ptr::null_mut(),
                 instance,
@@ -990,7 +996,7 @@ impl Window {
             guard.approve = CreateWindowExW(
                 0,
                 windows_sys::w!("BUTTON"),
-                windows_sys::w!("Allow"),
+                ptr::null(),
                 WS_CHILD | WS_TABSTOP,
                 14,
                 97,
@@ -1004,7 +1010,7 @@ impl Window {
             guard.deny = CreateWindowExW(
                 0,
                 windows_sys::w!("BUTTON"),
-                windows_sys::w!("Deny"),
+                ptr::null(),
                 WS_CHILD | WS_TABSTOP,
                 115,
                 97,
@@ -1030,21 +1036,67 @@ impl Window {
         }
     }
 
-    fn pair_prompt(&self, prompt: &PairPrompt) {
+    fn pair_prompt(&self, prompt: &PairPrompt, chinese: bool) {
         PAIR_REPLY.store(0, Ordering::Release);
-        let direction = match prompt.direction {
-            "both" => "Both devices can control each other.",
-            "outbound" => "This PC can control the other device.",
-            _ => "The other device can control this PC.",
-        };
-        let message = wide(&format!(
-            "Allow {} to pair?\r\n{direction}\r\nAddress: {}\r\nPeer fingerprint: {}\r\nThis PC: {}",
-            prompt.peer_name, prompt.address, prompt.peer_fingerprint, prompt.local_fingerprint
-        ));
+        let text = ui::pair_text(prompt, chinese);
         unsafe {
-            SetWindowTextW(self.label, message.as_ptr());
-            ShowWindow(self.approve, SW_SHOW);
-            ShowWindow(self.deny, SW_SHOW);
+            SetWindowTextW(self.handle, wide(text.title).as_ptr());
+            SetWindowTextW(self.label, wide(&text.message).as_ptr());
+            if IsIconic(self.handle) != 0 {
+                ShowWindow(self.handle, SW_RESTORE);
+            }
+            let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.handle).max(96);
+            let px = |dip: i32| (dip * dpi as i32 + 48) / 96;
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let monitor = MonitorFromWindow(self.handle, MONITOR_DEFAULTTONEAREST);
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                let work = info.rcWork;
+                let w = work.right - work.left;
+                let h = work.bottom - work.top;
+                let width = px(620).min(w);
+                let height = px(320).min(h);
+                SetWindowPos(
+                    self.handle,
+                    ptr::null_mut(),
+                    work.left + (w - width) / 2,
+                    work.top + (h - height) / 2,
+                    width,
+                    height,
+                    flags,
+                );
+            }
+            let mut client = RECT::default();
+            GetClientRect(self.handle, &mut client);
+            let edge = px(12);
+            let y = client.bottom - edge - px(32);
+            SetWindowPos(
+                self.label,
+                ptr::null_mut(),
+                edge,
+                edge,
+                client.right - edge * 2,
+                y - edge * 2,
+                flags,
+            );
+            for (button, label, x) in [
+                (self.approve, text.allow, edge),
+                (self.deny, text.deny, edge + px(110)),
+            ] {
+                SetWindowTextW(button, wide(label).as_ptr());
+                SetWindowPos(
+                    button,
+                    ptr::null_mut(),
+                    x,
+                    y,
+                    px(100),
+                    px(32),
+                    flags | SWP_SHOWWINDOW,
+                );
+            }
             ShowWindow(self.handle, SW_RESTORE);
             FlashWindow(self.handle, 1);
         }
@@ -1056,10 +1108,7 @@ impl Window {
             ShowWindow(self.handle, SW_HIDE);
             ShowWindow(self.approve, SW_HIDE);
             ShowWindow(self.deny, SW_HIDE);
-            SetWindowTextW(
-                self.label,
-                windows_sys::w!("KeyArc receiver · Waiting for a pairing request"),
-            );
+            SetWindowTextW(self.label, windows_sys::w!(""));
         }
     }
 
@@ -1342,18 +1391,17 @@ fn start_request(
                 return response(7, json!({}));
             }
             let id = match peer_target(engine, config, target) {
-                Ok((Some(id), _)) => id.parse().ok(),
+                Ok((Some(id), _)) => Some(id),
                 Ok(_) => None,
                 Err(code) => return response(code, json!({})),
             };
             let Some(target) = id else {
                 return response(5, json!({}));
             };
-            Command::Switch {
-                target,
-                edge: 4,
-                position: 0,
-            }
+            let Some(command) = ui::switch_command(engine, &target) else {
+                return response(4, json!({}));
+            };
+            command
         }
         "switch" | "return" => Command::Return,
         "enable" => Command::SetEnabled(true),
@@ -1371,9 +1419,17 @@ fn start_request(
                     Err(_) => return response(2, json!({})),
                 },
                 Ok((id, None)) => {
-                    let trusted = id
-                        .is_some_and(|id| engine.peers().keys().any(|peer| peer.to_string() == id));
-                    return response(if trusted { 0 } else { 5 }, json!({}));
+                    let peer = id
+                        .and_then(|id| id.parse().ok())
+                        .and_then(|id| engine.peers().get(&id));
+                    return response(
+                        match peer {
+                            Some(peer) if peer.enabled => 0,
+                            Some(_) => 4,
+                            None => 5,
+                        },
+                        json!({}),
+                    );
                 }
                 Err(code) => return response(code, json!({})),
             }
@@ -1389,7 +1445,7 @@ fn start_request(
 enum DisplayJob {
     Open,
     Post(u64, Value),
-    Prompt(PairPrompt),
+    Prompt(PairPrompt, bool),
     Dismiss,
     Copy(String),
     Tray(bool, String),
@@ -1428,6 +1484,7 @@ fn desktop_loop(
     stop: Arc<AtomicBool>,
     worker: &thread::JoinHandle<io::Result<()>>,
 ) {
+    let sharing = device_sharing();
     let mut editor: Option<Editor> = None;
     let mut generation = 0u64;
     let mut last = (None, false);
@@ -1496,9 +1553,9 @@ fn desktop_loop(
                         previous_navigation = None; // retry snapshot on the next navigation generation
                     }
                 }
-                DisplayJob::Prompt(p) => {
+                DisplayJob::Prompt(p, chinese) => {
                     prompt = Some(p.id.to_string());
-                    window.pair_prompt(&p);
+                    window.pair_prompt(&p, chinese);
                 }
                 DisplayJob::Dismiss => {
                     prompt = None;
@@ -1523,6 +1580,11 @@ fn desktop_loop(
                     tray_visible = visible;
                 }
             }
+        }
+        // Reopening cancels the old close before a late script reply can
+        // destroy the window. Process/session shutdown never waits for this.
+        if sharing && editor.as_ref().is_some_and(Editor::close_ready) {
+            editor = None;
         }
         thread::sleep(TICK);
     }
@@ -1566,6 +1628,10 @@ impl SettingsUi {
             pending: BTreeMap::new(),
             updates: crate::update_win::Updates::default(),
         }
+    }
+
+    fn chinese(&self) -> bool {
+        self.language == "zh-Hans" || self.language == "system" && system_language() == "zh-Hans"
     }
 
     fn build_info() -> &'static Value {
@@ -1779,20 +1845,12 @@ impl SettingsUi {
                 engine.command(id, Command::Forget(target), now);
                 return Ok(true);
             }
+            "kvm.setDeviceEnabled" => {
+                engine.command(id, request.device_command().ok_or("请求参数无效")?, now);
+                return Ok(true);
+            }
             "kvm.saveLayout" => {
-                let config_revision = request.args["configRevision"]
-                    .as_u64()
-                    .ok_or("请求参数无效")?;
-                let topology = serde_json::from_value(request.args["topology"].clone())
-                    .map_err(|_| "请求参数无效")?;
-                engine.command(
-                    id,
-                    Command::SaveLayout {
-                        config_revision,
-                        topology,
-                    },
-                    now,
-                );
+                engine.command(id, request.layout_command().ok_or("请求参数无效")?, now);
                 return Ok(true);
             }
             "kvm.saveSettings" => {
@@ -1857,8 +1915,14 @@ impl SettingsUi {
             match self.action(&request, engine, id, directory, window, now) {
                 Ok(true) => {
                     let seconds = if request.action == "kvm.pair" { 64 } else { 4 };
+                    // Publish each toggle to the hook before a queued re-enable
+                    // can hide the intervening revocation from the session pump.
+                    let toggled = request.action == "kvm.setDeviceEnabled";
                     self.pending
                         .insert(id, (request, now + Duration::from_secs(seconds)));
+                    if toggled {
+                        break;
+                    }
                 }
                 Ok(false) => {
                     let state = self.state(engine);
@@ -2052,7 +2116,15 @@ impl ControllerRuntime {
         let config = engine.configuration();
         // pressure() reads the live config for every motion. A saved layout or
         // resistance change must not inherit pressure from the previous revision.
-        if self.routing_revision != config.revision {
+        // The device switch lives in the trust store, outside config.revision.
+        if self.routing_revision != config.revision
+            || self.pressure.peer().is_some_and(|target| {
+                !engine
+                    .peers()
+                    .iter()
+                    .any(|(id, peer)| id.as_u128() == target && peer.enabled)
+            })
+        {
             self.routing_revision = config.revision;
             self.pressure.reset();
             self.overlay.hide();
@@ -2080,7 +2152,8 @@ impl ControllerRuntime {
                         && default_input_desktop());
         let restart = self.worker.as_ref().is_some_and(|worker| {
             worker.control != available
-                || available && worker.hotkeys != config.hotkeys
+                || worker.hotkeys.emergency != config.hotkeys.emergency
+                || available && worker.hotkeys.switch != config.hotkeys.switch
                 || worker.version != local.version && self.ticket.is_none() && !receiving
         });
         if (!needed || restart) && self.worker.is_some() {
@@ -2098,6 +2171,9 @@ impl ControllerRuntime {
         );
         if needed && self.worker.is_none() && !receiving {
             self.worker = Capture::start(window, config.hotkeys.clone(), available, local).ok();
+        }
+        if let Some(worker) = &self.worker {
+            worker.sync_switches(engine);
         }
         EMERGENCY_REGISTERED.store(
             self.receiver_hotkey.registered
@@ -2187,26 +2263,18 @@ impl ControllerRuntime {
                 {
                     engine.accept_input(generation, ticket.epoch, input, now)
                 }
-                Record::Switch(index) => {
+                Record::Switch(index, token) => {
                     let target = self
                         .worker
                         .as_ref()
-                        .and_then(|worker| worker.target(index))
+                        .and_then(|worker| worker.target(index, token))
                         .map(ToOwned::to_owned);
                     if let Some(target) = target {
                         if target == "local" {
                             self.restore(None);
                             engine.emergency_return(now);
-                        } else if let Ok(target) = target.parse() {
-                            engine.command(
-                                0,
-                                Command::Switch {
-                                    target,
-                                    edge: 4,
-                                    position: 0,
-                                },
-                                now,
-                            );
+                        } else if ready && let Some(command) = ui::switch_command(engine, &target) {
+                            engine.command(0, command, now);
                         }
                     }
                 }
@@ -2289,7 +2357,9 @@ impl ControllerRuntime {
                 ))
             })
         };
-        let Some((peer, seam, destination_edge, position)) = hit else {
+        let Some((peer, seam, destination_edge, position)) =
+            hit.filter(|(id, ..)| ui::can_switch(config, engine.peers().get(id)))
+        else {
             self.pressure.reset();
             self.overlay.hide();
             return;
@@ -2537,6 +2607,7 @@ fn run_session(
     let mut local_version = ui.local.version;
     let mut bindings = Arc::new(ui.local.bindings.clone());
     let mut last_tray = None;
+    let (tray_tx, tray_rx) = sync_channel::<TrayTarget>(1);
     let mut retry_at = Instant::now();
     let mut view_at = Instant::now();
     let mut updated = updated;
@@ -2578,14 +2649,40 @@ fn run_session(
         if shutdown.is_none() {
             let action = TRAY_COMMAND.swap(0, Ordering::AcqRel);
             match action {
-                SHOW_TRAY_MENU => tray::show_menu(
-                    engine.configuration().enabled,
-                    engine.input_mode(),
-                    engine.handoff_target().is_some(),
-                    ui.language == "zh-Hans"
-                        || ui.language == "system" && system_language() == "zh-Hans",
-                    &TRAY_COMMAND,
-                ),
+                SHOW_TRAY_MENU => {
+                    let chinese = ui.chinese();
+                    let targets = if sharing
+                        && CAPTURE_READY.load(Ordering::Acquire)
+                        && ui.recording_until.is_none()
+                    {
+                        ui::tray_targets(engine)
+                    } else {
+                        Vec::new()
+                    };
+                    let action = ui::return_label(
+                        engine.input_mode(),
+                        engine.handoff_target().is_some(),
+                        chinese,
+                    )
+                    .map(|label| {
+                        if EMERGENCY_REGISTERED.load(Ordering::Acquire) {
+                            format!(
+                                "{label}\t{}",
+                                ui::emergency_label(&engine.configuration().hotkeys.emergency)
+                            )
+                        } else {
+                            label.into()
+                        }
+                    });
+                    tray::show_menu(
+                        engine.configuration().enabled,
+                        action,
+                        chinese,
+                        targets,
+                        tray_tx.clone(),
+                        &TRAY_COMMAND,
+                    );
+                }
                 tray::SETTINGS => {
                     ui.port.send(DisplayJob::Open);
                 }
@@ -2605,6 +2702,17 @@ fn run_session(
                 _ => {}
             }
             ui.pump(engine, &mut serial, &directory, window.handle, now);
+            // The popup runs on a separate thread. Recheck the original UUID,
+            // certificate pin, live roles and readiness after any settings changes.
+            if let Ok(target) = tray_rx.try_recv()
+                && sharing
+                && ui.recording_until.is_none()
+                && INTERACTIVE.load(Ordering::Acquire)
+                && CAPTURE_READY.load(Ordering::Acquire)
+                && let Some(command) = target.command(engine)
+            {
+                engine.command(0, command, now);
+            }
         }
         if ui
             .recording_until
@@ -2804,10 +2912,17 @@ fn run_session(
                     continue;
                 }
                 if let Some((request, reply, _)) = recent.get(&job.request.id) {
-                    let response = if request == &job.request {
-                        reply.clone()
-                    } else {
+                    let response = if request != &job.request {
                         job.request.response(2, json!({}))
+                    } else if request.cmd == "switch"
+                        && reply["ok"] == true
+                        && request.args.target.as_deref() != Some("local")
+                        && !ui::current_switch_reply(engine, reply)
+                    {
+                        // A duplicate must never replay a switch or report a revoked lease.
+                        job.request.response(5, json!({}))
+                    } else {
+                        reply.clone()
                     };
                     let _ = job.reply.try_send(response);
                     continue;
@@ -2857,7 +2972,10 @@ fn run_session(
                 {
                     dialog = Some(prompt.id);
                     if ui.port.navigation.is_none() {
-                        if !ui.port.send(DisplayJob::Prompt(prompt.clone())) {
+                        if !ui
+                            .port
+                            .send(DisplayJob::Prompt(prompt.clone(), ui.chinese()))
+                        {
                             engine.command(
                                 0,
                                 Command::Approve {

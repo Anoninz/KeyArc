@@ -194,8 +194,21 @@ pub struct Peer {
     pub leaf_sha256: Fingerprint,
     pub display_name: String,
     pub paired_at: String,
+    // Historical pairing directions are metadata, not live permissions.
     pub outbound_control: bool,
     pub inbound_control: bool,
+    // Older readers deny unknown fields. Keep enabled stores readable and
+    // deliberately fail closed on downgrade if any device is disabled.
+    #[serde(default = "default_enabled", skip_serializing_if = "is_enabled")]
+    pub enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn is_enabled(enabled: &bool) -> bool {
+    *enabled
 }
 
 impl Peer {
@@ -214,6 +227,7 @@ impl Peer {
             paired_at,
             outbound_control: outbound,
             inbound_control: inbound,
+            enabled: true,
         })
     }
 }
@@ -253,7 +267,7 @@ impl TrustStore {
         Ok(file.peers)
     }
 
-    /// Called only by the single session coordinator.
+    /// Only for migrating the historical single outbound edge, never authorization.
     pub fn only_outbound_peer(&self) -> Option<Uuid> {
         let peers = self.load().ok()?;
         let mut outbound = peers
@@ -278,6 +292,22 @@ impl TrustStore {
             peers.insert(id, peer);
         }
         self.save(peers)
+    }
+
+    pub(crate) fn set_enabled(
+        &self,
+        id: Uuid,
+        enabled: bool,
+    ) -> io::Result<Option<BTreeMap<Uuid, Peer>>> {
+        let mut peers = self.load()?;
+        let Some(peer) = peers.get_mut(&id) else {
+            return Ok(None);
+        };
+        if peer.enabled != enabled {
+            peer.enabled = enabled;
+            self.save(peers.clone())?;
+        }
+        Ok(Some(peers))
     }
 
     pub fn revoke(&self, id: Uuid) -> io::Result<bool> {

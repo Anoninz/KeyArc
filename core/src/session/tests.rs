@@ -975,6 +975,102 @@ fn receiver_only_emergency_return_revokes_lease_and_releases_injected_keys() {
 }
 
 #[test]
+fn inbound_hint_survives_disable_and_cold_start_role_reversal() {
+    let mut a = TestMachine::new(Role::Controller);
+    let mut b = TestMachine::new(Role::Both);
+    // Own the protocol port before either host can dial it. Only A knows
+    // the other listener's address, and neither machine runs discovery.
+    let port = crate::config::DEFAULT_PORT;
+    let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, port))
+        .or_else(|_| TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)))
+        .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    a.engine.listener = Some(listener);
+    a.engine
+        .trust
+        .allow(b.id, Peer::paired("B".into(), b.pin, true, false).unwrap())
+        .unwrap();
+    b.engine
+        .trust
+        .allow(a.id, Peer::paired("A".into(), a.pin, false, true).unwrap())
+        .unwrap();
+    b.engine = Engine::new(
+        b.engine.config.clone(),
+        Arc::clone(&b.engine.identity),
+        TrustStore::new(b.trust.clone()),
+        None,
+        Some(SocketAddr::new(address.ip(), 0)),
+    )
+    .unwrap();
+    b.engine.platform_changed(true, true, 1, Instant::now());
+    assert!(b.engine.config.devices.is_empty());
+    assert!(b.engine.reconnect[&a.id].address_hint.is_none());
+    a.engine.command(
+        1,
+        Command::Connect {
+            peer: b.id,
+            endpoint: Some(b.endpoint()),
+        },
+        Instant::now(),
+    );
+    pump_until(&mut a, &mut b, |a, b| a.engine.peer_ready(b.id));
+    assert!(!b.engine.links[0].dialer());
+    assert_eq!(
+        b.engine.set_device_enabled(a.id, false, Instant::now()),
+        Outcome::Ok
+    );
+    change_role(&mut a, Role::Receiver);
+    assert_eq!(
+        b.engine.set_device_enabled(a.id, true, Instant::now()),
+        Outcome::Ok
+    );
+    let target = &b.engine.reconnect[&a.id];
+    assert!(target.last_good.is_none() && target.explicit.is_none());
+    assert_eq!(target.address_hint, Some(address));
+    pump_until(&mut a, &mut b, |a, b| b.engine.peer_ready(a.id));
+    assert!(b.engine.links[0].dialer());
+    assert_eq!(b.engine.links[0].transport.address, address);
+    test_switch(&mut b, a.id, 2);
+    check_lease(&mut b, &mut a, 2, 1);
+}
+
+#[test]
+fn inbound_hint_tracks_new_authenticated_ip_on_receiver() {
+    let (mut a, mut b) = pair_and_ready();
+    let port = crate::config::DEFAULT_PORT;
+    assert_eq!(
+        b.engine.reconnect[&a.id].address_hint,
+        Some(SocketAddr::from(([127, 0, 0, 1], port)))
+    );
+    assert_eq!(
+        b.engine.set_device_enabled(a.id, false, Instant::now()),
+        Outcome::Ok
+    );
+    pump_until(&mut a, &mut b, |a, _| a.engine.links.is_empty());
+    let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    b.engine.listener = Some(listener);
+    assert_eq!(
+        b.engine.set_device_enabled(a.id, true, Instant::now()),
+        Outcome::Ok
+    );
+    a.engine.command(
+        3,
+        Command::Connect {
+            peer: b.id,
+            endpoint: Some(b.endpoint()),
+        },
+        Instant::now(),
+    );
+    pump_until(&mut a, &mut b, |a, b| a.engine.peer_ready(b.id));
+    assert_eq!(
+        b.engine.reconnect[&a.id].address_hint,
+        Some(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
+    );
+}
+
+#[test]
 fn both_to_receiver_reconnects_from_previously_passive_peer() {
     let mut a = TestMachine::new(Role::Both);
     let mut b = TestMachine::new(Role::Both);
@@ -995,7 +1091,15 @@ fn both_to_receiver_reconnects_from_previously_passive_peer() {
     pump_until(&mut a, &mut b, |a, b| {
         a.engine.snapshot().peer_ready && b.engine.snapshot().peer_ready
     });
-    assert!(b.engine.reconnect.is_empty());
+    let target = &b.engine.reconnect[&a.id];
+    assert!(target.explicit.is_none() && target.last_good.is_none());
+    assert_eq!(
+        target.address_hint,
+        Some(SocketAddr::from((
+            [127, 0, 0, 1],
+            crate::config::DEFAULT_PORT
+        )))
+    );
     let patch = serde_json::from_value(serde_json::json!({"role":"receiver"})).unwrap();
     assert_eq!(
         a.engine
@@ -1906,4 +2010,351 @@ fn mac_pointer_speed_never_enters_the_strict_shared_config() {
     let patch = serde_json::json!({"windowsPointer": {"id": id, "percent": 125}});
     assert!(serde_json::from_value::<SettingsPatch>(patch).is_err());
     assert_eq!(Config::load(&path).unwrap(), config);
+}
+
+fn change_role(machine: &mut TestMachine, role: Role) {
+    let patch = serde_json::from_value(serde_json::json!({"role":role})).unwrap();
+    let now = Instant::now();
+    assert_eq!(
+        machine
+            .engine
+            .apply_settings(machine.engine.config.revision, patch, now),
+        Outcome::Ok
+    );
+    machine
+        .engine
+        .platform_changed(role.receives(), role.controls(), 2, now);
+}
+
+#[test]
+fn device_trust_same_role_pairing_survives_role_changes_and_reverses() {
+    for role in [Role::Controller, Role::Receiver] {
+        let mut a = TestMachine::new(role);
+        let mut b = TestMachine::new(role);
+        let id = begin_pair(&mut a, &mut b);
+        assert_eq!(b.engine.pending_pair().unwrap().direction, "both");
+        b.engine
+            .command(2, Command::Approve { id, allow: true }, Instant::now());
+        b.engine
+            .config
+            .devices
+            .entry(a.id)
+            .or_default()
+            .manual_endpoints
+            .push(a.engine.listening().unwrap().to_string());
+        pump_until(&mut a, &mut b, |a, b| {
+            a.complete(1) == Some(Outcome::Ok) && b.complete(2) == Some(Outcome::Ok)
+        });
+        let original = a.engine.peers()[&b.id].clone();
+        assert!(!original.inbound_control && !original.outbound_control);
+        assert!(!a.engine.peer_ready(b.id) && !b.engine.peer_ready(a.id));
+        if role == Role::Controller {
+            pump_until(&mut a, &mut b, |a, b| {
+                a.engine.reconnect[&b.id].backoff.0 > 0 && b.engine.reconnect[&a.id].backoff.0 > 0
+            });
+            assert!(!a.engine.reconnect[&b.id].blocked);
+            change_role(&mut b, Role::Receiver);
+        } else {
+            change_role(&mut a, Role::Controller);
+        }
+        pump_until(&mut a, &mut b, |a, b| a.engine.peer_ready(b.id));
+        test_switch(&mut a, b.id, 3);
+        check_lease(&mut a, &mut b, 3, 1);
+        change_role(&mut a, Role::Receiver);
+        change_role(&mut b, Role::Both);
+        pump_until(&mut a, &mut b, |a, b| b.engine.peer_ready(a.id));
+        test_switch(&mut b, a.id, 4);
+        check_lease(&mut b, &mut a, 4, 1);
+        assert_eq!(a.engine.peers()[&b.id], original);
+        assert_eq!(
+            b.events
+                .iter()
+                .filter(|e| matches!(e, Event::PairPrompt(_)))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn device_trust_legacy_one_way_roles_reconnect_without_reapproval() {
+    let (mut a, mut b) = pair_and_ready();
+    b.engine
+        .config
+        .devices
+        .entry(a.id)
+        .or_default()
+        .manual_endpoints
+        .push(a.engine.listening().unwrap().to_string());
+    let old = std::fs::read_to_string(&b.trust).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&old).unwrap();
+    let peer = &json["peers"][a.id.to_string()];
+    assert!(peer.get("enabled").is_none());
+    assert_eq!(peer["outboundControl"], false);
+    change_role(&mut a, Role::Receiver);
+    change_role(&mut b, Role::Controller);
+    pump_until(&mut a, &mut b, |a, b| b.engine.peer_ready(a.id));
+    test_switch(&mut b, a.id, 5);
+    check_lease(&mut b, &mut a, 5, 1);
+    assert_eq!(std::fs::read_to_string(&b.trust).unwrap(), old);
+    change_role(&mut a, Role::Both);
+    change_role(&mut b, Role::Both);
+    pump_until(&mut a, &mut b, |a, b| {
+        a.engine.peer_ready(b.id) && b.engine.peer_ready(a.id)
+    });
+}
+
+#[test]
+fn device_trust_remote_disable_rejects_retry_then_recovers_automatically() {
+    let (mut a, mut b) = pair_and_ready();
+    let endpoint = b.endpoint();
+    let extra = Identity::generate().unwrap();
+    b.engine
+        .trust
+        .allow(
+            extra.id(),
+            Peer::paired("other".into(), extra.fingerprint(), true, false).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        b.engine
+            .set_device_enabled(extra.id(), false, Instant::now()),
+        Outcome::Ok
+    );
+    test_switch(&mut a, b.id, 3);
+    pump_until(&mut a, &mut b, |a, b| {
+        a.complete(3) == Some(Outcome::Ok) && b.engine.receiver_input_pending()
+    });
+    let snap = a.engine.snapshot();
+    let InputMode::Remote { epoch, .. } = snap.input else {
+        panic!()
+    };
+    a.engine.accept_input(
+        snap.generation,
+        epoch,
+        pool_key(wire::KeyAction::Down),
+        Instant::now(),
+    );
+    pump_until(&mut a, &mut b, |_, b| !b.injected.is_empty());
+    assert_eq!(
+        b.engine
+            .set_device_enabled(extra.id(), true, Instant::now()),
+        Outcome::Busy
+    );
+    assert_eq!(
+        b.engine.set_device_enabled(a.id, false, Instant::now()),
+        Outcome::Ok
+    );
+    assert_eq!(b.engine.input_mode(), InputMode::Local);
+    assert!(b.engine.release_pending());
+    assert_eq!(
+        b.engine
+            .set_device_enabled(extra.id(), true, Instant::now()),
+        Outcome::Busy
+    );
+    pump_until(&mut a, &mut b, |a, b| {
+        a.engine.input_mode() == InputMode::Local
+            && b.released == [pool_key(wire::KeyAction::Up)]
+            && a.engine.reconnect[&b.id].backoff.0 >= 2
+    });
+    assert!(!a.engine.reconnect[&b.id].blocked);
+    assert_eq!(a.engine.reconnect[&b.id].explicit, Some(endpoint));
+    assert_eq!(
+        b.engine.device_states()[&a.id].session,
+        SessionState::Offline
+    );
+    assert!(!b.engine.trust.load().unwrap()[&extra.id()].enabled);
+    assert_eq!(
+        b.engine.set_device_enabled(a.id, true, Instant::now()),
+        Outcome::Ok
+    );
+    pump_until(&mut a, &mut b, |a, b| a.engine.peer_ready(b.id));
+    assert_eq!(b.engine.input_mode(), InputMode::Local);
+}
+
+#[test]
+fn device_trust_local_disable_blocks_switch_pair_and_dial_without_losing_settings() {
+    let (mut a, mut b) = pair_and_ready();
+    let old = a.engine.peers()[&b.id].clone();
+    a.engine.config.devices.entry(b.id).or_default().alias = "Desk".into();
+    a.engine.config.topology = crate::topology::Topology::legacy(b.id, crate::config::Side::Right);
+    a.engine.config.hotkeys.switch.insert(
+        b.id.to_string(),
+        crate::config::Hotkey {
+            mods: vec![crate::config::Modifier::Control],
+            hid: 40,
+        },
+    );
+    let config = a.engine.config.clone();
+    test_switch(&mut a, b.id, 3);
+    pump_until(&mut a, &mut b, |a, _| a.complete(3) == Some(Outcome::Ok));
+    a.engine.command(
+        4,
+        Command::SetDeviceEnabled {
+            peer: b.id,
+            enabled: false,
+        },
+        Instant::now(),
+    );
+    assert_eq!(a.engine.input_mode(), InputMode::Local);
+    assert!(a.engine.release_pending());
+    assert!(a.engine.links.iter().all(|link| !link.matches_peer(b.id)));
+    pump_until(&mut a, &mut b, |a, b| {
+        !a.engine.release_pending() && b.engine.input_mode() == InputMode::Local
+    });
+    let now = Instant::now();
+    assert_eq!(a.complete(4), Some(Outcome::Ok));
+    assert_eq!(a.engine.edge_peer(), None);
+    assert_eq!(a.engine.switch(5, b.id, 2, 0, now), Outcome::Unauthorized);
+    a.engine.command(
+        6,
+        Command::Connect {
+            peer: b.id,
+            endpoint: Some(b.endpoint()),
+        },
+        now,
+    );
+    a.engine.command(
+        7,
+        Command::Pair {
+            expected: Some(b.id),
+            endpoint: b.endpoint(),
+        },
+        now,
+    );
+    a.pump();
+    assert_eq!(a.complete(6), Some(Outcome::Unauthorized));
+    assert_eq!(a.complete(7), Some(Outcome::Unauthorized));
+    a.engine.command(
+        8,
+        Command::Pair {
+            expected: None,
+            endpoint: b.endpoint(),
+        },
+        now,
+    );
+    pump_until(&mut a, &mut b, |a, _| a.complete(8).is_some());
+    assert_eq!(a.complete(8), Some(Outcome::Unauthorized));
+    assert!(!a.engine.trust.load().unwrap()[&b.id].enabled);
+    assert_eq!(a.engine.configuration(), &config);
+    assert_eq!(
+        a.engine
+            .save_layout(config.revision, config.topology.clone(), now),
+        Outcome::Ok
+    );
+    assert_eq!(
+        a.engine.set_device_enabled(b.id, true, Instant::now()),
+        Outcome::Ok
+    );
+    assert_eq!(a.engine.trust.load().unwrap()[&b.id], old);
+    pump_until(&mut a, &mut b, |a, b| a.engine.peer_ready(b.id));
+    a.engine.command(9, Command::Forget(b.id), Instant::now());
+    assert_eq!(
+        a.engine.set_device_enabled(b.id, true, Instant::now()),
+        Outcome::Unauthorized
+    );
+    assert!(!a.engine.peers().contains_key(&b.id));
+    assert!(!a.engine.reconnect.contains_key(&b.id));
+}
+
+#[test]
+fn device_trust_disable_cancels_inflight_pair_retry_resolver_and_handoff() {
+    let (mut host, mut a, mut b) = online_pool();
+    let now = Instant::now();
+    test_switch(&mut host, a.id, 30);
+    pump_pool(&mut host, &mut a, &mut b, |host, _, _| {
+        host.complete(30) == Some(Outcome::Ok)
+    });
+    test_switch(&mut host, b.id, 31);
+    assert_eq!(host.engine.handoff_target(), Some(b.id));
+    let (send, destination) = sync_channel(1);
+    host.engine.resolving.insert(
+        Some(b.id),
+        Resolving {
+            intent: Intent::Trust { peer: b.id },
+            destination,
+            deadline: now + Duration::from_secs(2),
+            cancelled: false,
+        },
+    );
+    host.engine.pair_retry = Some(PairRetry {
+        intent: Intent::Pair {
+            id: random_id().unwrap(),
+            expected: Some(b.id),
+            request: 32,
+            retry_pin: Some(b.pin),
+        },
+        address: b.engine.listening().unwrap(),
+        at: now,
+    });
+    assert_eq!(
+        host.engine.set_device_enabled(b.id, false, Instant::now()),
+        Outcome::Ok
+    );
+    assert_eq!(host.engine.handoff_target(), None);
+    assert!(host.engine.pair_retry.is_none());
+    assert!(host.engine.resolving[&Some(b.id)].cancelled);
+    send.send(Ok(vec![b.engine.listening().unwrap()])).unwrap();
+    host.pump();
+    assert_eq!(host.complete(31), Some(Outcome::Cancelled));
+    assert_eq!(host.complete(32), Some(Outcome::Cancelled));
+    assert!(
+        host.engine
+            .links
+            .iter()
+            .all(|link| !link.matches_peer(b.id))
+    );
+    assert!(host.engine.peer_ready(a.id));
+}
+
+#[test]
+fn device_trust_old_anonymous_handshake_cannot_survive_disable_and_reenable() {
+    let (mut a, mut b) = pair_and_ready();
+    pump_until(&mut a, &mut b, |a, b| {
+        a.engine.links.len() == 1 && b.engine.links.len() == 1
+    });
+    a.engine.command(
+        42,
+        Command::Pair {
+            expected: None,
+            endpoint: b.endpoint(),
+        },
+        Instant::now(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while b.engine.links.len() == 1 {
+        b.engine.accept_links(Instant::now());
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(b.engine.links.iter().any(|link| link.auth.is_none()));
+    for enabled in [false, true] {
+        assert_eq!(
+            b.engine.set_device_enabled(a.id, enabled, Instant::now()),
+            Outcome::Ok
+        );
+    }
+    pump_until(&mut a, &mut b, |a, _| a.complete(42).is_some());
+    assert_ne!(a.complete(42), Some(Outcome::Ok));
+    assert!(b.engine.pending_pair().is_none());
+    pump_until(&mut a, &mut b, |a, b| a.engine.peer_ready(b.id));
+}
+
+#[test]
+fn device_trust_disabling_peer_cancels_reverse_epoch_request() {
+    let (mut dialer, mut listener) = ready_both_directions();
+    test_switch(&mut listener, dialer.id, 55);
+    assert_eq!(listener.engine.handoff_target(), Some(dialer.id));
+    assert_eq!(
+        listener
+            .engine
+            .set_device_enabled(dialer.id, false, Instant::now()),
+        Outcome::Ok
+    );
+    assert_eq!(listener.engine.handoff_target(), None);
+    pump_until(&mut dialer, &mut listener, |a, b| {
+        !a.engine.peer_ready(b.id) && b.complete(55).is_some()
+    });
+    assert_ne!(listener.complete(55), Some(Outcome::Ok));
+    assert_eq!(listener.engine.input_mode(), InputMode::Local);
 }

@@ -1,4 +1,13 @@
 {
+  "拖动屏幕贴边，或按方向键微调。松开后自动保存。将指针推向相邻屏幕即可切换。": "Drag a screen to an edge or fine-tune with the arrow keys. Release to save automatically. Push the pointer toward an adjacent screen to switch.",
+  "手动添加（进阶）": "Add Manually (Advanced)",
+  "允许切换": "Allow Switching",
+  "允许与 {0} 切换": "Allow switching with {0}",
+  "确认指纹并信任设备后，控制方向随双方当前角色和开关变化。": "After you verify the fingerprints and trust this device, the direction of control follows the current roles and switches on both devices.",
+  "新配对设备已放入画布，拖动后自动保存。": "Newly paired devices are on the canvas. Drag a screen to save the layout.",
+  "调整屏幕位置后自动保存。": "Adjust a screen to save the layout automatically.",
+  "正在保存排布…": "Saving layout…",
+  "新配置默认使用 {0}，可以自定义。": "New setups use {0} by default. You can customize it.",
   "输入检测": "Input Inspector",
   "显示输入检测浮窗": "Show Input Inspector window",
   "正在准备": "Preparing",

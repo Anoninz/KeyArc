@@ -334,11 +334,7 @@ impl Engine {
         target: Uuid,
         now: Instant,
     ) -> Result<(usize, super::RemoteReady), Outcome> {
-        if !self
-            .pins
-            .get(&target)
-            .is_some_and(|peer| peer.outbound_control)
-        {
+        if !self.pins.get(&target).is_some_and(|peer| peer.enabled) {
             return Err(Outcome::Unauthorized);
         }
         let index = self

@@ -169,6 +169,10 @@ enum Request {
         id: Uuid,
         allow: bool,
     },
+    SetDeviceEnabled {
+        peer: Uuid,
+        enabled: bool,
+    },
     Forget {
         peer: Uuid,
     },
@@ -226,6 +230,7 @@ impl Request {
                 expected,
             },
             Self::Approve { id, allow } => Command::Approve { id, allow },
+            Self::SetDeviceEnabled { peer, enabled } => Command::SetDeviceEnabled { peer, enabled },
             Self::Forget { peer } => Command::Forget(peer),
             Self::SaveSettings { revision, patch } => Command::SaveSettings { revision, patch },
             Self::Switch {

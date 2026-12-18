@@ -1,4 +1,5 @@
 use crate::platform::wide;
+use keyarc_windows::ui::TrayTarget;
 use std::{
     mem::size_of,
     ptr,
@@ -20,6 +21,7 @@ pub const TOGGLE: u32 = 302;
 pub const RETURN: u32 = 303;
 pub const COPY: u32 = 304;
 pub const EXIT: u32 = 305;
+const TARGET: u32 = 400;
 
 fn image(size: i32) -> HICON {
     unsafe {
@@ -90,9 +92,10 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 pub fn show_menu(
     enabled: bool,
-    mode: keyarc_core::session::InputMode,
-    handoff: bool,
+    action: Option<String>,
     chinese: bool,
+    targets: Vec<TrayTarget>,
+    selected_target: std::sync::mpsc::SyncSender<TrayTarget>,
     output: &'static AtomicU32,
 ) {
     if MENU_OPEN.swap(true, Ordering::AcqRel) {
@@ -118,14 +121,13 @@ pub fn show_menu(
                     ptr::null_mut(),
                 );
                 if !owner.is_null() {
-                    let selected = menu(
-                        owner,
-                        enabled,
-                        keyarc_windows::ui::return_label(mode, handoff, chinese),
-                        chinese,
-                    );
+                    let selected = menu(owner, enabled, action.as_deref(), chinese, &targets);
                     DestroyWindow(owner);
-                    if selected != 0 {
+                    if let Some(index) = selected.checked_sub(TARGET)
+                        && let Some(target) = targets.get(index as usize)
+                    {
+                        let _ = selected_target.try_send(target.clone());
+                    } else if selected != 0 {
                         output.store(selected, Ordering::Release);
                     }
                 }
@@ -137,7 +139,13 @@ pub fn show_menu(
     }
 }
 
-fn menu(window: HWND, enabled: bool, action: Option<&str>, chinese: bool) -> u32 {
+fn menu(
+    window: HWND,
+    enabled: bool,
+    action: Option<&str>,
+    chinese: bool,
+    targets: &[TrayTarget],
+) -> u32 {
     let label = |zh: &'static str, en: &'static str| if chinese { zh } else { en };
     unsafe {
         let menu = CreatePopupMenu();
@@ -172,6 +180,17 @@ fn menu(window: HWND, enabled: bool, action: Option<&str>, chinese: bool) -> u32
                 id as usize,
                 wide(title).as_ptr(),
             );
+            if id == RETURN {
+                for (index, target) in targets.iter().enumerate() {
+                    let title = format!("{}{}", label("切换到 ", "Switch to "), target.name);
+                    AppendMenuW(
+                        menu,
+                        MF_STRING | MF_ENABLED,
+                        TARGET as usize + index,
+                        wide(&title).as_ptr(),
+                    );
+                }
+            }
         }
         let mut point = POINT::default();
         let id = if GetCursorPos(&mut point) != 0 {

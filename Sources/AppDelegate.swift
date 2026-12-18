@@ -345,6 +345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The router schedules media releases on the main queue. Let those
         // releases finish before AppKit terminates the event loop.
         terminating = true
+        editor?.prepareToTerminate()
         inspector?.close()
         finishMouse()
         kvm?.emergencyReturn()
@@ -414,6 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showEditor(on page: EditorPage) {
+        editor?.cancelPendingClose()
         setEditorPage(page)
         if editor == nil {
             guard let asset = Bundle.main.url(forResource: "rules-editor", withExtension: "html") else {
@@ -429,11 +431,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             window.onDocumentEnd = { [weak self] in self?.resetRecording() }
             window.onClose = { [weak self] in
+                self?.kvm?.setCaptureEditor(nil)
                 self?.resetRecording()
                 self?.editor = nil
                 self?.refreshListeners()
             }
             editor = window
+        }
+        kvm?.setCaptureEditor(editor?.window) { [weak self] in
+            guard let self else { return }
+            self.editor?.updateState(self.editorState())
         }
         preferences.set(true, forKey: "hasOpenedEditor")
         refreshListeners()
@@ -1459,7 +1466,10 @@ private extension AppDelegate {
 }
 
 extension AppDelegate {
-    func applicationDidResignActive(_ notification: Notification) { finishMouse() }
+    func applicationDidResignActive(_ notification: Notification) {
+        kvm?.backgrounded()
+        finishMouse()
+    }
     func applicationDidHide(_ notification: Notification) {
         if inspector?.enabled == true { inspector?.suspend() }
     }

@@ -7,7 +7,8 @@ use keyarc_core::{
 };
 use keyarc_windows::{
     capture_model::{
-        CaptureRoute, LocalMotion, Monitor, PendingWheel, accepts_event, physical_key, physical_raw,
+        CaptureRoute, LocalMotion, Monitor, PendingWheel, SwitchGate, accepts_event, physical_key,
+        physical_raw,
     },
     injector::{Handoffs, Press, Rect},
 };
@@ -115,7 +116,7 @@ pub fn unregister_hotkey(window: HWND, id: i32) {
 #[derive(Clone, Copy)]
 pub enum Record {
     Input(u64, Input),
-    Switch(usize),
+    Switch(usize, u64),
     Motion(i32, i32),
 }
 
@@ -127,6 +128,7 @@ struct Shared {
     lost: AtomicBool,
     stop: AtomicBool,
     queue: ArrayQueue<Record>,
+    switches: Vec<SwitchGate>,
     clip: Mutex<bool>,
 }
 
@@ -189,6 +191,9 @@ impl Capture {
         control: bool,
         store: &keyarc_windows::local::Store,
     ) -> io::Result<Self> {
+        if !control {
+            hotkeys.switch.clear()
+        }
         let shared = Arc::new(Shared {
             started: Instant::now(),
             serviced: AtomicU64::new(0),
@@ -197,11 +202,13 @@ impl Capture {
             lost: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             queue: ArrayQueue::new(512),
+            switches: hotkeys
+                .switch
+                .keys()
+                .map(|_| SwitchGate::default())
+                .collect(),
             clip: Mutex::new(false),
         });
-        if !control {
-            hotkeys.switch.clear()
-        }
         let local = store.bindings.clone();
         let emergency = shortcut(&hotkeys.emergency);
         let targets = hotkeys.switch.keys().cloned().collect();
@@ -268,8 +275,15 @@ impl Capture {
         self.shared.queue.pop()
     }
 
-    pub fn target(&self, index: usize) -> Option<&str> {
-        self.targets.get(index).map(String::as_str)
+    pub fn sync_switches(&self, engine: &keyarc_core::session::Engine) {
+        for (id, gate) in self.targets.iter().zip(&self.shared.switches) {
+            gate.set(id == "local" || keyarc_windows::ui::switch_command(engine, id).is_some());
+        }
+    }
+
+    pub fn target(&self, index: usize, token: u64) -> Option<&str> {
+        (self.shared.switches.get(index)?.token() == Some(token))
+            .then(|| self.targets[index].as_str())
     }
 
     pub fn lost(&self) -> bool {
@@ -414,8 +428,9 @@ impl Hooks {
                     .targets
                     .iter()
                     .position(|&binding| binding == (usage, modifiers))
+                && let Some(token) = self.shared.switches[i].token()
             {
-                self.shared.push(Record::Switch(i));
+                self.shared.push(Record::Switch(i, token));
                 self.shortcuts[index] = true;
                 return true;
             }

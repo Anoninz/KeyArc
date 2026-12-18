@@ -77,6 +77,7 @@ private struct KeyArcTests {
             print("PASS language resolution and default rules location")
             try testRenamingMigration()
             print("PASS legacy preferences and KeyArc update identity")
+            try testSharingTargets()
             try testBuildPages()
             print("PASS build-time device sharing and restored editor pages")
             try testMenuBarStatus(resources: resources)
@@ -112,6 +113,34 @@ private struct KeyArcTests {
         try expect(enabled.deviceSharing && enabled.editorPages == [.rules, .mouse, .sharing, .inspector, .settings, .about]
                    && enabled.resolve(.sharing) == .sharing && enabled.resolve(.inspector) == .inspector,
                    "Sharing builds restore and advertise both the sharing and Input Inspector pages")
+    }
+
+    private static func testSharingTargets() throws {
+        let legacy: [String: Any] = ["displayName": "Desk", "inboundControl": false, "outboundControl": false]
+        var disabled = legacy
+        disabled["outboundControl"] = true
+        disabled["enabled"] = false
+        let ready: [String: Any] = ["session": "ready", "peerReady": true]
+        var state: [String: Any] = [
+            "role": "controller", "retryTarget": "off",
+            "devices": ["trusted": ["old": legacy, "off": disabled]],
+            "config": ["devices": ["old": ["alias": "Home"]]],
+            "deviceStates": ["old": ready, "off": ready, "unpaired": ready]
+        ]
+        for role in ["controller", "both"] {
+            state["role"] = role
+            let targets = SharingMenu.targets(state, enabled: true)
+            try expect(targets.count == 1 && targets.first?.id == "old" && targets.first?.name == "Home" &&
+                       targets.first?.ready == true, "Use current role and pairing, filter disabled retry and unpaired IDs")
+        }
+        state["deviceStates"] = ["old": ["session": "ready", "peerReady": false]]
+        try expect(SharingMenu.targets(state, enabled: true).first?.ready == false,
+                   "A live session alone does not grant remote control")
+        state["role"] = "receiver"
+        try expect(SharingMenu.targets(state, enabled: true).isEmpty, "Receiver-only has no target commands")
+        state["role"] = "controller"
+        try expect(SharingMenu.targets(state, enabled: false).isEmpty, "Global switch still fences the menu")
+        print("PASS sharing menu follows live roles, pairing, aliases, device switch, availability and retry")
     }
 
     private static func testMenuBarStatus(resources: URL) throws {

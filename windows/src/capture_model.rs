@@ -45,6 +45,40 @@ impl CaptureRoute {
     }
 }
 
+/// The session thread is the sole writer. A disabled shortcut neither swallows
+/// the local key nor revives a queued request after a later re-enable.
+#[derive(Default)]
+pub struct SwitchGate(AtomicU64);
+
+impl SwitchGate {
+    pub fn set(&self, allowed: bool) -> bool {
+        let value = self.0.load(Ordering::Relaxed);
+        if (value & 1 != 0) == allowed {
+            return false;
+        }
+        self.0.store(value.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    pub fn token(&self) -> Option<u64> {
+        let value = self.0.load(Ordering::Acquire);
+        (value & 1 != 0).then_some(value)
+    }
+}
+
+#[test]
+fn disabled_switch_does_not_swallow_or_replay_old_shortcuts() {
+    let gate = SwitchGate::default();
+    assert_eq!(gate.token(), None);
+    assert!(gate.set(true));
+    let previous = gate.token().unwrap();
+    assert!(!gate.set(true));
+    assert!(gate.set(false));
+    assert_eq!(gate.token(), None);
+    assert!(gate.set(true));
+    assert_ne!(gate.token().unwrap(), previous);
+}
+
 pub const KVM_INJECTED: usize = 0x4b41_4b56;
 pub const EXTRA_INFO: usize = KVM_INJECTED;
 pub const LOCAL_SYNTHETIC: usize = 0x4b41_4c53;
@@ -227,6 +261,10 @@ pub struct Pressure {
 }
 
 impl Pressure {
+    pub fn peer(&self) -> Option<u128> {
+        self.sample.map(|(_, peer, ..)| peer)
+    }
+
     pub fn progress(&self, now: std::time::Instant, settings: &EdgeSettings) -> Option<f32> {
         let (s, _, first, _, total) = self.sample?;
         Some(
@@ -673,6 +711,9 @@ mod tests {
                 fire
             );
         }
+        assert_eq!(pressure.peer(), Some(0));
+        pressure.reset();
+        assert_eq!(pressure.peer(), None);
     }
 
     #[test]

@@ -501,7 +501,7 @@
   #kvm-role button { min-height: 26px; padding: 3px 10px; font-size: 12px; background: transparent; border: 0; border-radius: 6px; }
   #kvm-role button[aria-pressed="true"] { background: var(--surface); font-weight: 600; box-shadow: 0 1px 4px #0002; }
   #kvm-role button:hover { color: var(--accent); }
-  #role-hint, #kvm-safety-hint { margin: 0; padding: 0 14px 12px; }
+  #role-hint, #kvm-safety-hint, #kvm-emergency-default { margin: 0; padding: 0 14px 12px; }
   #kvm-receive-picker .hint { margin: 3px 0 0; }
   #kvm-preferred-display, #receive-only { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
   #kvm-layout + .settings-card { margin-top: 8px; }
@@ -536,6 +536,20 @@
   #layout-status[data-pending="true"] { color: var(--accent); font-weight: 600; }
   #layout-status[data-invalid="true"] { color: #bc4e35; }
   @media (prefers-reduced-motion: reduce) { .layout-screen { transition: none; } }
+  .layout-screen[data-disabled="true"] { opacity: .58; }
+  [data-platform="windows"] body { grid-template-columns: clamp(112px, 17vw, 168px) minmax(0, 1fr); }
+  [data-platform="windows"] .sidebar { min-height: 0; overflow: auto; }
+  [data-platform="windows"] main { padding-inline: clamp(10px, 2vw, 23px); }
+  [data-platform="windows"] .page { max-width: none; }
+  @media (max-width: 575px) {
+    [data-platform="windows"] body { grid-template-rows: minmax(0, 1fr); }
+    [data-platform="windows"] .sidebar { flex-direction: column; align-items: stretch; border-bottom: 0; }
+    [data-platform="windows"] .sidebar nav { display: grid; }
+    [data-platform="windows"] .sidebar .nav-button { width: 100%; white-space: normal; }
+    [data-platform="windows"] .sidebar-status-list { display: grid; }
+    [data-platform="windows"] #app-version { display: block; }
+    [data-platform="windows"] #status-summary { display: none; }
+  }
   .rule-operations { flex-wrap: wrap; }
   .page { grid-template-columns: minmax(0, 1fr); }
   .rule-table table { table-layout: fixed; }
@@ -584,6 +598,7 @@
       <button type="button" id="sharing-status" class="status-chip" disabled hidden>设备共享</button>
     </div>
     <button type="button" id="status-summary" class="status-chip" aria-label="功能状态" disabled></button>
+    <button type="button" id="sidebar-kvm-return" hidden>拉回本机</button>
     <button type="button" id="app-version" class="edit" title="打开关于" disabled></button>
   </div>
 </aside>
@@ -674,7 +689,7 @@
         </table>
       </div>
     </section>
-    <section class="settings-group" aria-labelledby="scroll-title">
+    <section id="scroll-settings" class="settings-group" aria-labelledby="scroll-title">
       <h2 id="scroll-title" tabindex="-1">滚轮</h2>
       <div class="settings-card">
         <div class="setting-row">
@@ -802,6 +817,7 @@
           <div class="controls"><kbd id="kvm-emergency"></kbd><button type="button" class="record-key" id="record-emergency">录制</button></div>
         </div>
         <p class="hint" id="kvm-safety-hint" hidden></p>
+        <p id="kvm-emergency-default" class="hint"></p>
         <p id="kvm-emergency-warning" class="setting-approval" role="status" hidden>紧急热键注册失败，请更换组合键。</p>
       </div>
     </section>
@@ -813,9 +829,8 @@
       <div id="kvm-layout" class="settings-card layout-panel" hidden>
         <div id="layout-viewport" class="layout-viewport" aria-label="屏幕排布"><div id="layout-stage" class="layout-stage"></div></div>
         <div class="layout-controls">
-          <span class="hint">拖动屏幕贴边，按方向键微调。将指针推向相邻屏幕即可切换。</span>
-          <button id="layout-reset" type="button" disabled>重置</button>
-          <button id="layout-save" class="primary" type="button" disabled>保存排布</button>
+          <span class="hint">拖动屏幕贴边，或按方向键微调。松开后自动保存。将指针推向相邻屏幕即可切换。</span>
+          <button id="layout-retry" type="button" hidden>重试</button>
         </div>
         <span id="layout-status" class="hint" role="status"></span>
       </div>
@@ -837,11 +852,14 @@
     </section>
     <section class="settings-group"><h2>附近设备</h2>
       <div id="kvm-discovered" class="kvm-list"></div>
-      <form id="kvm-manual" class="settings-card setting-row">
-        <label for="kvm-endpoint">手动配对</label>
-        <input id="kvm-endpoint" placeholder="IP[:port]" maxlength="512" required>
-        <button type="submit">配对</button>
-      </form>
+      <details class="settings-card kvm-advanced">
+        <summary>手动添加（进阶）</summary>
+        <form id="kvm-manual" class="setting-row">
+          <label for="kvm-endpoint">手动配对</label>
+          <input id="kvm-endpoint" placeholder="IP[:port]" maxlength="512" required>
+          <button type="submit">配对</button>
+        </form>
+      </details>
     </section>
     <details class="settings-card kvm-advanced">
       <summary>诊断与高级</summary>
@@ -2765,6 +2783,7 @@
   const sharing = window.keyArcSharing;
   const pairedRows = new Map();
   let nearbyKey;
+  const nearbyDetails = new Map();
   function saveSharing(patch) {
     const cfg = appState?.kvm?.config;
     if (cfg?.schemaVersion) return runKVM("kvm.saveSettings", { revision: cfg.revision, patch });
@@ -2845,11 +2864,29 @@
     const record = document.createElement("button");
     record.className = "record-key";
     record.onclick = () => recorder.start(record, id);
-    const grant = kvmButton("更新控制授权", "kvm.pair", { target: id });
-    const control = document.createElement("button");
-    control.type = "button";
-    control.onclick = () => sharing.returnLabel(appState.kvm, id)
-      ? runKVM("kvm.return") : runKVM("kvm.switch", { target: id });
+    const switchLabel = document.createElement("label");
+    switchLabel.className = "controls";
+    const enabledLabel = document.createElement("span");
+    const toggle = document.createElement("span");
+    toggle.className = "toggle";
+    const enabled = document.createElement("input");
+    enabled.type = "checkbox";
+    enabled.setAttribute("role", "switch");
+    const track = document.createElement("span");
+    track.className = "switch-track";
+    track.setAttribute("aria-hidden", "true");
+    toggle.append(enabled, track);
+    switchLabel.append(enabledLabel, toggle);
+    enabled.onchange = async () => {
+      enabled.dataset.pending = "true";
+      enabled.disabled = true;
+      try {
+        await runKVM("kvm.setDeviceEnabled", { target: id, enabled: enabled.checked });
+      } finally {
+        delete enabled.dataset.pending;
+        enabled.disabled = !appState.kvm.config?.schemaVersion;
+      }
+    };
     const shortcut = document.createElement("div");
     shortcut.className = "setting-row paired-shortcut";
     const caption = document.createElement("span");
@@ -2859,7 +2896,7 @@
     shortcut.append(caption, keys);
     const forget = kvmButton("忘记设备", "kvm.forget", { target: id });
     forget.className = "forget";
-    actions.append(grant, control, forget);
+    actions.append(switchLabel, forget);
     header.append(copy, actions);
     const warning = document.createElement("p");
     warning.className = "paired-warning";
@@ -2917,7 +2954,7 @@
     speedCopy.append(speedLabel, speedHint);
     speedRow.append(speedCopy, speedControls);
     card.append(header, warning, shortcut, speedRow, details);
-    return { card, speedRow, speedLabel, speedHint, speed, apply, reset, shortcut, caption, name, status, alias, save, record, binding, control, grant, forget, warning, summary, clear, technical };
+    return { card, speedRow, speedLabel, speedHint, speed, apply, reset, shortcut, caption, name, status, alias, save, record, binding, enabled, enabledLabel, forget, warning, summary, clear, technical };
   }
 
   function drawPaired(kvm, known, controls, statusNames) {
@@ -2941,7 +2978,12 @@
       const alias = cfg.devices?.[id]?.alias ?? "";
       row.name.textContent = alias || device.displayName;
       row.status.dataset.online = String(online);
-      row.status.textContent = t(state?.active ? "当前设备" : online ? "在线" : statusNames[state?.session] ?? "离线");
+      const enabled = sharing.deviceEnabled(device);
+      row.enabled.checked = enabled;
+      row.enabled.disabled = !cfg.schemaVersion || row.enabled.dataset.pending === "true";
+      row.enabledLabel.textContent = t("允许切换");
+      row.enabled.setAttribute("aria-label", t("允许与 {0} 切换", row.name.textContent));
+      row.status.textContent = t(!enabled ? "已停用" : state?.active ? "当前设备" : online ? "在线" : statusNames[state?.session] ?? "离线");
       row.summary.textContent = t("详情");
       row.alias.placeholder = t("设备别名");
       row.alias.setAttribute("aria-label", t("设备别名"));
@@ -2949,12 +2991,10 @@
       row.save.textContent = t("保存");
       row.clear.textContent = t("清除快捷键");
       const key = cfg.hotkeys?.switch?.[id];
-      const canSwitch = controls && device.outboundControl;
+      const canSwitch = controls;
       row.clear.hidden = !key || !canSwitch;
       row.binding.textContent = canSwitch ? sharing.format(key, kvm.platform) : "";
-      const action = sharing.returnLabel(kvm, id);
       row.shortcut.hidden = !canSwitch;
-      row.control.hidden = !action && !canSwitch;
       const speedLabel = sharing.pointerLabel(kvm, id);
       row.speedRow.hidden = !speedLabel;
       row.speedLabel.textContent = t(speedLabel);
@@ -2966,14 +3006,7 @@
       row.shortcut.title = t("按下快捷键，一键切换到这台设备。");
       if (recorder.active() !== row.record) row.record.textContent = t("设快捷键");
       row.record.setAttribute("aria-label", t("为 {0} 设置切换快捷键", row.name.textContent));
-      row.control.textContent = t(action || "切到此设备");
-      row.control.disabled = !action && (!state?.peerReady || !cfg.enabled);
       row.forget.textContent = t("忘记设备");
-      const candidate = kvm.devices?.discovered?.find((entry) => entry.id === id);
-      row.grant.hidden = !candidate || !((controls && candidate.role !== "controller" && !device.outboundControl)
-        || (kvm.role !== "controller" && candidate.role !== "receiver" && !device.inboundControl));
-      row.grant.disabled = !cfg.enabled;
-      row.grant.textContent = t("更新控制授权");
       row.warning.hidden = state?.session !== "blocked";
       row.warning.textContent = t("连接被拒绝。请核对设备指纹，必要时忘记设备并重新配对。");
       row.technical.textContent = [device.displayName, "UUID · " + id, "SHA-256 · " + device.leafSha256,
@@ -3167,11 +3200,14 @@
 
   function renderKVM(kvm, refresh) {
     recorder ??= sharing.createRecorder({ t, current: () => appState.kvm, request, save: saveBinding, feedback: showFeedback });
-    screenLayout ??= window.keyArcLayout.create($("#kvm-layout"), t, request, state => window.showAppState(state));
+    if (!screenLayout) {
+      screenLayout = window.keyArcLayout.create($("#kvm-layout"), t, request, state => window.showAppState(state));
+      window.keyArcLayoutCloseReady = () => screenLayout.closeReady();
+    }
     kvm ??= {};
     const cfg = kvm.config ?? {};
     drawKVMGuide(kvm, cfg);
-    screenLayout.update(kvm, editorLanguage);
+    screenLayout.update(kvm, editorLanguage, appState.page === "sharing");
     drawReceivePicker(kvm, cfg);
     const pending = kvm.pendingPair;
     const roles = { controller: "主控端", receiver: "受控端", both: "双向" };
@@ -3204,6 +3240,8 @@
     const activeName = cfg.devices?.[active]?.alias || kvm.devices?.trusted?.[active]?.displayName;
     $("#kvm-active").textContent = active && activeName ? t("当前设备：{0}", activeName) : "";
     $("#kvm-emergency").textContent = sharing.format(cfg.hotkeys?.return, kvm.platform);
+    $("#kvm-emergency-default").textContent = t("新配置默认使用 {0}，可以自定义。",
+      kvm.platform === "windows" ? "Ctrl + Alt + Win + Space" : "⌃⌥⌘Space");
     $("#record-emergency").disabled = !cfg.schemaVersion;
     $("#kvm-safety-label").textContent = t(sharing.safetyLabel(kvm.role));
     $("#kvm-safety-hint").hidden = kvm.role !== "receiver";
@@ -3211,13 +3249,14 @@
     const returnLabel = sharing.returnLabel(kvm);
     $("#kvm-return").hidden = !returnLabel;
     $("#kvm-return").textContent = t(returnLabel);
+    $("#sidebar-kvm-return").hidden = !returnLabel || appState.page === "sharing";
+    $("#sidebar-kvm-return").textContent = t(returnLabel);
     $("#kvm-prompt").hidden = !pending?.incoming;
     if (pending?.incoming) {
-      const grant = { both: "双方均可控制对方", inbound: "对方可以控制本机", outbound: "本机可以控制对方" };
       $("#kvm-prompt-data").textContent = [
         t("{0}（{1}） · 对方指纹 {2} · 本机指纹 {3}",
           pending.peerName, pending.address, pending.peerFingerprint, pending.localFingerprint),
-        t(grant[pending.direction] ?? ""),
+        t("确认指纹并信任设备后，控制方向随双方当前角色和开关变化。"),
       ].filter(Boolean).join(" · ");
       $("#kvm-allow").onclick = () => runKVM("kvm.allow", { pairId: pending.id });
       $("#kvm-deny").onclick = () => runKVM("kvm.deny", { pairId: pending.id });
@@ -3243,10 +3282,26 @@
     if (next === nearbyKey) return;
     nearbyKey = next;
     const nearby = $("#kvm-discovered");
+    const expanded = new Set([...nearbyDetails].filter(([, details]) => details.open).map(([id]) => id));
+    nearbyDetails.clear();
     nearby.replaceChildren();
     for (const device of kvm.devices?.discovered ?? []) {
       if (known[device.id]) continue;
-      const row = kvmDeviceRow(device.name, [t(roles[device.role] ?? "主控端"), ...device.addresses].join(" · "));
+      const addresses = device.addresses ?? [];
+      const preferred = sharing.preferredAddress(addresses);
+      const row = kvmDeviceRow(device.name, [t(roles[device.role] ?? "主控端"), preferred].filter(Boolean).join(" · "));
+      const details = document.createElement("details");
+      details.className = "paired-details";
+      details.open = expanded.has(device.id);
+      nearbyDetails.set(device.id, details);
+      const summary = document.createElement("summary");
+      summary.textContent = t("详情");
+      const identity = document.createElement("p");
+      identity.className = "path";
+      identity.textContent = [...addresses, "UUID · " + device.id,
+        device.leafSha256 && "SHA-256 · " + device.leafSha256].filter(Boolean).join("\n");
+      details.append(summary, identity);
+      row.copy.append(details);
       row.card.append(kvmButton("配对", "kvm.pair", { target: device.id }, !cfg.enabled));
       nearby.append(row.card);
     }
@@ -3305,7 +3360,7 @@
     saveSharing({ deviceName: input.value });
   };
   $("#kvm-enabled").onchange = (event) => runKVM(event.target.checked ? "kvm.enable" : "kvm.disable");
-  $("#kvm-return").onclick = () => runKVM("kvm.return");
+  $("#kvm-return").onclick = $("#sidebar-kvm-return").onclick = () => runKVM("kvm.return");
   $("#kvm-doctor").onclick = () => runKVM("kvm.doctor");
   $("#kvm-manual").onsubmit = (event) => {
     event.preventDefault();
@@ -3333,6 +3388,9 @@
     const pageChanged = state.page !== appState?.page;
     const languageChanged = setEditorLanguage(state.language ?? "zh-Hans");
     appState = state;
+    document.documentElement.dataset.platform = onWindows() ? "windows" : "macos";
+    $("#scroll-settings").hidden = onWindows();
+    $("#scroll-status").hidden = onWindows();
     if (wasWindowsSharing && (pageChanged || !windowsSharing()
         || (state.kvm?.inputMode && state.kvm.inputMode !== "local") || state.kvm?.handoffTarget)) {
       stopShortcutRecording?.();
@@ -3354,6 +3412,10 @@
     const busy = state.choosingFolder || runningAction;
     renderInputInspector(state, pages.includes("inspector"), busy);
     if (pages.includes("sharing")) renderKVM(state.kvm, pageChanged || languageChanged);
+    else {
+      $("#sidebar-kvm-return").hidden = true;
+      screenLayout?.update(undefined, editorLanguage, false);
+    }
     if (!pages.includes("rules")) {
       renderMouseFeatures(state, true, languageChanged);
       renderReceiverSettings(state);
@@ -3557,7 +3619,9 @@
   $("#app-language").onchange = (event) => runAction("setLanguage", { language: event.target.value });
   $("#remapping-enabled").onchange = (event) => runAction(event.target.checked ? "enable" : "pause");
   $("#input-inspector-enabled").onchange = event => runAction("setInputInspector", { enabled: event.target.checked });
-  $("#reverse-mouse-scroll").onchange = (event) => runAction("setReverseMouseScroll", { enabled: event.target.checked });
+  $("#reverse-mouse-scroll").onchange = (event) => {
+    if (!onWindows()) return runAction("setReverseMouseScroll", { enabled: event.target.checked });
+  };
   $("#mouse-gestures-enabled").onchange = (event) => runAction("setMouseGestures", { enabled: event.target.checked });
   $("#show-gesture-overlay").onchange = (event) => runAction("setGestureOverlay", { enabled: event.target.checked });
   $("#show-in-menu-bar").onchange = (event) => runAction("setMenuBarVisible", { enabled: event.target.checked });

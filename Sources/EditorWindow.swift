@@ -5,12 +5,18 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
     typealias Reply = (Any?, String?) -> Void
     private let asset: URL
     private let webView: WKWebView
+    private let closeGate = EditorCloseGate(build: .current)
     private let handleRequest: ([String: Any], @escaping Reply) -> Void
     var onDocumentEnd: (() -> Void)?
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        onDocumentEnd?()
+        documentEnded()
     }
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { onDocumentEnd?() }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { documentEnded() }
+
+    private func documentEnded() {
+        onDocumentEnd?()
+        closeGate.documentEnded()
+    }
 
     var onClose: (() -> Void)?
 
@@ -79,7 +85,26 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, WKScriptMessageH
         webView.evaluateJavaScript("window.showAppState?.(\(json))")
     }
 
+    func cancelPendingClose() { closeGate.cancel() }
+    func prepareToTerminate() { closeGate.terminate() }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === window else { return true }
+        return closeGate.shouldClose(probe: { [weak webView] reply in
+            guard let webView else { reply(nil); return }
+            // Only a literal false means more saves. Missing API, malformed
+            // results and script errors must never trap the settings window.
+            webView.evaluateJavaScript("window.keyArcLayoutCloseReady?.() !== false") { value, error in
+                reply(error == nil ? value as? Bool : nil)
+            }
+        }, close: { [weak self, weak sender] in
+            guard let self, let sender, self.window === sender else { return }
+            sender.close()
+        })
+    }
+
     func windowWillClose(_ notification: Notification) {
+        closeGate.terminate()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "keyboardRules", contentWorld: .page)
         onClose?()
     }

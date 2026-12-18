@@ -159,16 +159,8 @@ impl Default for Config {
             devices: BTreeMap::new(),
             hotkeys: Hotkeys {
                 emergency: Hotkey {
-                    mods: vec![
-                        Modifier::Control,
-                        Modifier::Option,
-                        if cfg!(windows) {
-                            Modifier::Shift
-                        } else {
-                            Modifier::Command
-                        },
-                    ],
-                    hid: 0x29,
+                    mods: vec![Modifier::Control, Modifier::Option, Modifier::Command],
+                    hid: 0x2c,
                 },
                 switch: BTreeMap::new(),
             },

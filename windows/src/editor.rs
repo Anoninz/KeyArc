@@ -6,11 +6,12 @@ use std::{io, path::Path};
 mod implementation {
     use super::*;
     use crate::platform::wide;
-    use keyarc_windows::ui::{MAX_MESSAGE, PAGE, asset};
+    use keyarc_windows::ui::{CloseStep, LayoutClose, MAX_MESSAGE, PAGE, asset, settings_bounds};
     use std::{
         cell::{Cell, RefCell},
-        rc::Rc,
+        rc::{Rc, Weak},
         sync::mpsc::{Receiver, sync_channel},
+        time::Instant,
     };
     use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
     use windows::{
@@ -28,8 +29,95 @@ mod implementation {
         },
         core::{Error, HSTRING, Interface, PCWSTR, PWSTR, Result, w},
     };
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT as NativeRect},
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+            MonitorFromRect, MonitorFromWindow,
+        },
+        UI::{
+            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            Input::KeyboardAndMouse::EnableWindow,
+            WindowsAndMessaging::{
+                GetCursorPos, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_CLOSE,
+                WM_DPICHANGED, WM_MOVE, WM_SIZE,
+            },
+        },
+    };
 
-    type Browser = Rc<RefCell<Option<Result<(ICoreWebView2Controller, ICoreWebView2)>>>>;
+    type BrowserState = RefCell<Option<Result<(ICoreWebView2Controller, ICoreWebView2)>>>;
+    type Browser = Rc<BrowserState>;
+    struct View {
+        hwnd: HWND,
+        browser: Weak<BrowserState>,
+        navigation: Rc<Cell<Option<u64>>>,
+        close: LayoutClose,
+    }
+
+    // One settings HWND per UI thread. Keep only a weak reference, and never
+    // hold a RefCell borrow across a COM call that can dispatch more messages.
+    thread_local! {
+        static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
+        static POSITIONING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn placement(suggested: Option<NativeRect>, mut dpi: u32) -> Option<[i32; 4]> {
+        unsafe {
+            let mut point = POINT::default();
+            let monitor = if let Some(rect) = &suggested {
+                MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST)
+            } else if GetCursorPos(&mut point) != 0 {
+                MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+            } else {
+                MonitorFromWindow(GetForegroundWindow().0, MONITOR_DEFAULTTONEAREST)
+            };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return None;
+            }
+            let mut y = 0;
+            if dpi == 0 && GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y) < 0 {
+                dpi = 96;
+            }
+            let edges = |r: NativeRect| [r.left, r.top, r.right, r.bottom];
+            Some(settings_bounds(
+                edges(info.rcWork),
+                dpi,
+                suggested.map(edges),
+            ))
+        }
+    }
+
+    fn position(hwnd: HWND, [x, y, w, h]: [i32; 4]) {
+        // SetWindowPos can synchronously announce a DPI change. The target
+        // rectangle is already in that monitor’s physical pixels.
+        POSITIONING.set(true);
+        unsafe {
+            SetWindowPos(
+                hwnd.0,
+                std::ptr::null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+        POSITIONING.set(false);
+    }
+
+    fn resize(hwnd: HWND, controller: &ICoreWebView2Controller) {
+        let mut bounds = RECT::default();
+        unsafe {
+            if GetClientRect(hwnd, &mut bounds).is_ok() && bounds.right > 0 && bounds.bottom > 0 {
+                let _ = controller.SetBounds(bounds);
+            }
+        }
+    }
+
     pub struct Editor {
         window: HWND,
         browser: Browser,
@@ -52,10 +140,57 @@ mod implementation {
         wp: WPARAM,
         lp: LPARAM,
     ) -> LRESULT {
-        // WM_CLOSE uses the default destruction path for this HWND alone.
-        // The settings window never owns the process or session message loop.
+        // Defer only the interactive close. Leave the document visible so
+        // requests, replies and revision-conflict retries continue to flow.
+        if message == WM_CLOSE
+            && VIEW.with_borrow_mut(|slot| {
+                slot.as_mut().filter(|v| v.hwnd == hwnd).is_some_and(|v| {
+                    v.close.request(
+                        crate::platform::device_sharing(),
+                        v.navigation.get(),
+                        Instant::now(),
+                    )
+                })
+            })
+        {
+            unsafe {
+                EnableWindow(hwnd.0, 0);
+            }
+            return LRESULT(0);
+        }
         if message == windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY {
             return LRESULT(0);
+        }
+        if message == WM_DPICHANGED && lp.0 != 0 {
+            if POSITIONING.get() {
+                return LRESULT(0);
+            }
+            let rect = unsafe { *(lp.0 as *const NativeRect) };
+            if let Some(bounds) = placement(Some(rect), wp.0 as u32 & 0xffff) {
+                position(hwnd, bounds);
+                return LRESULT(0);
+            }
+        }
+        if (message == WM_MOVE || message == WM_SIZE && wp.0 != SIZE_MINIMIZED as usize)
+            && let Some(browser) = VIEW.with_borrow(|view| {
+                view.as_ref()
+                    .filter(|v| v.hwnd == hwnd)
+                    .and_then(|v| v.browser.upgrade())
+            })
+            && let Some(controller) = browser.try_borrow().ok().and_then(|b| {
+                b.as_ref()?
+                    .as_ref()
+                    .ok()
+                    .map(|(controller, _)| controller.clone())
+            })
+        {
+            if message == WM_SIZE {
+                resize(hwnd, &controller);
+            } else {
+                unsafe {
+                    let _ = controller.NotifyParentWindowPositionChanged();
+                }
+            }
         }
         unsafe { DefWindowProcW(hwnd, message, wp, lp) }
     }
@@ -79,15 +214,17 @@ mod implementation {
                     lpfnWndProc: Some(window_proc),
                     ..Default::default()
                 });
+                let [x, y, width, height] =
+                    placement(None, 0).unwrap_or([CW_USEDEFAULT, CW_USEDEFAULT, 980, 700]);
                 let window = CreateWindowExW(
                     Default::default(),
                     class,
                     w!("KeyArc"),
                     WS_OVERLAPPEDWINDOW,
-                    CW_USEDEFAULT,
-                    CW_USEDEFAULT,
-                    900,
-                    680,
+                    x,
+                    y,
+                    width,
+                    height,
                     None,
                     None,
                     Some(instance),
@@ -100,6 +237,12 @@ mod implementation {
                 let appdata = HSTRING::from(directory.as_os_str());
                 let loaded_navigation = Rc::new(Cell::new(None));
                 let navigation_callback = Rc::clone(&loaded_navigation);
+                VIEW.set(Some(View {
+                    hwnd: window,
+                    browser: Rc::downgrade(&browser),
+                    navigation: loaded_navigation.clone(),
+                    close: LayoutClose::default(),
+                }));
                 let editor = Self {
                     window,
                     browser,
@@ -141,6 +284,7 @@ mod implementation {
                                                     sender,
                                                     navigation_callback,
                                                 )?;
+                                                resize(window, &controller);
                                                 controller.SetIsVisible(true)?;
                                                 Ok(web)
                                             });
@@ -178,11 +322,63 @@ mod implementation {
         }
 
         pub fn focus(&self) {
+            let cancelled = VIEW.with_borrow_mut(|slot| {
+                slot.as_mut()
+                    .is_some_and(|v| v.hwnd == self.window && v.close.cancel())
+            });
             unsafe {
+                if cancelled {
+                    EnableWindow(self.window.0, 1);
+                }
+                let bounds = placement(None, 0);
                 let _ = ShowWindow(self.window, SW_RESTORE);
+                if let Some(bounds) = bounds {
+                    position(self.window, bounds);
+                }
                 let _ = SetForegroundWindow(self.window);
             }
         }
+        // Called by the existing UI pump after processing Open and Post.
+        // Only the pump may drop the editor, never a WebView callback.
+        pub fn close_ready(&self) -> bool {
+            let step = VIEW.with_borrow_mut(|slot| {
+                slot.as_mut()
+                    .filter(|v| v.hwnd == self.window)
+                    .map_or(CloseStep::Wait, |v| {
+                        v.close.poll(self.navigation(), Instant::now())
+                    })
+            });
+            let reply = match step {
+                CloseStep::Wait => return false,
+                CloseStep::Close => return true,
+                CloseStep::Cancel => {
+                    unsafe {
+                        EnableWindow(self.window.0, 1);
+                    }
+                    return false;
+                }
+                CloseStep::Probe(reply) => reply,
+            };
+            let web = self
+                .browser
+                .borrow()
+                .as_ref()
+                .and_then(|b| b.as_ref().ok())
+                .map(|(_, web)| web.clone());
+            let Some(web) = web else { return true };
+            let failure = reply.clone();
+            let callback = ExecuteScriptCompletedHandler::create(Box::new(move |result, json| {
+                reply.complete(result.is_ok(), &json);
+                Ok(())
+            }));
+            if unsafe { web.ExecuteScript(w!("window.keyArcLayoutCloseReady?.()"), &callback) }
+                .is_err()
+            {
+                failure.complete(false, "");
+            }
+            false
+        }
+
         pub fn visible(&self) -> bool {
             unsafe { IsWindowVisible(self.window).as_bool() }
         }
@@ -204,14 +400,6 @@ mod implementation {
         }
 
         pub fn pop(&self) -> Option<Request> {
-            if let Some(Ok((controller, _))) = self.browser.borrow().as_ref() {
-                let mut bounds = RECT::default();
-                unsafe {
-                    if GetClientRect(self.window, &mut bounds).is_ok() {
-                        let _ = controller.SetBounds(bounds);
-                    }
-                }
-            }
             self.requests.try_recv().ok()
         }
 
@@ -229,6 +417,7 @@ mod implementation {
 
     impl Drop for Editor {
         fn drop(&mut self) {
+            VIEW.set(None);
             if let Some(Ok((controller, _))) = self.browser.borrow_mut().take() {
                 unsafe {
                     let _ = controller.Close();
@@ -396,6 +585,9 @@ impl Editor {
         ))
     }
     pub fn focus(&self) {}
+    pub fn close_ready(&self) -> bool {
+        false
+    }
     pub fn visible(&self) -> bool {
         false
     }

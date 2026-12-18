@@ -58,6 +58,13 @@ final class MenuToggleRow: NSView {
 }
 
 enum SharingMenu {
+    // The old direction fields describe pairing-time roles, not live authorization.
+    static func deviceEnabled(_ peer: [String: Any]?) -> Bool {
+        guard let peer else { return false }
+        guard let flag = peer["enabled"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return true }
+        return flag.boolValue
+    }
+
     static func returnLabel(_ state: [String: Any]) -> String? {
         if state["handoffTarget"] is String { return "取消切换" }
         switch state["inputMode"] as? String {
@@ -92,7 +99,7 @@ enum SharingMenu {
         let aliases = (state["config"] as? [String: Any])?["devices"] as? [String: [String: Any]]
         return peers.compactMap { id, record -> (id: String, name: String, ready: Bool)? in
             let online = states[id]?["session"] as? String == "ready"
-            guard online || state["retryTarget"] as? String == id, record["outboundControl"] as? Bool == true,
+            guard online || state["retryTarget"] as? String == id, deviceEnabled(record),
                   let name = record["displayName"] as? String else { return nil }
             let alias = aliases?[id]?["alias"] as? String ?? ""
             return (id, alias.isEmpty ? name : alias, online && states[id]?["peerReady"] as? Bool == true)

@@ -146,38 +146,34 @@
     const find = (id) => section.querySelector("#" + id);
     const viewport = find("layout-viewport");
     const stage = find("layout-stage");
-    const reset = find("layout-reset");
-    const save = find("layout-save");
+    const retry = find("layout-retry");
     const status = find("layout-status");
     const cards = new Map();
-    let state, nodes = [], selected, revision, drag, result, dirty = false, saving = false, feedback = "";
+    let state, nodes = [], selected, drag, nudge, saving = false, error = "";
     let factor = 1, origin = [0, 0], refreshKey = "";
-    const moved = new Set();
-    let pending = false;
+    const edits = new Map();
 
     function model(kvm) {
       const saved = new Map((kvm.config.topology?.remoteNodes ?? []).map((node) => [node.id, node.rect]));
-      const edits = new Map(nodes.filter((node) => node.remote).map(({ id, rect }) => [id, rect]));
       const displays = (kvm.displays ?? []).map((display) => ({
         id: "display:" + display.id, rect: display.rect.map(Math.round),
         name: display.displayName || t(display.primary ? "主显示器" : "本机显示器"),
         hint: `${display.rect[2]}×${display.rect[3]} · ${display.scalePercent || 100}%`,
         primary: display.primary,
       }));
-      const remotes = Object.entries(kvm.devices?.trusted ?? {}).filter(([, peer]) => peer.outboundControl)
-        .map(([id, peer]) => {
+      const remotes = Object.entries(kvm.devices?.trusted ?? {}).map(([id, peer]) => {
           const status = kvm.deviceStates?.[id];
           const screen = status?.peerScreen;
 
           const node = "peer:" + id;
-          const current = (dirty ? edits.get(node) : null) ?? saved.get(node);
+          const current = saved.get(node);
           // A temporarily offline device keeps its last saved logical size.
           const [w, h] = !screen && current ? current.slice(2) : dimensions(screen);
           const count = screen?.displayCount || 1;
           return {
             id: node, remote: true, displayName: screen?.displayName, name: kvm.config.devices?.[id]?.alias || peer.displayName,
             rect: current ? [current[0], current[1], w, h] : [0, 0, w, h],
-            unplaced: !current, online: status?.session === "ready",
+            unplaced: !current, online: status?.session === "ready", disabled: peer.enabled === false,
             hint: `${w}×${h} · ${screen?.scalePercent || 100}%` + (count > 1 ? " · " + t("{0} 屏", count) : ""),
           };
         });
@@ -186,7 +182,7 @@
       const primary = displays.find((node) => node.primary);
       if (primary) placed.set("display:primary", primary);
       const links = kvm.config.topology?.links ?? [];
-      if (!dirty) for (let i = 0; i < remotes.length; i++) {
+      for (let i = 0; i < remotes.length; i++) {
         for (const link of links) {
           const anchor = placed.get(link.from);
           const node = remotes.find(({ id }) => id === link.to);
@@ -200,6 +196,14 @@
           node.unplaced = false;
           placed.set(node.id, node);
         }
+      }
+      // Reconstruct saved seams before applying edits so moving an anchor
+      // does not shift a peer whose saved position was just acknowledged.
+      for (const node of remotes) {
+        const edit = edits.get(node.id);
+        if (!edit) continue;
+        node.rect = [edit[0], edit[1], ...node.rect.slice(2)];
+        node.unplaced = false;
       }
       // Reserve saved positions first, even if the new peer sorts before them.
       const all = [...displays, ...remotes.filter((node) => !node.unplaced)];
@@ -231,24 +235,31 @@
       element.style.height = h * factor + "px";
     }
 
-    function inspect() {
-      const primary = nodes.find((node) => node.primary);
+    function topologyFor(layoutNodes, moving = []) {
+      const primary = layoutNodes.find((node) => node.primary);
       const saved = state.config.topology?.links ?? [];
-      const suspended = saved.filter((link) => [link.from, link.to].some((id) => id.startsWith("display:")
-        && !sourceOf(id) && !(id === "display:primary" && primary))
-        && [link.from, link.to].every((id) => !id.startsWith("peer:") || (sourceOf(id) && !moved.has(id))));
-      result = buildLayout(nodes, state.config.edge?.cornerDp ?? 24, suspended);
+      const ids = new Set(layoutNodes.map(({ id }) => id));
+      if (primary) ids.add("display:primary");
+      const suspended = saved.filter((link) => [link.from, link.to].some((id) => id.startsWith("display:") && !ids.has(id))
+        && [link.from, link.to].every((id) => !id.startsWith("peer:")
+          || (ids.has(id) && !edits.has(id) && !moving.includes(id))));
+      return { primary, saved, suspended, result: buildLayout(layoutNodes, state.config.edge?.cornerDp ?? 24, suspended) };
+    }
+
+    function inspect() {
+      const { primary, saved, suspended, result } = topologyFor(nodes, [drag?.node.id, nudge?.id]);
       const connected = new Set(saved.flatMap((link) => [link.from, link.to]));
       const unlinked = nodes.some((node) => node.remote && !connected.has(node.id));
-      pending = dirty || unlinked || (!result.error && signature(result.links, primary) !== signature(saved, primary));
-      const prompt = unlinked ? "新配对设备已放入画布，请确认位置并点击「保存排布」使其生效。"
-        : "排布尚未生效，请点击「保存排布」。";
-      const message = pending ? result.error || prompt : suspended.length ? "部分接缝正在等待屏幕重连" : "";
-      status.textContent = t(feedback && !(pending && feedback === "排布已保存") ? feedback : message);
-      status.dataset.pending = String(pending);
-      status.dataset.invalid = String(Boolean(pending && result.error));
-      save.disabled = saving || !pending || Boolean(result.error) || drag !== undefined;
-      reset.disabled = saving || !dirty || drag !== undefined;
+      const pending = edits.size > 0 || drag?.moved || Boolean(nudge) || unlinked ||
+        (!result.error && signature(result.links, primary) !== signature(saved, primary));
+      const prompt = unlinked ? "新配对设备已放入画布，拖动后自动保存。" : "调整屏幕位置后自动保存。";
+      const message = result.error || error || (saving ? "正在保存排布…" : pending ? prompt
+        : suspended.length ? "部分接缝正在等待屏幕重连" : "");
+      status.textContent = t(message);
+      status.dataset.pending = String(Boolean(pending));
+      status.dataset.invalid = String(Boolean(result.error || error));
+      retry.hidden = !error || !edits.size || Boolean(result.error);
+      retry.disabled = saving || Boolean(drag || nudge);
       stage.querySelectorAll(".layout-seam").forEach((line) => line.remove());
       for (const link of (pending ? result.links : saved) ?? []) {
         const from = sourceOf(link.from) ?? (link.from === "display:primary" ? primary : null);
@@ -290,6 +301,7 @@
         card.className = "layout-screen";
         card.dataset.remote = String(Boolean(node.remote));
         card.dataset.primary = String(Boolean(node.primary));
+        card.dataset.disabled = String(Boolean(node.disabled));
         const label = document.createElement("strong");
         label.textContent = node.name;
         const hint = document.createElement("span");
@@ -301,30 +313,42 @@
           card.append(display);
         }
         card.append(hint);
-        card.title = [node.primary && t("主显示器"), node.name, node.displayName, node.hint].filter(Boolean).join(" · ");
+        card.title = [node.primary && t("主显示器"), node.name, node.displayName, node.hint,
+          node.disabled && t("已停用")].filter(Boolean).join(" · ");
         card.setAttribute("aria-label", card.title);
         if (node.remote) {
           const connection = document.createElement("span");
-          connection.textContent = t(node.online ? "在线" : "离线");
+          connection.textContent = t(node.disabled ? "已停用" : node.online ? "在线" : "离线");
           card.append(connection);
           card.type = "button";
           card.addEventListener("focus", () => choose(node.id));
           card.addEventListener("click", () => choose(node.id));
           card.addEventListener("keydown", (event) => {
             const direction = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
-            if (!direction || saving || drag) return;
+            if (!direction || drag || (nudge && nudge !== node)) return;
             event.preventDefault();
+            nudge = node;
             const step = event.shiftKey ? 10 : 1;
             node.rect[0] += direction[0] * step;
             node.rect[1] += direction[1] * step;
-            moved.add(node.id);
-            dirty = true;
-            feedback = "";
             fit();
             draw();
           });
+          const finishNudge = () => {
+            if (nudge !== node) return;
+            nudge = undefined;
+            commit(node);
+          };
+          card.addEventListener("keyup", (event) => {
+            if (event.key.startsWith("Arrow")) finishNudge();
+          });
+          card.addEventListener("blur", () => {
+            if (nudge !== node) return;
+            nudge = undefined;
+            refresh();
+          });
           card.addEventListener("pointerdown", (event) => {
-            if (event.button !== 0 || saving || drag) return;
+            if (event.button !== 0 || nudge || drag) return;
             choose(node.id);
             card.focus({ preventScroll: true });
             drag = { id: event.pointerId, node, start: [event.clientX, event.clientY], original: [...node.rect], moved: false };
@@ -338,21 +362,23 @@
             drag.moved = true;
             const [x, y, w, h] = drag.original;
             node.rect = snap([x + dx / factor, y + dy / factor, w, h], nodes.filter((item) => item !== node), 11 / factor);
-            moved.add(node.id);
-            dirty = true;
-            feedback = "";
             draw();
           });
           const finish = (event) => {
             if (drag?.id !== event.pointerId) return;
-            if (event.type === "pointercancel") node.rect = drag.original;
+            const changed = event.type === "pointerup" && drag.moved;
+            if (!changed) node.rect = drag.original;
             drag = undefined;
             delete card.dataset.dragging;
-            fit();
-            draw();
+            if (changed) commit(node);
+            else {
+              refresh();
+              if (!error) void flush();
+            }
           };
           card.addEventListener("pointerup", finish);
           card.addEventListener("pointercancel", finish);
+          card.addEventListener("lostpointercapture", finish);
         }
         cards.set(node.id, card);
         stage.append(card);
@@ -362,54 +388,89 @@
       draw();
     }
 
-    reset.addEventListener("click", () => {
-      if (saving || drag) return;
-      moved.clear();
-      dirty = false;
-      feedback = "";
-      revision = state.configRevision;
+    function pruneEdits() {
+      for (const id of edits.keys()) {
+        if (!Object.hasOwn(state.devices?.trusted ?? {}, id.slice(5))) edits.delete(id);
+      }
+    }
+
+    function refresh() {
+      if (drag || nudge || section.hidden) return;
+      pruneEdits();
       nodes = model(state);
       rebuild();
-    });
-    save.addEventListener("click", async () => {
-      if (saving || drag || !pending || result.error) return;
+    }
+
+    function commit(node) {
+      edits.set(node.id, [...node.rect]);
+      error = "";
+      refresh();
+      void flush();
+    }
+
+    async function flush() {
+      if (saving || !edits.size || !state?.config?.schemaVersion) return;
       saving = true;
-      inspect();
+      error = "";
+      let retries = 1;
       try {
-        const next = await request(saveRequest(revision, result));
-        dirty = false;
-        feedback = "排布已保存";
-        moved.clear();
-        refreshKey = "";
-        applyState(next);
-      } catch (error) {
-        feedback = error?.message || "无法保存排布";
-        try {
-          const latest = await request({ action: "kvm.state" });
-          revision = latest.kvm?.configRevision ?? revision;
-          applyState(latest);
-        } catch { /* Preserve the draft until the next update. */ }
+        while (edits.size && state?.config?.schemaVersion) {
+          pruneEdits();
+          if (!edits.size) break;
+          const { result } = topologyFor(model(state));
+          if (result.error) break;
+          const sent = new Map(edits);
+          const revision = state.configRevision;
+          if (!section.hidden) inspect();
+          try {
+            const next = await request(saveRequest(revision, result));
+            // A newer edit of the same screen owns a different rect.
+            for (const [id, rect] of sent) if (edits.get(id) === rect) edits.delete(id);
+            applyState(next);
+            refresh();
+            retries = 1;
+          } catch (failure) {
+            try {
+              const latest = await request({ action: "kvm.state" });
+              applyState(latest);
+            } catch { /* Keep the unsaved edits and report the save failure. */ }
+            if (state?.configRevision !== revision && retries > 0) {
+              retries--;
+              continue;
+            }
+            error = failure?.message || "无法保存排布";
+            break;
+          }
+        }
       } finally {
         saving = false;
-        inspect();
+        if (!section.hidden) inspect();
       }
-    });
-    new ResizeObserver(() => { fit(); if (state) draw(); }).observe(viewport);
+    }
+
+    retry.addEventListener("click", () => flush());
+    new ResizeObserver(() => { if (!section.hidden && state) { fit(); draw(); } }).observe(viewport);
 
     return {
-      update(kvm, language) {
+      closeReady: () => !saving,
+      update(kvm, locale, visible = true) {
         const config = kvm?.config ?? {};
-        section.hidden = !config.schemaVersion || kvm.role === "receiver" ||
-          !Object.values(kvm.devices?.trusted ?? {}).some((device) => device.outboundControl);
-        if (section.hidden) return;
-        const key = JSON.stringify([kvm.configRevision, config.revision, config.topology, config.edge, kvm.displays, kvm.devices?.trusted,
-          Object.entries(kvm.deviceStates ?? {}).map(([id, state]) => [id, state.session, state.peerScreen]), language]);
-        if (key === refreshKey || drag) return;
+        if (kvm) state = kvm;
+        if (!visible || !config.schemaVersion || kvm.role === "receiver" ||
+            !Object.keys(kvm.devices?.trusted ?? {}).length) {
+          const capture = drag && { id: drag.id, card: cards.get(drag.node.id) };
+          drag = nudge = undefined;
+          section.hidden = true;
+          if (capture?.card?.hasPointerCapture?.(capture.id)) capture.card.releasePointerCapture(capture.id);
+          refreshKey = "";
+          return;
+        }
+        section.hidden = false;
+        const key = JSON.stringify([kvm.configRevision, config.revision, config.topology, config.edge, config.devices, kvm.displays,
+          kvm.devices?.trusted, Object.entries(kvm.deviceStates ?? {}).map(([id, state]) => [id, state.session, state.peerScreen]), locale]);
+        if (key === refreshKey) return;
         refreshKey = key;
-        state = kvm;
-        if (!dirty) revision = kvm.configRevision;
-        nodes = model(kvm);
-        rebuild();
+        refresh();
       },
     };
   }
