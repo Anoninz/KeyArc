@@ -393,7 +393,6 @@ final class InputRouter {
     private var isolatedHigh = Set<Int>()
     private var cancellingEscape = false
     var drained: (() -> Void)?
-    var interrupted: (() -> Void)?
 
     @discardableResult
     func inspect(_ enabled: Bool) -> UInt64 {
@@ -430,7 +429,6 @@ final class InputRouter {
         onOwnerAsync {
             defer { self.receiverSlots.signal() }
             guard self.bufferEpoch == epoch, self.inspecting(epoch) else { return }
-            if !self.testing && IsSecureEventInputEnabled() { self.interrupt(); return }
             self.inspection.append(sample)
         }
     }
@@ -449,12 +447,6 @@ final class InputRouter {
     func samples() -> [InputSample]? {
         precondition(testing)
         return inspecting(bufferEpoch) ? inspection.drain() : nil
-    }
-
-    private func interrupt() {
-        settings.mouseRecording?.finish()
-        inspect(false)
-        interrupted?()
     }
 
     private var settings = Settings()
@@ -784,7 +776,8 @@ final class InputRouter {
             self.cancelCue()
             if !self.testing { self.flush() }
             self.returnLocal()
-            self.interrupt()
+            self.settings.mouseRecording?.finish()
+            self.inspect(false)
             self.gestures.invalidateClicks()
             self.scroll.discardDeferred()
             self.releaseMappings(mouse: true, keys: true, post: canPost || self.appliedCanPost)
@@ -803,8 +796,8 @@ final class InputRouter {
     // capture thread. Tests feed constructed events without installing a tap.
     func route(_ event: CGEvent, type: CGEventType) -> CGEvent? {
         let epoch = bufferEpoch
-        if !testing && (inspecting(epoch) || settings.mouseRecording?.finished == false) && IsSecureEventInputEnabled() {
-            interrupt()
+        if !testing, let recording = settings.mouseRecording, !recording.finished, IsSecureEventInputEnabled() {
+            recording.finish()
         }
         // A marker can only bypass routing. It never authorizes a receiver
         // action, records a draft, or replaces the original KVM decision.
@@ -1139,8 +1132,12 @@ final class InputRouter {
     }
 
     private func restorePhysicalState(installed: Bool) {
-        if installed { resync(recovering: true) }
-        else { installationFailed() }
+        if installed {
+            resync(recovering: true)
+        } else {
+            inspect(false)
+            installationFailed()
+        }
     }
 
     private func resync(recovering: Bool, key: (Int) -> Bool = InputRouter.keyDown,
@@ -1217,7 +1214,8 @@ final class InputRouter {
         gestures.discardDeferred()
         gesturePulses.removeAll()
         returnLocal()
-        interrupt()
+        settings.mouseRecording?.finish()
+        inspection.reset(active: inspecting(bufferEpoch))
         releaseMappings(mouse: true, keys: true, post: true)
         gestures.cancel()
         releaseDelivered()

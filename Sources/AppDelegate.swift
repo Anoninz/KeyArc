@@ -164,11 +164,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { self?.refreshListeners(checkNaturalScroll: false) }
         }
         inputRouter.receiverReleaseChanged = inputRouter.drained
-        inputRouter.interrupted = { [weak self] in
-            DispatchQueue.main.async {
-                if self?.inspector?.enabled == true { self?.inspector?.suspend() }
-            }
-        }
         for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
             DistributedNotificationCenter.default().addObserver(
                 self, selector: #selector(lockChanged(_:)), name: Notification.Name(name),
@@ -1093,7 +1088,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             editorVisibleBeforeAuthorization = nil
             visibleEditor.restoreAfterAuthorization()
         }
-        if !permissionGranted { inspector?.suspend() }
+        if !permissionGranted { inspector?.permissionLost() }
         let keyboard = rules.hasRules && wantsRemapping
         let gesturesAvailable = wantsMouseGestures
         let scrollAvailable = wantsMouseScrollReversal && inputRouter.scrollAvailable
@@ -1455,7 +1450,7 @@ private extension AppDelegate {
             guard hasInputPermission() else { requestInputPermission(); return }
             if inspector == nil {
                 let panel = InputInspector(router: inputRouter)
-                panel.permitted = { [weak self] in self?.sessionSafe == true }
+                panel.permitted = { [weak self] in self?.hasInputPermission() == true }
                 panel.changed = { [weak self] listenerChanged, stateChanged in
                     guard let self else { return }
                     if stateChanged { self.publishState() }
@@ -1463,7 +1458,7 @@ private extension AppDelegate {
                     if self.inspector?.needsListener == true {
                         self.refreshListeners(retry: true, checkNaturalScroll: false)
                     } else {
-                        // Stop capture and clear the UI before waiting for owner cleanup.
+                        // Stop capture before waiting for owner cleanup.
                         self.inputRouter.afterOwner { [weak self] in
                             self?.refreshListeners(checkNaturalScroll: false)
                         }
@@ -1480,7 +1475,6 @@ private extension AppDelegate {
         if active { inactiveSources.remove(source) }
         else {
             inactiveSources.insert(source)
-            if inspector?.enabled == true { inspector?.suspend() }
             finishMouse()
         }
     }
@@ -1494,8 +1488,5 @@ extension AppDelegate {
     func applicationDidResignActive(_ notification: Notification) {
         kvm?.backgrounded()
         finishMouse()
-    }
-    func applicationDidHide(_ notification: Notification) {
-        if inspector?.enabled == true { inspector?.suspend() }
     }
 }

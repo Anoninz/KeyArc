@@ -296,10 +296,10 @@ final class InspectorHistory {
 }
 
 // Main-thread lifecycle. Opening a window, requesting a listener and actually
-// observing input are separate steps. Only an explicit open/resume can arm it.
+// observing input are separate steps.
 final class InspectorSession {
     enum Phase {
-        case closed, waitingForVisibility, starting, running, paused, interrupted
+        case closed, waitingForVisibility, starting, running, paused, permission, interrupted
 
         var startingUp: Bool { self == .waitingForVisibility || self == .starting }
         var webState: [String: Bool] {
@@ -312,6 +312,7 @@ final class InspectorSession {
     private let router: InputRouter
     let history: InspectorHistory
     private(set) var phase = Phase.closed
+    private var phaseBeforePermission = Phase.waitingForVisibility
     private(set) var epoch: UInt64 = 0
     private(set) var timer: Timer?
     var tick: (() -> Void)?
@@ -335,7 +336,7 @@ final class InspectorSession {
             epoch = router.inspect(next == .running)
         }
         history.setRunning(next == .running)
-        if !next.needsWatch { history.clear() }
+        if next == .closed { history.clear() }
         if phase.needsWatch {
             if timer == nil {
                 let heartbeat = Timer(timeInterval: 0.08, repeats: true) { [weak self] timer in
@@ -362,28 +363,39 @@ final class InspectorSession {
         if phase != .closed { move(to: .interrupted) }
     }
 
+    func permissionLost() {
+        guard phase != .closed && phase != .permission else { return }
+        phaseBeforePermission = phase
+        move(to: .permission)
+    }
+
     func pause() {
         if phase.needsListener || phase == .waitingForVisibility { move(to: .paused) }
     }
 
     func resume(windowOpen: Bool, permitted: Bool) {
         guard phase == .paused || phase == .interrupted else { return }
-        guard windowOpen && permitted else { suspend(); return }
+        guard permitted else { permissionLost(); return }
+        guard windowOpen else { return }
         move(to: .starting)
     }
 
     func check(windowOpen: Bool, occluded: Bool = false, permitted: Bool, listener: Bool? = nil) {
         guard phase.needsWatch else { return }
-        guard permitted else { suspend(); return }
-        guard windowOpen else {
-            if phase != .waitingForVisibility { suspend() }
-            return
-        }
+        guard permitted else { permissionLost(); return }
         switch phase {
+        case .permission:
+            let previous = phaseBeforePermission
+            if previous == .paused || previous == .interrupted {
+                move(to: previous)
+            } else {
+                move(to: .waitingForVisibility)
+                check(windowOpen: windowOpen, occluded: occluded, permitted: true)
+            }
         case .waitingForVisibility:
             // AppKit reports initial visibility asynchronously. Later occlusion
             // also happens in Mission Control, across Spaces, or behind a window.
-            guard !occluded else { return }
+            guard windowOpen && !occluded else { return }
             move(to: .starting)
         case .starting:
             // A short host refresh timeout is not a failed tap installation.
@@ -391,7 +403,7 @@ final class InspectorSession {
             if router.stalled { suspend() }
             else if let listener { move(to: listener && router.healthy ? .running : .interrupted) }
         case .running:
-            if listener == false || !router.healthy || !router.inspecting(epoch) { suspend() }
+            if listener == false || router.stalled || !router.inspecting(epoch) { suspend() }
         default: break
         }
     }
@@ -505,7 +517,7 @@ struct InspectorHUDEntry {
             held.filter { Modifiers.matches($0, name) }.sorted()
         }
         let mods = names.map { Self.symbol($0, english: english) }.joined(separator: " ")
-        modifiers = "mods=" + (mods.isEmpty ? (english ? "none" : "无") : mods)
+        modifiers = (english ? "Mods=" : "修饰键=") + (mods.isEmpty ? (english ? "none" : "无") : mods)
         let code = sample.code
         let key = keyboard ? KeyMap.position(code) : ""
         let direction: String
@@ -531,7 +543,7 @@ struct InspectorHUDEntry {
         default: edge = ""
         }
         // macOS sets Fn on arrow events even without a physical Fn press.
-        // Keep the original flag in mods and flags, not in the shortcut title.
+        // Keep the original flag in the metadata.
         let arrow = keyboard && (123...126).contains(code)
         let chord = sample.type == .flagsChanged ? [] : names.filter { !arrow || $0 != "fn" }
             .map { Self.symbol($0, english: english, sides: false) }
@@ -614,14 +626,20 @@ struct InspectorHUDControls {
 
     init(phase: InspectorSession.Phase, english: Bool) {
         title = english ? "KeyArc Input Inspector" : "KeyArc 输入检测"
-        paused = phase == .paused || phase == .interrupted
+        let permissionMissing = phase == .permission
+        paused = phase == .paused || phase == .interrupted || permissionMissing
         pauseSymbol = paused ? "play.fill" : "pause.fill"
         labels = [paused ? (english ? "Resume" : "继续") : (english ? "Pause" : "暂停"),
                   english ? "Clear history" : "清空历史", english ? "Close" : "关闭"]
-        idle = phase.startingUp ? (english ? "Starting…" : "正在启动…")
-            : paused ? (english ? "Paused" : "已暂停") : (english ? "Ready" : "监听中")
-        prompt = paused ? (english ? "Resume when input is available" : "输入可用后请手动继续")
-            : (english ? "Press a key or click a mouse button" : "按下键盘按键或点击鼠标按钮")
+        if permissionMissing {
+            idle = english ? "Permission required" : "缺少辅助功能权限"
+            prompt = english ? "Allow Accessibility access in System Settings" : "请在系统设置中授予辅助功能权限"
+        } else {
+            idle = phase.startingUp ? (english ? "Starting…" : "正在启动…")
+                : paused ? (english ? "Paused" : "已暂停") : (english ? "Ready" : "监听中")
+            prompt = paused ? (english ? "Resume when input is available" : "输入可用后请手动继续")
+                : (english ? "Press a key or click a mouse button" : "按下键盘按键或点击鼠标按钮")
+        }
     }
 }
 
@@ -644,7 +662,10 @@ final class InspectorHUDView: NSVisualEffectView {
     private typealias Tone = InspectorHUDEntry.Tone
     private static let muted = NSColor(srgbRed: 0.70, green: 0.75, blue: 0.82, alpha: 1)
     private static let light = NSColor.white.withAlphaComponent(0.065)
-    private final class Document: NSView { override var isFlipped: Bool { true } }
+    private final class Document: NSView {
+        override var isFlipped: Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+    }
     private final class Button: NSButton {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override var needsPanelToBecomeKey: Bool { false }
@@ -709,24 +730,45 @@ final class InspectorHUDView: NSVisualEffectView {
         }
     }
 
-    private final class Row {
+    private final class Row: NSView {
+        override var isFlipped: Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+        override var needsPanelToBecomeKey: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        private let select: () -> Void
+        private var selectable = false
         let key = label(Layout.rowKey, 12, .semibold)
         let badge = Pill(Layout.rowBadge, size: 10.5)
         let origin = label(Layout.rowSource, 10.5, .regular, muted)
         let app = label(Layout.rowApp, 10.5, .medium, muted)
         let line = NSView(frame: NSRect(x: 3, y: Layout.rowHeight - 1, width: 327, height: 1))
 
-        init(in list: NSView, index: Int) {
+        init(index: Int, select: @escaping () -> Void) {
+            self.select = select
+            super.init(frame: NSRect(x: 0, y: CGFloat(index) * Layout.rowHeight,
+                                     width: Layout.documentSize(0).width, height: Layout.rowHeight))
             key.lineBreakMode = .byTruncatingMiddle
             app.alignment = .right
             tint(line, light)
-            let container = Document(frame: NSRect(x: 0, y: CGFloat(index) * Layout.rowHeight,
-                                                    width: 331, height: Layout.rowHeight))
-            for view in [key, badge, origin, app, line] { container.addSubview(view) }
-            list.addSubview(container)
+            for view in [key, badge, origin, app, line] { addSubview(view) }
         }
 
-        func show(_ entry: InspectorHUDEntry?) {
+        required init?(coder: NSCoder) { nil }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            selectable && super.hitTest(point) != nil ? self : nil
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            if selectable { select() }
+        }
+
+        func show(_ entry: InspectorHUDEntry?, selectable: Bool, selected: Bool) {
+            isHidden = entry == nil
+            self.selectable = selectable && entry != nil
+            tint(self, selected ? Tone.blue.color.withAlphaComponent(0.26) : .clear, radius: 6)
+            layer?.borderWidth = selected ? 1 : 0
+            layer?.borderColor = Tone.blue.color.withAlphaComponent(0.8).cgColor
             key.stringValue = entry?.rowKey ?? ""
             badge.show(entry?.rowBadge ?? "", entry?.tone ?? .neutral)
             origin.stringValue = entry?.rowSource ?? ""
@@ -756,6 +798,17 @@ final class InspectorHUDView: NSVisualEffectView {
     private let scroll = NSScrollView(frame: Layout.scroll)
     private let list = Document()
     private var rows: [Row] = []
+    private var selectedRow: Int?
+    private var visibleEntries: [InspectorHUDEntry] = []
+    private var frontmostApp = ""
+
+    #if KVM_TESTS
+    var testCard: [String] {
+        [app.text.stringValue, headline.stringValue, edge.stringValue, raw.stringValue,
+         mods.stringValue, source.stringValue, outcome.stringValue, status.text.stringValue]
+    }
+    func testRow(_ index: Int) -> NSView { rows[index] }
+    #endif
 
     init() {
         super.init(frame: Layout.frame)
@@ -790,7 +843,8 @@ final class InspectorHUDView: NSVisualEffectView {
         scroll.automaticallyAdjustsContentInsets = false
         list.frame.size = Layout.documentSize(0)
         scroll.documentView = list
-        rows = (0..<20).map { Row(in: list, index: $0) }
+        rows = (0..<20).map { index in Row(index: index) { [weak self] in self?.selectRow(index) } }
+        rows.forEach { list.addSubview($0) }
         for view in [shade, card, result, wheelBackground, title, app, status, icon, headline, edge,
                      raw, mods, source, outcome, recent, wheel, scroll, hint] { addSubview(view) }
         for (button, rect) in zip([pause, clear, closeButton], Layout.controls) {
@@ -832,21 +886,46 @@ final class InspectorHUDView: NSVisualEffectView {
     }
 
     func showApp(_ value: String) {
-        if app.text.stringValue != value {
-            app.show(InspectorHUDEntry.oneLine(value), .neutral, right: false)
-        }
+        frontmostApp = InspectorHUDEntry.oneLine(value)
+        if selectedRow == nil { renderApp(frontmostApp) }
     }
+
+    private func renderApp(_ value: String) {
+        if app.text.stringValue != value { app.show(value, .neutral, right: false) }
+    }
+
+    private func selectRow(_ index: Int) {
+        selectedRow = index
+        showEntries(phase: .paused, english: english)
+    }
+
+    private var english = false
 
     func show(_ entries: [InspectorHUDEntry], wheelSample: InspectorHUDEntry?,
               phase: InspectorSession.Phase, english: Bool) {
-        // Entries are newest first. Always scrub unused labels, even when hidden.
-        let entries = phase.needsWatch ? entries : []
-        let wheelSample = phase.needsWatch ? wheelSample : nil
-        let latest = entries.first
+        visibleEntries = phase == .closed ? [] : entries
+        self.english = english
+        if phase != .paused || selectedRow.map({ !visibleEntries.indices.contains($0) }) == true {
+            selectedRow = nil
+        }
+        showEntries(phase: phase, english: english)
+        wheelBackground.isHidden = wheelSample == nil || phase == .closed
+        wheel.stringValue = wheelBackground.isHidden ? "" : wheelSample?.wheelLabel ?? ""
+        wheel.textColor = wheelSample?.tone.color ?? .white
+    }
+
+    private func showEntries(phase: InspectorSession.Phase, english: Bool) {
+        let selection = selectedRow.map { visibleEntries[$0] }
+        let latest = selection ?? visibleEntries.first
         let controls = InspectorHUDControls(phase: phase, english: english)
         let paused = controls.paused
-        if !phase.needsWatch { showApp("") }
-        status.show(latest?.badge ?? controls.idle, latest?.tone ?? (paused ? .amber : .blue))
+        let permissionMissing = phase == .permission
+        renderApp(selection?.app ?? frontmostApp)
+        if permissionMissing {
+            status.show(controls.idle, .red)
+        } else {
+            status.show(latest?.badge ?? controls.idle, latest?.tone ?? (paused ? .amber : .blue))
+        }
         icon.image = NSImage(systemSymbolName: latest?.keyboard == false ? "computermouse.fill" : "keyboard",
                              accessibilityDescription: nil)
         icon.frame = Layout.icon.offsetBy(dx: 0, dy: latest == nil ? 22 : 0)
@@ -864,13 +943,13 @@ final class InspectorHUDView: NSVisualEffectView {
         source.stringValue = latest?.source ?? ""
         outcome.stringValue = latest?.outcome ?? controls.prompt
         outcome.textColor = latest?.tone.color ?? Tone.neutral.color
-        recent.stringValue = (paused ? (english ? "Paused" : "已暂停") : (english ? "Recent" : "最近输入")) + "  \(entries.count)/20"
-        wheelBackground.isHidden = wheelSample == nil
-        wheel.stringValue = wheelSample?.wheelLabel ?? ""
-        wheel.textColor = wheelSample?.tone.color ?? .white
-        list.frame.size = Layout.documentSize(entries.count)
-        for (index, row) in rows.enumerated() { row.show(index < entries.count ? entries[index] : nil) }
-        if entries.isEmpty { list.scroll(.zero) }
+        recent.stringValue = (paused ? (english ? "Paused" : "已暂停") : (english ? "Recent" : "最近输入")) + "  \(visibleEntries.count)/20"
+        list.frame.size = Layout.documentSize(visibleEntries.count)
+        for (index, row) in rows.enumerated() {
+            let entry = visibleEntries.indices.contains(index) ? visibleEntries[index] : nil
+            row.show(entry, selectable: phase == .paused, selected: index == selectedRow)
+        }
+        if visibleEntries.isEmpty { list.scroll(.zero) }
     }
 
     func showFailure() { outcome.stringValue = L("监听未启动") }
@@ -905,6 +984,7 @@ final class InputInspector: NSObject, NSWindowDelegate {
 
     #if KVM_TESTS
     var testHUD: InspectorHUDView { hud }
+    var testSession: InspectorSession { session }
     var testAutoClearEnabled: Bool { history.autoClear }
     #endif
 
@@ -966,6 +1046,8 @@ final class InputInspector: NSObject, NSWindowDelegate {
 
     func suspend() { session.suspend() }
 
+    func permissionLost() { session.permissionLost() }
+
     func listenerUpdated(_ running: Bool) {
         guard needsListener else { return }
         checkVisibility(listener: running)
@@ -982,11 +1064,11 @@ final class InputInspector: NSObject, NSWindowDelegate {
         let phase = session.phase
         reading = false
         resolving = false
-        if !phase.needsWatch {
+        if enabled { refreshLanguage() }
+        else {
             clearDetails()
             render()
         }
-        if enabled { refreshLanguage() }
         // The host can synchronously report the listener result here.
         changed?(previous.needsListener != phase.needsListener, previous.webState != phase.webState)
     }
@@ -999,7 +1081,9 @@ final class InputInspector: NSObject, NSWindowDelegate {
     }
 
     @objc private func togglePause() {
-        if session.phase == .paused || session.phase == .interrupted {
+        if session.phase == .permission {
+            checkVisibility()
+        } else if session.phase == .paused || session.phase == .interrupted {
             session.resume(windowOpen: windowOpen, permitted: permitted())
         } else {
             checkVisibility()
@@ -1035,7 +1119,8 @@ final class InputInspector: NSObject, NSWindowDelegate {
             guard let self, self.session.epoch == token, self.running else { return }
             self.reading = false
             self.checkVisibility()
-            guard self.running, let batch else { self.suspend(); return }
+            guard self.running else { return }
+            guard let batch else { self.suspend(); return }
             self.display(batch)
         }
     }

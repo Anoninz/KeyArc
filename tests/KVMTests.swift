@@ -1837,7 +1837,7 @@ extension KVMTests {
         router.configure(settings, listen: true, canPost: true)
         try check(button(3, .otherMouseDown)?.type == .keyDown, "Local mapping before tap loss")
         router.simulateLoss(buttons: [3])
-        try check(router.samples() == nil && releases.last == Int(KeyMap().code(for: "b")!)
+        try check(router.samples()?.isEmpty == true && releases.last == Int(KeyMap().code(for: "b")!)
                   && button(3, .otherMouseUp) == nil, "Loss clears samples, releases output and fences original up")
         print("PASS high buttons, recording quarantine across leases, delivery, unsupported decisions and tap loss")
     }
@@ -1978,6 +1978,8 @@ extension KVMTests {
     static func inputInspector() throws {
         try inspectorHUD()
         try inspectorAutoClearControl()
+        try inspectorHistorySelection()
+        try inspectorPermissionDuringRead()
         try inspectorLifecycle()
         try inspectorAutoClear()
         try stalledInspection()
@@ -2034,14 +2036,14 @@ extension KVMTests {
         }
         let left = entry(key)
         try check(left.headline == "⌃ ←" && left.edge == "↓ 按下" && left.raw.contains("keyCode=123") &&
-                  left.raw.contains("flags=0x") && left.modifiers == "mods=左⌃" && left.source.contains("Demo") &&
+                  left.raw.contains("flags=0x") && left.modifiers == "修饰键=左⌃" && left.source.contains("Demo") &&
                   left.tone == .neutral && left.app == "Finder", "ANSI symbols, side, raw metadata and inferred device")
         for code in 123...126 {
             let arrow = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)!
             arrow.flags = CGEventFlags(rawValue: 0xa40001)
             let raw = entry(InputSample(arrow, type: .keyDown, app: "Finder")!, true)
             try check(raw.headline == "⌃ " + ["←", "→", "↓", "↑"][code - 123] &&
-                      raw.raw.hasSuffix("flags=0xa40001") && raw.modifiers == "mods=L⌃ fn" && !raw.rowKey.contains("fn"),
+                      raw.raw.hasSuffix("flags=0xa40001") && raw.modifiers == "Mods=L⌃ fn" && !raw.rowKey.contains("fn"),
                       "Implicit Fn stays in raw metadata without claiming a physical Fn press")
         }
         key.count = 7
@@ -2050,7 +2052,7 @@ extension KVMTests {
         right.flags = Modifiers.replacing([], with: Set(["leftCmd"]))
         let flags = InputSample(right, type: .flagsChanged, app: "Test")!
         try check(entry(flags, true).headline == "R⌘" && entry(flags, true).edge == "↑ Up" &&
-                  entry(flags, true).modifiers == "mods=L⌘", "One side can release while the other stays down")
+                  entry(flags, true).modifiers == "Mods=L⌘", "One side can release while the other stays down")
         print("PASS HUD English and Chinese control state, keyboard symbols, side releases and repeat count")
 
         let mouse = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown, mouseCursorPosition: .zero, mouseButton: .center)!
@@ -2073,7 +2075,7 @@ extension KVMTests {
             try check(entry(pressed).badge == "已改键" && entry(pressed, true).badge == "Remapped" &&
                       entry(released).badge == "配对释放" && entry(released, true).rowBadge == "#2  Released ⇒ ⌃ →" &&
                       entry(released).outcome == "#2 查看右侧桌面 ⇒ ⌃ →" && entry(released).edge == "↑ 抬起" &&
-                      entry(released).raw.contains("flags=0x") && entry(released).modifiers.hasPrefix("mods="),
+                      entry(released).raw.contains("flags=0x") && entry(released).modifiers.hasPrefix("修饰键="),
                       "Only a paired release gets the release badge and the arrow key stays distinct")
             released.decision = .rule(trace, shared: true)
             try check(entry(released, true).badge == "Released" && entry(released, true).outcome.hasSuffix("Already held"),
@@ -2182,12 +2184,14 @@ extension KVMTests {
         sample()
         try check(router.samples()?.count == 2, "Input still arrives after transient occlusion")
         checkPanel(false, occluded: true)
+        router.simulateLoss(buttons: [])
         checkPanel(listener: true)
-        try check(states == [pending, active, paused, pending, active, paused] &&
-                  listenerChanges == [true, false, true, false] && session.phase == .interrupted &&
-                  !first.isValid && session.timer == nil && router.samples() == nil && session.history.rows.isEmpty,
-                  "A genuinely hidden window clears capture and requires manual resume")
-        print("PASS inspector initial visibility, listener acknowledgement, manual pause, clear and transient occlusion")
+        sample()
+        try check(states == [pending, active, paused, pending, active] && listenerChanges == [true, false, true] &&
+                  session.phase == .running && session.timer === first && session.epoch == resumed &&
+                  session.history.rows.count == 2 && router.samples()?.count == 2,
+                  "Hidden panels and a successful tap reinstall preserve history and continue capturing")
+        print("PASS inspector initial visibility, listener acknowledgement, manual pause, clear, occlusion and tap recovery")
 
         session.close()
         session.open()
@@ -2222,32 +2226,49 @@ extension KVMTests {
         try check(ticks == before && !router.inspecting(fresh), "Closed timers and gates stay inactive")
         print("PASS inspector quick close, duplicate callbacks, reopen, stale batches and timer cancellation")
 
-        for cause in ["permission", "session", "tap", "failure", "paused", "opening"] {
+        for manuallyPaused in [false, true] {
             session.open()
-            if cause != "opening" {
+            checkPanel()
+            checkPanel(listener: true)
+            sample()
+            session.history.append(router.samples() ?? [])
+            if manuallyPaused { session.pause() }
+            checkPanel(permitted: false)
+            try check(session.phase == .permission && session.history.rows.count == 2 &&
+                      router.samples() == nil && session.history.timer == nil,
+                      "Permission loss stops capture and retains visible history")
+            checkPanel(permitted: false, listener: true)
+            try check(session.phase == .permission, "A stale listener callback cannot override missing permission")
+            checkPanel()
+            checkPanel(listener: true)
+            try check(session.phase == (manuallyPaused ? .paused : .running) && session.history.rows.count == 2,
+                      "Permission restoration resumes capture unless the user manually paused")
+            session.close()
+            try check(session.history.rows.isEmpty && session.timer == nil, "Closing clears the retained entries")
+        }
+
+        for cause in ["tap", "failure"] {
+            session.open()
+            checkPanel()
+            checkPanel(listener: cause != "failure")
+            sample()
+            session.history.append(router.samples() ?? [])
+            if cause == "tap" {
+                router.simulateLoss(buttons: [], restored: false)
                 checkPanel()
-                checkPanel(listener: cause != "failure")
-                sample()
-                session.history.append(router.samples() ?? [])
-            }
-            switch cause {
-            case "permission", "opening": checkPanel(permitted: false)
-            case "session": session.suspend()
-            case "tap": router.simulateLoss(buttons: []); checkPanel()
-            case "paused": session.pause(); checkPanel(permitted: false)
-            default: break
             }
             checkPanel(listener: true)
-            session.resume(windowOpen: true, permitted: false)
             session.resume(windowOpen: false, permitted: true)
+            let count = cause == "tap" ? 2 : 0
             try check(session.phase == .interrupted && session.phase.webState == paused &&
-                      session.timer == nil && router.samples() == nil && session.history.rows.isEmpty, "Fail closed on \(cause)")
+                      session.timer == nil && router.samples() == nil && session.history.rows.count == count,
+                      "Listener failure stops capture and retains visible entries")
             session.resume(windowOpen: true, permitted: true)
             checkPanel(listener: true)
-            try check(session.phase == .running && router.samples()?.isEmpty == true, "Safe manual recovery after \(cause)")
+            try check(session.phase == .running && router.samples()?.isEmpty == true, "Manual recovery after \(cause)")
             session.close()
         }
-        print("PASS inspector interruption, revoke, paused privacy, failed listener, tap loss and manual recovery")
+        print("PASS inspector permission retention and recovery, manual pause, failed listener and tap loss")
 
         // Real owner heartbeat, but no system listener is requested or installed.
         let owner = InputRouter()
@@ -2309,6 +2330,121 @@ extension KVMTests {
             }
         }
         print("PASS inspector bilingual auto-clear checkbox and label hit testing and target-action")
+    }
+
+    static func inspectorHistorySelection() throws {
+        _ = NSApplication.shared
+        let inspector = InputInspector(router: InputRouter(testing: true))
+        let hud = inspector.testHUD, session = inspector.testSession
+        inspector.permitted = { true }
+        func startListening() {
+            session.check(windowOpen: true, permitted: true)
+            session.check(windowOpen: true, permitted: true, listener: true)
+        }
+        let older = InputSample(received: .otherMouseUp, code: 3, flags: .maskCommand, app: "Finder",
+                                autorepeat: false, decision: .excluded)
+        let newest = InputSample(received: .keyDown, code: 0, flags: [], app: "Safari",
+                                 autorepeat: false, decision: .pass)
+        let click = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                       windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        func hitRow(_ index: Int) -> NSView? {
+            let row = hud.testRow(index)
+            let text = NSPoint(x: InspectorHUDLayout.rowKey.midX, y: InspectorHUDLayout.rowKey.midY)
+            return hud.hitTest(row.convert(text, to: hud.superview))
+        }
+        session.open()
+        startListening()
+        session.history.append([older, newest])
+        inspector.refreshLanguage()
+        try check(hitRow(1) !== hud.testRow(1) && hud.testCard[1] == "A", "Live rows leave the newest input on the card")
+
+        session.pause()
+        let base = hud.testCard
+        let row = hitRow(1)
+        try check(row === hud.testRow(1) && row?.acceptsFirstMouse(for: nil) == true &&
+                  row?.needsPanelToBecomeKey == false && row?.mouseDownCanMoveWindow == false,
+                  "A paused row receives the first click over its text without dragging or activating")
+        try check(hitRow(2) !== hud.testRow(2), "Empty history slots cannot be selected")
+        row?.mouseDown(with: click)
+        let english = base[4].hasPrefix("Mods=")
+        let expected = InspectorHUDEntry(older, detail: nil, english: english)
+        try check(row?.layer?.borderWidth == 1 &&
+                  hud.testCard == [expected.app, expected.headline, expected.edge, expected.raw,
+                                   expected.modifiers, expected.source, expected.outcome, expected.badge],
+                  "The selected row is highlighted and every detail comes from that sample")
+        hitRow(0)?.mouseDown(with: click)
+        try check(hud.testRow(0).layer?.borderWidth == 1 && row?.layer?.borderWidth == 0 && hud.testCard[0] == "Safari",
+                  "Selecting another row moves the highlight and updates the card")
+
+        session.resume(windowOpen: true, permitted: true)
+        startListening()
+        try check(hud.testRow(0).layer?.borderWidth == 0 && hud.testCard[1] == "A", "Resume clears selection and follows the newest input")
+        session.pause()
+        hitRow(1)?.mouseDown(with: click)
+        hud.clear.performClick(nil)
+        try check(hud.testRow(1).layer?.borderWidth == 0 && session.history.rows.isEmpty && hud.testCard[3].isEmpty,
+                  "Clear removes selection and history while paused")
+
+        session.resume(windowOpen: true, permitted: true)
+        startListening()
+        session.history.append([older, newest])
+        session.pause()
+        hitRow(1)?.mouseDown(with: click)
+        inspector.permissionLost()
+        try check(session.history.rows.count == 2 && !hud.testRow(1).isHidden &&
+                  hud.testCard[7] == (english ? "Permission required" : "缺少辅助功能权限"),
+                  "Revoking permissions keeps the rows visible and shows the permission badge")
+        startListening()
+        hitRow(1)?.mouseDown(with: click)
+        inspector.close()
+        try check(hud.testRow(1).layer?.borderWidth == 0 && hud.testRow(1).isHidden && session.history.rows.isEmpty,
+                  "Closing clears selection and history")
+        print("PASS paused history hit testing, full selected detail, highlight, resume, clear, permission badge and close")
+    }
+
+    static func inspectorPermissionDuringRead() throws {
+        _ = NSApplication.shared
+        let router = InputRouter(testing: true)
+        let inspector = InputInspector(router: router)
+        let session = inspector.testSession
+        var permitted = true
+        inspector.permitted = { permitted }
+        defer { inspector.close() }
+
+        session.open()
+        session.check(windowOpen: true, permitted: true)
+        inspector.listenerUpdated(true)
+        let epoch = session.epoch
+        let history = InputSample(received: .keyDown, code: 0, flags: [], app: "Finder",
+                                  autorepeat: false, decision: .pass)
+        session.history.append([history])
+        router.observeInjection(InputSample(received: .keyDown, code: 1, flags: [], app: "Finder",
+                                            autorepeat: false, decision: .submitted), epoch: epoch)
+        guard let heartbeat = session.timer else { throw Failure(message: "Running inspector has a heartbeat") }
+        heartbeat.fireDate = .distantFuture
+        heartbeat.fire()
+        // readSamples delivers on main. Revoke permission before letting that callback run.
+        permitted = false
+        var drained = false
+        router.afterOwner { drained = true }
+        let limit = Date().addingTimeInterval(1)
+        while !drained && Date() < limit {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        try check(drained && session.phase == .permission && session.timer === heartbeat && heartbeat.isValid,
+                  "The pending read leaves the permission state and its recovery heartbeat intact")
+        try check(!router.inspecting(epoch) && session.history.rows.map(\.code) == [0],
+                  "Permission loss preserves history and discards the pending sample")
+
+        permitted = true
+        heartbeat.fire()
+        try check(session.phase == .waitingForVisibility, "The heartbeat detects restored permission without a Resume click")
+        // Supply the visibility acknowledgement without showing a real window.
+        session.check(windowOpen: true, permitted: true)
+        inspector.listenerUpdated(true)
+        try check(session.phase == .running && session.epoch != epoch && router.inspecting(session.epoch) &&
+                  session.history.rows.map(\.code) == [0], "Reauthorization restarts capture with the same history")
+        print("PASS inspector permission revoked during pending read and automatically restored")
     }
 
     static func inspectorAutoClear() throws {
@@ -2407,7 +2543,7 @@ extension KVMTests {
         router.cancelGesture(frontmostChanged: true)
         router.inspect(false)
         try check(refreshed == nil && !router.inspecting(epoch),
-                  "Bounded refresh must yield to lock-screen stop before the 120 ms watchdog")
+                  "Bounded refresh must yield to a capture stop before the 120 ms watchdog")
         router.afterOwner { ended.signal() }
         let elapsed = DispatchTime.now().uptimeNanoseconds - start
         resume.signal()

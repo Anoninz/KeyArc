@@ -104,6 +104,15 @@ assert.equal(halfArranged.links.length, 1);
 console.log("PASS logical screen sizing, snapping, seams, overlap and saveLayout contract");
 
 assert.doesNotMatch(page, /\.innerHTML\s*=/, "The editor never assigns innerHTML");
+assert.match(page, /\.output \{[^}]*grid-template-columns: minmax\(0, 1fr\);/);
+assert.match(page, /\.output-toolbar \{[^}]*display: flex;[^}]*flex-wrap: wrap;/);
+for (const prefix of ["", "mouse-rule-", "gesture-"]) {
+  assert.match(page, new RegExp(
+    `<div class="output-toolbar">\\s*<select id="${prefix}kind"[^>]*>[\\s\\S]*?</select>\\s*` +
+    `<div id="${prefix}output-recording"></div>\\s*<select id="${prefix}media"[^>]*></select>\\s*</div>\\s*` +
+    `<div id="${prefix}to" class="key-controls"></div>`
+  ));
+}
 assert.match(page, /id="kvm-guide-card" class="settings-card kvm-guide"/);
 assert.match(page, /function drawKVMGuide\(/);
 assert.match(page, /function kvmGuideStep\(/);
@@ -627,6 +636,37 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
     assert.equal(requests.length, before, "Unavailable features issue no requests");
   }
 
+  for (const [platform, page, open, prefix] of [
+    ["macos", "rules", "#add", ""],
+    ["windows", "rules", "#add", ""],
+    ["macos", "mouse", "#add-mouse-rule", "mouse-rule-"],
+    ["macos", "mouse", "#add-gesture", "gesture-"],
+    ["windows", "mouse", "#add-gesture", "gesture-"],
+  ]) {
+    const { get, window } = loadEditor();
+    await new Promise(setImmediate);
+    window.showAppState({ ...state, serial: 1, page, capabilities: all, kvm: { platform } });
+    get("#gesture-pad").clientWidth = 0;
+    get(open).onclick();
+    const field = name => get(`#${prefix}${name}`);
+    const [recorder] = field("output-recording").children;
+    const [selectors, modifiers] = field("to").children;
+    assert.equal(recorder.className, "recording-row");
+    assert.equal(selectors.className, "key-selectors");
+    assert.equal(modifiers.className, "modifier-grid");
+    assert.equal(selectors.children[1].required, true);
+    const kind = field("kind");
+    for (const isMedia of [true, false]) {
+      kind.value = isMedia ? "media" : "key";
+      kind.onchange();
+      assert.equal(field("output-recording").hidden, isMedia);
+      assert.equal(field("to").hidden, isMedia);
+      assert.equal(field("media").hidden, !isMedia);
+      assert.equal(selectors.children[1].required, !isMedia);
+    }
+  }
+  console.log("PASS shared rule output layout and key/media switching on supported Mac and Windows editors");
+
   for (const [page, selector, platform, capabilities, waitForOwner] of [
     ["mouse", "#mouse-rule-to", "macos", all, true],
     ["rules", "#from", "macos", all, true],
@@ -639,7 +679,9 @@ assert.equal(sharing.format({ mods: ["control", "option"], hid: 69 }, "windows")
     await new Promise(setImmediate);
     window.showAppState({ ...state, serial: 1, page, capabilities, kvm: { platform } });
     get(page === "mouse" ? "#add-mouse-rule" : "#add").onclick();
-    const [row, selectors] = get(selector).children;
+    const [row, selectors] = selector === "#from"
+      ? get(selector).children
+      : [get(selector.replace(/to$/, "output-recording")).children[0], get(selector).children[0]];
     const [button, hint] = row.children;
     const key = selectors.children[1];
     const starts = [];

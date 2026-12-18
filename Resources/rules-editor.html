@@ -352,8 +352,10 @@
   #allow-extra-hint { margin: 3px 0 0 20px; }
   select { width: 100%; min-height: 30px; border: 1px solid var(--separator); border-radius: 6px; background: var(--subtle); }
   label.checkbox { display: flex; gap: 6px; align-items: center; margin-top: 7px; width: fit-content; }
-  .output { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px; }
-  .output > select:first-child { width: 90px; align-self: start; }
+  .output { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; }
+  .output-toolbar { display: flex; align-items: flex-start; gap: 7px; flex-wrap: wrap; }
+  .output-toolbar > select:first-child { width: auto; min-width: min(90px, 100%); max-width: 100%; }
+  .output-toolbar > :not(:first-child) { flex: 1 1 110px; width: auto; min-width: 0; }
   #edit-error { color: var(--error); margin: 0 0 8px; }
   .actions { display: flex; justify-content: flex-end; gap: 7px; }
   #delete-rule { margin-inline-end: auto; }
@@ -1080,12 +1082,15 @@
       <fieldset>
         <legend>改为</legend>
         <div class="output">
-          <select id="mouse-rule-kind" aria-label="目标类型">
-            <option value="key">按键</option>
-            <option value="media">媒体键</option>
-          </select>
+          <div class="output-toolbar">
+            <select id="mouse-rule-kind" aria-label="目标类型">
+              <option value="key">按键</option>
+              <option value="media">媒体键</option>
+            </select>
+            <div id="mouse-rule-output-recording"></div>
+            <select id="mouse-rule-media" aria-label="目标媒体键" hidden></select>
+          </div>
           <div id="mouse-rule-to" class="key-controls"></div>
-          <select id="mouse-rule-media" aria-label="目标媒体键" hidden></select>
         </div>
       </fieldset>
       <label class="gesture-name-field">动作说明（可选）<input id="mouse-rule-name" type="text"></label>
@@ -1120,12 +1125,15 @@
       <fieldset>
         <legend>改为</legend>
         <div class="output">
-          <select id="kind" aria-label="目标类型">
-            <option value="key">按键</option>
-            <option value="media">媒体键</option>
-          </select>
+          <div class="output-toolbar">
+            <select id="kind" aria-label="目标类型">
+              <option value="key">按键</option>
+              <option value="media">媒体键</option>
+            </select>
+            <div id="output-recording"></div>
+            <select id="media" aria-label="目标媒体键" hidden></select>
+          </div>
           <div id="to" class="key-controls"></div>
-          <select id="media" aria-label="目标媒体键" hidden></select>
         </div>
       </fieldset>
       <div id="rule-metadata">
@@ -1171,12 +1179,15 @@
       <fieldset>
         <legend>触发动作</legend>
         <div class="output">
-          <select id="gesture-kind" aria-label="目标类型">
-            <option value="key">快捷键</option>
-            <option value="media">媒体键</option>
-          </select>
+          <div class="output-toolbar">
+            <select id="gesture-kind" aria-label="目标类型">
+              <option value="key">快捷键</option>
+              <option value="media">媒体键</option>
+            </select>
+            <div id="gesture-output-recording"></div>
+            <select id="gesture-media" aria-label="目标媒体键" hidden></select>
+          </div>
           <div id="gesture-to" class="key-controls"></div>
-          <select id="gesture-media" aria-label="目标媒体键" hidden></select>
         </div>
         <label class="checkbox"><input id="gesture-enabled" type="checkbox">启用这条手势</label>
       </fieldset>
@@ -1825,7 +1836,7 @@
     return row;
   }
 
-  function keyPicker(container, shortcut, label, onChange) {
+  function keyPicker(container, shortcut, label, onChange, recordingSlot) {
     const parts = shortcut ? shortcut.split("+") : [];
     const selected = parts.pop();
     const modifiers = parts.map((part) => modifierAliases[part] ?? part);
@@ -1902,7 +1913,8 @@
       onChange?.();
     });
     showExtras();
-    container.replaceChildren(recorder, keySelectors, modifierGrid, extraHint);
+    container.replaceChildren(...(recordingSlot ? [] : [recorder]), keySelectors, modifierGrid, extraHint);
+    recordingSlot?.replaceChildren(recorder);
     const selectedModifiers = () => [...pickers.map((picker) => picker.value()).filter(Boolean), ...extras];
     return { key, hasModifiers: () => selectedModifiers().length > 0,
       value: () => [...selectedModifiers(), key.value].join("+") };
@@ -2031,7 +2043,8 @@
     const kind = $(`#${prefix}kind`);
     const keys = $(`#${prefix}to`);
     const media = $(`#${prefix}media`);
-    const picker = keyPicker(keys, rule.to, t("目标按键"));
+    const recordingSlot = $(`#${prefix}output-recording`);
+    const picker = keyPicker(keys, rule.to, t("目标按键"), undefined, recordingSlot);
     kind.value = rule.media ? "media" : "key";
     const choices = new Set([...model.media, ...(rule.media ? [rule.media] : [])]);
     media.replaceChildren(...[...choices].map((name) => option(name, t(mediaLabels[name] ?? name))));
@@ -2039,7 +2052,7 @@
     const updateType = () => {
       const isMedia = kind.value === "media";
       if (isMedia) stopShortcutRecording?.();
-      keys.hidden = isMedia;
+      keys.hidden = recordingSlot.hidden = isMedia;
       media.hidden = !isMedia;
       picker.key.required = !isMedia;
     };
