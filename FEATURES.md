@@ -11,9 +11,10 @@
 | 键盘改键 | 单键或组合键映射，区分左右修饰键，可允许额外修饰键。支持直接录制、手动选择、备注、逐条启停和示例规则 | Mac 用 ⌘、⌥ 等符号，Windows 用 Win、Alt 等键名。Mac 的 Caps Lock 映射交给系统设置 |
 | 媒体控制 | 播放/暂停、上一曲、下一曲、音量加减、静音 | Windows 将快退、快进分别映射为上一曲、下一曲 |
 | 滚轮反转 | 单独反转鼠标纵向滚轮，保留水平滚动和触控板方向 | Mac 显示自然滚动状态。Windows 用 Raw Input 确认物理滚轮，无法确认时保持原方向 |
+| 鼠标改键 | 中键（Button 3）、侧键（Button 4 / 5）及更高编号映射为快捷键或媒体操作，区分左右修饰键，可允许额外修饰键 | 当前支持 macOS，规则独立保存在 `mouse-rules.json`；Windows 待后续补齐 |
 | 右键手势 | 上下左右最多四步，触发快捷键或媒体操作。可导入八条示例、在画板试划、显示轨迹与动作名。轻点打开菜单，按住修饰键可原生拖动 | 可从运行中应用选择排除项。Mac 按 Bundle ID，Windows 按程序名或路径 |
 
-规则保存在 `rules.json` 和 `gestures.json`，默认目录为 Mac 的 `~/.configs/KeyArc` 和 Windows 的 `%USERPROFILE%\.configs\KeyArc`。可选择同步盘目录共用文件，授权和功能开关各机独立。配置损坏时可沿用上次成功加载的内容，也可确认后重置。跨系统使用前应核对快捷键和应用标识。
+规则保存在 `rules.json`、`gestures.json` 和 `mouse-rules.json`（Mac 鼠标改键），默认目录为 Mac 的 `~/.configs/KeyArc` 和 Windows 的 `%USERPROFILE%\.configs\KeyArc`。可选择同步盘目录共用文件，授权和功能开关各机独立。配置损坏时可沿用上次成功加载的内容，也可确认后重置。跨系统使用前应核对快捷键和应用标识。
 
 ## 局域网设备共享
 
